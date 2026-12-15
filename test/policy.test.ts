@@ -1,0 +1,155 @@
+import { expect, test } from "bun:test"
+import { parseModel, parseOptions } from "../src/options.ts"
+import { choose } from "../src/policy.ts"
+import type { ProviderState, Snapshot, Tier } from "../src/types.ts"
+
+const AT = Date.parse("2026-12-15T12:00:00Z")
+const HOUR = 3_600_000
+const opts = parseOptions({ tiers: {} }).options // dailyCapUSD 10
+
+function tier(name: string, models: unknown[], fallback?: unknown): Tier {
+  const { options, errors } = parseOptions({ tiers: { [name]: fallback === undefined ? { models } : { models, fallback } } })
+  if (errors.length > 0) throw new Error(errors.join("; "))
+  return options.tiers[name]!
+}
+const snap = (cloud: boolean, providers: Record<string, ProviderState>): Snapshot => ({ at: AT, cloud, providers })
+const p = (kind: "local" | "cloud", state: ProviderState["state"], extra: Partial<ProviderState> = {}): ProviderState => ({
+  kind, state, hasLogin: true, running: 0, detail: "", ...extra,
+})
+const m = parseModel
+
+const mid = tier("mid", ["basalt/q#xhigh", "corridor-inference/q", { model: "claude-agent/sonnet#medium", ceiling: 70 }])
+const senior = tier("senior", [{ model: "openai/sol#medium", ceiling: 90 }, { model: "claude-agent/opus#high", ceiling: 90 }], "basalt/q#xhigh")
+const principal = tier("principal", ["openai/astra#high", "claude-agent/opus#high", { model: "openrouter/openai/astra", overflow: true }], { model: "basalt/q#xhigh", onlyWhenCloudOff: true })
+const architect = tier("architect", ["claude-agent/claude-fable-5-2#medium", "openai/astra#high"], { model: "basalt/q#xhigh", onlyWhenCloudOff: true })
+
+function expectRoute(d: ReturnType<typeof choose>, model: string, via: "models" | "fallback" = "models") {
+  expect(d.kind).toBe("route")
+  if (d.kind !== "route") return d
+  expect(d.model).toEqual(m(model))
+  expect(d.via).toBe(via)
+  return d
+}
+function expectRefuse(d: ReturnType<typeof choose>): string {
+  expect(d.kind).toBe("refuse")
+  return d.kind === "refuse" ? d.message : ""
+}
+
+test("mid, both locals ok, basalt running 2, corridor 0 → corridor-inference/q via models", () => {
+  const s = snap(true, { basalt: p("local", "ok", { running: 2 }), "corridor-inference": p("local", "ok"), "claude-agent": p("cloud", "ok", { usedPct: 10 }) })
+  expectRoute(choose(mid, s, opts), "corridor-inference/q", "models")
+})
+
+test("mid, both locals ok, equal running → basalt/q#xhigh (earliest wins the tie)", () => {
+  const s = snap(true, { basalt: p("local", "ok", { running: 1 }), "corridor-inference": p("local", "ok", { running: 1 }), "claude-agent": p("cloud", "ok", { usedPct: 10 }) })
+  expectRoute(choose(mid, s, opts), "basalt/q#xhigh")
+})
+
+test("mid, basalt down, corridor ok → corridor-inference/q", () => {
+  const s = snap(true, { basalt: p("local", "down"), "corridor-inference": p("local", "ok", { running: 5 }), "claude-agent": p("cloud", "ok", { usedPct: 10 }) })
+  expectRoute(choose(mid, s, opts), "corridor-inference/q")
+})
+
+test("mid, both locals down, claude 40% → claude-agent/sonnet#medium", () => {
+  const s = snap(true, { basalt: p("local", "down"), "corridor-inference": p("local", "down"), "claude-agent": p("cloud", "ok", { usedPct: 40 }) })
+  expectRoute(choose(mid, s, opts), "claude-agent/sonnet#medium")
+})
+
+test("mid, both locals down, claude 71% → refuse naming every provider", () => {
+  const s = snap(true, { basalt: p("local", "down"), "corridor-inference": p("local", "down"), "claude-agent": p("cloud", "ok", { usedPct: 71 }) })
+  const msg = expectRefuse(choose(mid, s, opts))
+  expect(msg).toContain("basalt")
+  expect(msg).toContain("corridor-inference")
+  expect(msg).toContain("claude-agent")
+})
+
+test("mid, both locals down, cloud off → refuse starting \"mid unavailable: \"", () => {
+  const s = snap(false, { basalt: p("local", "down"), "corridor-inference": p("local", "down") })
+  const msg = expectRefuse(choose(mid, s, opts))
+  expect(msg.startsWith("mid unavailable: ")).toBe(true)
+  expect(msg).toContain("claude-agent cloud off")
+})
+
+test("senior, openai 50% → openai/sol#medium", () => {
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: 50 }), "claude-agent": p("cloud", "ok", { usedPct: 20 }), basalt: p("local", "ok") })
+  expectRoute(choose(senior, s, opts), "openai/sol#medium")
+})
+
+test("senior, openai 91%, claude 20% → claude-agent/opus#high", () => {
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: 91 }), "claude-agent": p("cloud", "ok", { usedPct: 20 }), basalt: p("local", "ok") })
+  expectRoute(choose(senior, s, opts), "claude-agent/opus#high")
+})
+
+test("senior, openai exhausted, claude unknown → basalt/q#xhigh via fallback", () => {
+  const s = snap(true, { openai: p("cloud", "exhausted", { usedPct: 100 }), "claude-agent": p("cloud", "unknown"), basalt: p("local", "ok") })
+  const d = expectRoute(choose(senior, s, opts), "basalt/q#xhigh", "fallback")
+  expect(d.kind === "route" && d.reason.startsWith("fallback: ")).toBe(true)
+  expect(d.kind === "route" && d.reason).toContain("openai exhausted")
+})
+
+test("senior, cloud off → basalt/q#xhigh via fallback", () => {
+  const s = snap(false, { basalt: p("local", "ok") })
+  expectRoute(choose(senior, s, opts), "basalt/q#xhigh", "fallback")
+})
+
+test("senior, openai ok but hasLogin false, claude hasLogin false → basalt/q#xhigh via fallback", () => {
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: 0, hasLogin: false }), "claude-agent": p("cloud", "ok", { usedPct: 0, hasLogin: false }), basalt: p("local", "ok") })
+  expectRoute(choose(senior, s, opts), "basalt/q#xhigh", "fallback")
+})
+
+test("senior, current = claude-agent/opus#high, both clouds ok → stays, reason sticky", () => {
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: 10 }), "claude-agent": p("cloud", "ok", { usedPct: 10 }), basalt: p("local", "ok") })
+  const d = expectRoute(choose(senior, s, opts, m("claude-agent/opus#high")), "claude-agent/opus#high")
+  expect(d.kind === "route" && d.reason).toBe("sticky")
+})
+
+test("senior, current = claude-agent/opus#high, claude 95% → openai/sol#medium", () => {
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: 10 }), "claude-agent": p("cloud", "ok", { usedPct: 95 }), basalt: p("local", "ok") })
+  expectRoute(choose(senior, s, opts, m("claude-agent/opus#high")), "openai/sol#medium")
+})
+
+test("principal, openai unknown → openai/astra#high (ceiling 100 admits unknown)", () => {
+  const s = snap(true, { openai: p("cloud", "unknown"), "claude-agent": p("cloud", "ok", { usedPct: 10 }), openrouter: p("cloud", "ok", { spendTodayUSD: 0 }), basalt: p("local", "ok") })
+  expectRoute(choose(principal, s, opts), "openai/astra#high")
+})
+
+test("principal, openai+claude exhausted, openrouter spend 3 → openrouter/openai/astra", () => {
+  const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "exhausted"), openrouter: p("cloud", "ok", { usedPct: 0, spendTodayUSD: 3 }), basalt: p("local", "ok") })
+  expectRoute(choose(principal, s, opts), "openrouter/openai/astra")
+})
+
+test("principal, openai+claude exhausted, openrouter spend 10 → refuse mentioning the cap", () => {
+  const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "exhausted"), openrouter: p("cloud", "ok", { usedPct: 0, spendTodayUSD: 10 }), basalt: p("local", "ok") })
+  expect(expectRefuse(choose(principal, s, opts))).toContain("cap")
+})
+
+test("principal, all cloud exhausted (cloud on, logins present) → refuse, not fallback, with a reset time", () => {
+  const s = snap(true, {
+    openai: p("cloud", "exhausted", { usedPct: 100, resetsAt: AT + 2 * HOUR }),
+    "claude-agent": p("cloud", "exhausted", { usedPct: 100, resetsAt: AT + 3 * 24 * HOUR }),
+    openrouter: p("cloud", "exhausted"),
+    basalt: p("local", "ok"),
+  })
+  const msg = expectRefuse(choose(principal, s, opts))
+  expect(msg.startsWith("principal unavailable: ")).toBe(true)
+  expect(msg).toMatch(/\d\d:\d\d/)
+  expect(msg).toMatch(/claude-agent exhausted until (Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d:\d\d/) // not the same local day
+})
+
+test("principal, cloud off → basalt/q#xhigh via fallback", () => {
+  const s = snap(false, { basalt: p("local", "ok") })
+  expectRoute(choose(principal, s, opts), "basalt/q#xhigh", "fallback")
+})
+
+test("architect, claude usedPct 9, scoped { fable: 100 }, openai ok → openai/astra#high", () => {
+  const providers = { "claude-agent": p("cloud", "ok", { usedPct: 9, scoped: { fable: 100 } }), openai: p("cloud", "ok", { usedPct: 30 }), basalt: p("local", "ok") }
+  expectRoute(choose(architect, snap(true, providers), opts), "openai/astra#high")
+  // The full per-model cap is named as such when it is a skip reason.
+  const msg = expectRefuse(choose(architect, snap(true, { ...providers, openai: p("cloud", "exhausted") }), opts))
+  expect(msg).toContain("fable weekly cap 100%")
+})
+
+test("senior, openai exhausted + claude exhausted, basalt down → refuse naming basalt", () => {
+  const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "exhausted"), basalt: p("local", "down") })
+  expect(expectRefuse(choose(senior, s, opts))).toContain("basalt")
+})
