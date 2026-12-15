@@ -110,7 +110,7 @@ resetsAt, detail }` per provider, cached in memory.
 | Provider | Source | Cache |
 |---|---|---|
 | claude | `GET claude.ai/api/oauth/usage` with the stored OAuth token, read-only. Uses 5-hour, weekly, and per-model weekly caps (the Fable cap applies only to agents on a Fable model). `usedPct` is the highest applicable window. | 3 min |
-| gpt (ChatGPT Pro) | Unproven, see "To prove first". Fallback is reactive only. | 3 min |
+| gpt (ChatGPT plan) | Required. See "ChatGPT usage source" below. | 3 min |
 | openrouter | `GET openrouter.ai/api/v1/key` for usage; the plugin stores the day's starting usage in `ctx.storage` and computes spend today. | 1 min |
 | basalt, corridor | `GET <baseURL>/models` with a 2 s timeout for liveness, plus the plugin's own count of running dispatches per provider. | 30 s |
 
@@ -119,8 +119,50 @@ Reactive layer for every provider: a `retry` hook marks a provider
 error names or a 15-minute cooldown. This covers stale caches and providers
 with no usage source.
 
-A source that fails yields `unknown`. Unknown providers stay eligible but
-rank after known-good ones.
+The retry hook also changes behaviour (my call): on a quota error (an
+error code that names a usage limit, or a stated reset more than 5 minutes
+away) it vetoes the retry, so the child fails at once with a readable
+message and the orchestrator can dispatch the tier again. Short per-minute
+rate limits keep OpenCode's normal backoff.
+
+A source that fails yields `unknown`. Rule (my call): the configured order
+always wins, and `unknown` counts as 100% used. So an unknown provider is
+skipped by tiers whose ceiling is below 100% (the reserve stays protected)
+and is still used, in its configured position, by the top tiers.
+
+### ChatGPT usage source
+
+Verified on 2026-12-15:
+
+- OpenCode's OpenAI login is "Sign in with ChatGPT" token sharing (scope
+  `chatgpt.tokens.use.direct`, audience `api.openai.com/v1`).
+- That token cannot read usage: `GET chatgpt.com/backend-api/wham/usage`
+  returns 401 `no_matching_rule`, and responses carry no rate-limit headers.
+  An open request for this exists (openai/codex#54219).
+- Apps that share the plan have their own weekly cap, set by the user in
+  ChatGPT Settings → Usage → App limits. OpenCode can hit it while the plan
+  still has usage. The local log shows
+  `subscription_sharing_usage_limit_exceeded` on 2026-12-13 and 2026-12-15.
+- `wham/usage` does work with a Codex CLI login and returns plan windows
+  (used %, reset). Whether it includes the per-app cap is not known. The
+  Codex login on this machine expired in 2025.
+
+So the number that binds OpenCode (the app cap) is only known to be visible
+on the ChatGPT usage page. Plan, in order of preference:
+
+1. Discover what the usage page calls: open `chatgpt.com/settings/usage` in
+   a Playwright browser with a persistent profile the user logs into once,
+   and record the JSON requests behind the page.
+2. If that data is reachable with a Codex login token, the source is a plain
+   HTTP call with that token and no browser at run time.
+3. Otherwise the source is a small helper that keeps the logged-in profile
+   and fetches the same endpoint from inside the page on a timer. Playwright
+   is then a run-time dependency of this one source, isolated behind the
+   source interface, and the session will need a manual re-login when it
+   expires (status shows this as `gpt: unknown, login needed`).
+
+Always on, whichever path wins: the reactive layer, since a 429 is the only
+signal guaranteed to be true.
 
 ### Policy
 
@@ -190,10 +232,10 @@ Each has a fallback, so a negative result changes the build, not the goal.
 2. Failing the tool call from `execute.before` reaches the orchestrator as a
    readable error. Fallback: route to a fail-closed agent that returns the
    refusal text.
-3. A usable ChatGPT Pro usage source exists (the endpoint the Codex CLI
-   reads, using the credential OpenCode already holds via
-   `ctx.integration.connection`). Fallback: reactive only, plus a manual
-   "gpt is exhausted until …" override in `/router`.
+3. The ChatGPT usage page's data, including the per-app cap, can be read as
+   described in "ChatGPT usage source". Fallback if every path fails:
+   reactive only, plus a manual "gpt is exhausted until …" override in
+   `/router`.
 4. Child-session completion is observable through `ctx.event.subscribe`, for
    the running-dispatch count. Fallback: count dispatches in the last N
    minutes.
