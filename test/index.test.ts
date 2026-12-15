@@ -12,7 +12,7 @@ function fakeContext(opts: {
   const hooks: Record<string, Hook> = {}
   const added: { provider?: any; tool?: any; command?: any } = {}
   const storage = new Map<string, unknown>()
-  const calls = { switchModel: [] as unknown[], synthetic: [] as any[], sessionGet: 0, providerGet: [] as string[], removed: [] as string[] }
+  const calls = { switchModel: [] as unknown[], synthetic: [] as any[], prompt: [] as any[], sessionGet: 0, providerGet: [] as string[], removed: [] as string[] }
   const reg = { dispose: async () => {} }
   const ctx = {
     options: opts.options,
@@ -49,6 +49,7 @@ function fakeContext(opts: {
         opts.sessions[input.sessionID]!.model = input.model
       },
       synthetic: async (input: any) => void calls.synthetic.push(input),
+      prompt: async (input: any) => void calls.prompt.push(input),
       remove: async ({ sessionID }: { sessionID: string }) => void calls.removed.push(sessionID),
       hook: async (name: string, cb: Hook) => ((hooks[`session.${name}`] = cb), reg),
     },
@@ -191,17 +192,58 @@ test("router_status lists providers, tiers and the dropped entry as a warning", 
   expect(content).toContain('warnings:\n  tier "mid": "basalt/typo" is not in the model registry; entry skipped')
 })
 
-test("/router cloud on switches cloud and posts the status without starting a model turn", async () => {
+const ASK = "Show me this tier router status exactly as it is, in a code block, with no commentary and no tool calls:\n\n"
+
+test("/router posts the status through session.prompt with the invocation's delivery; no synthetic", async () => {
   const { added, calls } = await load({})
   expect(added.command.name).toBe("router")
+  await added.command.execute({ sessionID: "s1", prompt: { text: "" }, delivery: "queue" })
+  expect(calls.synthetic).toEqual([])
+  expect(calls.prompt).toHaveLength(1)
+  expect(calls.prompt[0].sessionID).toBe("s1")
+  expect(calls.prompt[0].delivery).toBe("queue")
+  expect(calls.prompt[0].text).toStartWith(`${ASK}cloud: off\nbasalt`)
+  expect(calls.prompt[0].text).toMatch(/^mid → basalt\/q#xhigh \(basalt 0 running\)$/m)
+})
+
+test("/router cloud on switches cloud; the status is preceded by `cloud switched on`", async () => {
+  const { added, calls } = await load({})
   await added.command.execute({ sessionID: "s1", prompt: { text: "cloud on" }, delivery: "steer" })
-  expect(calls.synthetic).toHaveLength(1)
-  expect(calls.synthetic[0].sessionID).toBe("s1")
-  expect(calls.synthetic[0].resume).toBe(false)
-  expect(calls.synthetic[0].text).toStartWith("cloud switched on\n\n")
-  expect(calls.synthetic[0].text).toMatch(/^cloud: on$/m)
+  expect(calls.synthetic).toEqual([])
+  expect(calls.prompt).toHaveLength(1)
+  expect(calls.prompt[0].delivery).toBe("steer")
+  expect(calls.prompt[0].text).toStartWith(`${ASK}cloud switched on\ncloud: on\n`)
   // openai has no login in this fake, so senior uses its fallback, and says why
-  expect(calls.synthetic[0].text).toMatch(/^senior → basalt\/q \(fallback: openai no login\)$/m)
+  expect(calls.prompt[0].text).toMatch(/^senior → basalt\/q \(fallback: openai no login\)$/m)
+})
+
+test("/router cloud off switches cloud off; the status is preceded by `cloud switched off`", async () => {
+  const { added, calls } = await load({}, { options: { ...OPTIONS, cloud: true } })
+  await added.command.execute({ sessionID: "s1", prompt: { text: "cloud off" }, delivery: "steer" })
+  expect(calls.prompt[0].text).toStartWith(`${ASK}cloud switched off\ncloud: off\n`)
+  const { content } = await added.tool.execute({}, {}) // the switch stays in force
+  expect(content).toStartWith("cloud: off\n")
+})
+
+test("/router whose status cannot be built posts `tier router status failed: <short error>`", async () => {
+  const status = await import("../src/status.ts")
+  const realFormat = status.formatStatus
+  mock.module("../src/status.ts", () => ({ ...status, formatStatus: () => { throw new Error("bad at https://host.test/x") } }))
+  try {
+    const { added, calls } = await load({})
+    await added.command.execute({ sessionID: "s1", prompt: { text: "cloud off" }, delivery: "steer" })
+    expect(calls.synthetic).toEqual([])
+    expect(calls.prompt.map((c: any) => c.text)).toEqual([`${ASK}cloud switched off\ntier router status failed: Error: bad at <url>`])
+  } finally {
+    mock.module("../src/status.ts", () => ({ ...status, formatStatus: realFormat }))
+  }
+})
+
+test("/router: a failing session.prompt is logged, never thrown", async () => {
+  const f = await load({})
+  f.ctx.session.prompt = async () => { throw new Error("prompt rejected") }
+  await f.added.command.execute({ sessionID: "s1", prompt: { text: "" }, delivery: "steer" })
+  expect(logged).toEqual([["[tier-router]", "/router failed:", "Error: prompt rejected"]])
 })
 
 // ---- Task 7 fix round ----
@@ -265,7 +307,7 @@ test("cloud: false → fetch only reaches local base URLs, though cloud logins e
   expect(f.calls.switchModel).toEqual([{ sessionID: "s1", model: { providerID: "basalt", id: "q" } }])
   expect(fetched().length).toBeGreaterThan(0)
   expect(fetched().every((u) => u.startsWith("http://basalt.test/v1/"))).toBe(true)
-  expect(f.calls.synthetic[0].text).toStartWith("cloud: off\n")
+  expect(f.calls.prompt[0].text).toStartWith(`${ASK}cloud: off\n`)
 })
 
 // ---- Task 8 live findings ----

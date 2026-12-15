@@ -21,6 +21,7 @@ import { childSessionID, cloudSwitch, providersIn, validateTiers, withRoutingLin
 /** A closed local port: a tier model the router did not resolve fails at once instead of reaching anything. */
 const CLOSED_BASE_URL = "http://127.0.0.1:9/v1"
 const LOG = "[tier-router]"
+const STATUS_ASK = "Show me this tier router status exactly as it is, in a code block, with no commentary and no tool calls:\n\n"
 
 const readText = (p: string) => readFile(p, "utf8")
 
@@ -200,18 +201,26 @@ export default Plugin.define({
       })
     })
 
-    // 9. The /router command: `cloud on|off` switches cloud use; any text then posts the status.
+    // 9. The /router command: `cloud on|off` switches cloud use; then the status is posted as a
+    //    normal prompt, so the model shows it at once. A prompt passes the prompt hook, so this
+    //    also works on a tier/* session. (A synthetic message only waits in the inbox for the next
+    //    turn, and one that resumes the session skips the prompt hook.)
     await ctx.command.transform((editor) => {
       editor.add({
         name: "router",
         description: "Tier router status; `/router cloud off` or `/router cloud on` switches cloud use",
-        execute: async ({ sessionID, prompt }) => {
+        execute: async ({ sessionID, prompt, delivery }) => {
           try {
             const on = cloudSwitch(prompt.text)
             if (on !== undefined) router.setCloud(on)
-            const head = on === undefined ? "" : `cloud switched ${on ? "on" : "off"}\n\n`
-            // resume: false only shows the status; a model turn here would bypass the prompt hook.
-            await ctx.session.synthetic({ sessionID, text: head + (await statusText()), description: "tier router status", resume: false })
+            const head = on === undefined ? "" : `cloud switched ${on ? "on" : "off"}\n`
+            let status: string
+            try {
+              status = await statusText()
+            } catch (err) {
+              status = `tier router status failed: ${describeError(err)}`
+            }
+            await ctx.session.prompt({ sessionID, text: STATUS_ASK + head + status, delivery })
           } catch (err) {
             console.error(LOG, "/router failed:", describeError(err))
           }
