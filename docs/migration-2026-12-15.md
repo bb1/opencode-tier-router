@@ -104,6 +104,14 @@ Checked on the real instance, one dispatch per role agent from a fresh session; 
 
 Each answered. The routing line (`[router] senior → openai/gpt-6.2-sol#medium (openai 64% used)`) was quoted back by the driving model for four of the seven; the other three are confirmed by the database only. The thirteen subagent sessions started in the 40 minutes before the switch show no `model-switched` entry and kept their models. No plugin error in the server log.
 
+## After phase 2
+
+| Change | Backup taken before it |
+|---|---|
+| `policies`: `provider.use` denied for `ninfer` and `lmstudio`. Their blocks and logins stay; their models are hidden. Delete a line to bring a provider back. | `opencode.jsonc.bak-2026-12-15-3` |
+| `senior` tier: `claude-agent/sonnet#medium` (ceiling 70) added after the OpenAI entry, before the local fallback. | `opencode.jsonc.bak-2026-12-15-4` |
+| Pinned plugin copy moved to `v0.1.0-rc3`. `~/.agents/skills/update-agent-models` and `~/.agents/skills/provider-consumption` are links into it; the old `update-agent-models` directory is in `~/.local/share/opencode-tier-router/replaced/`. | |
+
 ## Phase 3: not done
 
 Waits until no orchestrator is running:
