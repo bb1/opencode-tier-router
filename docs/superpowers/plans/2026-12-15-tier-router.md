@@ -19,7 +19,7 @@
 | Primary-session route as a `tier-router` context entry (user decision, not in the original plan) | done |
 | Tag `v0.1.0-rc1` (311 tests, `tsc` clean), pinned copy at `~/.local/share/opencode-tier-router/plugin` | done |
 | Task 9 phase 1 (additive: plugin, tier lists, temporary `tier-canary` agent) and its checks | done |
-| Task 9 phase 2 (role agents on `tier/*`, `orchestrator`, migration doc) | next |
+| Task 9 phase 2 (role agents on `tier/*`, `orchestrator`, migration doc) | done |
 | Task 9 phase 3 (remove provider-specific agents) | waits for the user's word |
 | Follow-up A: `update-agent-models` ships in the plugin and writes a valid tier config | queued |
 | Follow-up B: all-provider consumption skill with runway, in the plugin | queued, last |
@@ -546,16 +546,16 @@ orchestrator: claude-agent/opus#high (ceiling 90), openai/gpt-6.3-astra#medium (
 - [x] **Live check:** one prompt per tier answered by the intended model; a dispatch to `tier-canary` returned `[router] mid → basalt/qwen4-35b-a3b#xhigh (basalt 0 running)`; no plugin ERROR line in the server log.
 - [x] **Fallback:** with the `senior` OpenAI ceiling at 0, `tier/senior` was served by `basalt/qwen4-35b-a3b#xhigh` and the model named the fallback from its context entry; ceiling restored to 90.
 - [x] **ChatGPT reading** compared with the live usage endpoint (5-hour and weekly windows).
-- [ ] **Running counts** return to 0 after the test prompts.
+- [x] **Running counts** return to 0 after the test prompts.
 
-#### Phase 2: switch the role agents
+#### Phase 2: switch the role agents (done)
 
-- [ ] **Step 1: Backup** to the next free `opencode.jsonc.bak-2026-12-15-N`.
-- [ ] **Step 2: Edit.** Set `junior`, `mid`, `senior`, `principal`, `architect`, `qa`, `qa-deep` to their `tier/*` model (`qa` → `tier/mid`, `qa-deep` → `tier/principal`, per the spec's "Config migration" table); keep description, system prompt and permissions. Add `orchestrator` (`mode: "primary"`, `tier/orchestrator`, no new system prompt). Leave every provider-specific agent, `research`, `untrusted-web`, `untrusted-mail`, `compaction` and all provider blocks unchanged.
-- [ ] **Step 3: Validate** as in phase 1.
-- [ ] **Step 4: Live check.** In a fresh session: one dispatch each to `junior`, `mid`, `senior`, `principal`, `architect`, `qa`; record the six routing lines. Check the server log for plugin errors and that sessions already running kept their models.
-- [ ] **Step 5: Remove** the `tier-canary` agent.
-- [ ] **Step 6: Write** `docs/migration-2026-12-15.md` (before and after agent lists, the inventory hits, what each phase changed, rollback: restore the backup). Commit and push.
+- [x] **Step 1: Backup** to the next free `opencode.jsonc.bak-2026-12-15-N`.
+- [x] **Step 2: Edit.** Set `junior`, `mid`, `senior`, `principal`, `architect`, `qa`, `qa-deep` to their `tier/*` model (`qa` → `tier/mid`, `qa-deep` → `tier/principal`, per the spec's "Config migration" table); keep description, system prompt and permissions. Add `orchestrator` (`mode: "primary"`, `tier/orchestrator`, no new system prompt). Leave every provider-specific agent, `research`, `untrusted-web`, `untrusted-mail`, `compaction` and all provider blocks unchanged.
+- [x] **Step 3: Validate** as in phase 1.
+- [x] **Step 4: Live check.** In a fresh session: one dispatch each to `junior`, `mid`, `senior`, `principal`, `architect`, `qa`; record the six routing lines. Check the server log for plugin errors and that sessions already running kept their models.
+- [x] **Step 5: Remove** the `tier-canary` agent.
+- [x] **Step 6: Write** `docs/migration-2026-12-15.md` (before and after agent lists, the inventory hits, what each phase changed, rollback: restore the backup). Commit and push.
 
 #### Phase 3: clean up (on the user's word, when nothing is running)
 

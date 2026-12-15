@@ -1,0 +1,123 @@
+# Config migration, 2026-12-15
+
+What was changed in `~/.config/opencode/opencode.jsonc` to put the role agents on the tier router, and how to undo it.
+
+The migration is phased because orchestrator sessions were running while it happened. Phases 1 and 2 are done. Phase 3 is not.
+
+## Rollback
+
+| To undo | Restore |
+|---|---|
+| Everything (no plugin, agents as before) | `~/.config/opencode/opencode.jsonc.bak-2026-12-15` |
+| Phase 2 only (plugin stays loaded, role agents back on fixed models) | `~/.config/opencode/opencode.jsonc.bak-2026-12-15-2` |
+
+```sh
+cp -p ~/.config/opencode/opencode.jsonc.bak-2026-12-15 ~/.config/opencode/opencode.jsonc
+```
+
+OpenCode picks the file up without a restart. Sessions that were already routed keep the real model they were switched to. A session that is still on a `tier/*` model after a full rollback has no provider behind it; pick a real model in it.
+
+`opencode.jsonc.bak-2026-12-15-2` contains the temporary `tier-canary` agent; delete that agent after restoring it.
+
+The plugin's own state is outside the config: the pinned copy in `~/.local/share/opencode-tier-router/plugin` (a git worktree of this repo at `v0.1.0-rc1`) and its Codex login in `~/.local/share/opencode-tier-router/codex`. Neither is used once the plugin entry is gone.
+
+## Inventory before the change
+
+19 agents:
+
+| Agent | Model |
+|---|---|
+| `compaction` | `basalt/qwen4-35b-a3b-1m#no-thinking` |
+| `research` | `basalt/qwen4-35b-a3b#medium` |
+| `untrusted-web`, `untrusted-mail` | `basalt/qwen4-35b-a3b#low` |
+| `junior` | `basalt/qwen4-35b-a3b#low` |
+| `junior-2` | `corridor-inference/qwen4-35b-a3b#low` |
+| `junior-cloud` | `claude-agent/haiku#medium` |
+| `mid` | `basalt/qwen4-35b-a3b#xhigh` |
+| `mid-2` | `corridor-inference/qwen4-35b-a3b` |
+| `mid-claude` | `claude-agent/sonnet#medium` |
+| `senior` | `openai/gpt-6.2-sol#medium` |
+| `principal` | `claude-agent/opus#high` |
+| `principal-gpt` | `openai/gpt-6.3-astra#medium` |
+| `architect` | `claude-agent/claude-fable-5-2[1m]#medium` |
+| `architect-gpt` | `openai/gpt-6.3-astra#high` |
+| `qa` | `basalt/qwen4-35b-a3b#xhigh` |
+| `qa-2` | `corridor-inference/qwen4-35b-a3b` |
+| `qa-cloud` | `claude-agent/sonnet#medium` |
+| `qa-deep` | `claude-agent/opus#high` |
+
+References to the provider-specific agent names (`junior-2`, `junior-cloud`, `mid-2`, `mid-claude`, `principal-gpt`, `architect-gpt`, `qa-2`, `qa-cloud`) outside `opencode.jsonc`:
+
+| Where | Done about it |
+|---|---|
+| `~/.agents/skills/update-agent-models/SKILL.md` and its test notes | Nothing yet. The skill is rewritten as a follow-up and moves into this plugin. |
+
+No hit in `~/CLAUDE.md`, `~/code/*/AGENTS.md` or `~/code/*/.opencode`.
+
+## Phase 1: add, change nothing
+
+- Plugin entry added to `plugins`, loading the pinned copy, with `cloud: true` and six tiers:
+
+```
+junior:       basalt/qwen4-35b-a3b#low, corridor-inference/qwen4-35b-a3b#low, claude-agent/haiku#medium (ceiling 70)
+mid:          basalt/qwen4-35b-a3b#xhigh, corridor-inference/qwen4-35b-a3b, claude-agent/sonnet#medium (ceiling 70)
+senior:       openai/gpt-6.2-sol#medium (ceiling 90); fallback basalt/qwen4-35b-a3b#xhigh
+principal:    claude-agent/opus#high, openai/gpt-6.3-astra#medium; fallback basalt/qwen4-35b-a3b#xhigh onlyWhenCloudOff
+architect:    claude-agent/claude-fable-5-2[1m]#medium, openai/gpt-6.3-astra#high; fallback basalt/qwen4-35b-a3b#xhigh onlyWhenCloudOff
+orchestrator: claude-agent/opus#high (ceiling 90), openai/gpt-6.3-astra#medium (ceiling 90); fallback basalt/qwen4-35b-a3b#xhigh
+```
+
+- No OpenRouter overflow entry. The key's own credit limit is 1 USD, below the plugin's 10 USD daily cap.
+- A temporary subagent `tier-canary` on `tier/mid` (removed in phase 2).
+- No existing agent was touched.
+
+Checked on the real instance: the six `tier/*` models are listed; `router_status` shows no warnings and reads Claude and ChatGPT usage; one prompt per tier was answered by the intended model; a dispatch to `tier-canary` returned `[router] mid → basalt/qwen4-35b-a3b#xhigh (basalt 0 running)`; with the `senior` ceiling set to 0, `tier/senior` was served by the local fallback and the model named the fallback from its context entry (ceiling restored to 90); running counts were back at 0 afterwards; no plugin error in the server log.
+
+## Phase 2: role agents on tiers
+
+Only the `model` of seven agents changed, and one agent was added. Descriptions, system prompts and permissions are unchanged.
+
+| Agent | Model before | Model now |
+|---|---|---|
+| `junior` | `basalt/qwen4-35b-a3b#low` | `tier/junior` |
+| `mid` | `basalt/qwen4-35b-a3b#xhigh` | `tier/mid` |
+| `senior` | `openai/gpt-6.2-sol#medium` | `tier/senior` |
+| `principal` | `claude-agent/opus#high` | `tier/principal` |
+| `architect` | `claude-agent/claude-fable-5-2[1m]#medium` | `tier/architect` |
+| `qa` | `basalt/qwen4-35b-a3b#xhigh` | `tier/mid` |
+| `qa-deep` | `claude-agent/opus#high` | `tier/principal` |
+| `orchestrator` (new, primary) | | `tier/orchestrator` |
+
+Unchanged: the eight provider-specific agents, `research`, `untrusted-web`, `untrusted-mail`, `compaction`, every provider block.
+
+Checked on the real instance, one dispatch per role agent from a fresh session; each child session's `model-switched` entry in the session database:
+
+| Agent | Switched |
+|---|---|
+| `junior` | `tier/junior` → `basalt/qwen4-35b-a3b#low` |
+| `mid` | `tier/mid` → `basalt/qwen4-35b-a3b#xhigh` |
+| `senior` | `tier/senior` → `openai/gpt-6.2-sol#medium` |
+| `principal` | `tier/principal` → `claude-agent/opus#high` |
+| `architect` | `tier/architect` → `claude-agent/claude-fable-5-2[1m]#medium` |
+| `qa` | `tier/mid` → `basalt/qwen4-35b-a3b#xhigh` |
+| `qa-deep` | `tier/principal` → `claude-agent/opus#high` |
+
+Each answered. The routing line (`[router] senior → openai/gpt-6.2-sol#medium (openai 64% used)`) was quoted back by the driving model for four of the seven; the other three are confirmed by the database only. The thirteen subagent sessions started in the 40 minutes before the switch show no `model-switched` entry and kept their models. No plugin error in the server log.
+
+## Phase 3: not done
+
+Waits until no orchestrator is running:
+
+- Delete `junior-2`, `junior-cloud`, `mid-2`, `mid-claude`, `principal-gpt`, `architect-gpt`, `qa-2`, `qa-cloud`.
+- Reword the role descriptions that mention a provider or one of those agents, and rewrite the agent comment block.
+
+Until then the roster offers both the role agents (routed) and the provider-specific agents (fixed model). The descriptions of some role agents still name a fixed model that no longer applies.
+
+## Updating the plugin
+
+The config loads the pinned copy, not the working checkout, because OpenCode reloads a plugin when its files change.
+
+```sh
+git -C ~/.local/share/opencode-tier-router/plugin checkout --detach <tag>
+cd ~/.local/share/opencode-tier-router/plugin && bun install --production
+```
