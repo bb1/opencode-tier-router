@@ -6,6 +6,7 @@ export type SessionView = { id: string; parentID?: string; model: ModelRef }
 export type RouterDeps = {
   getSession(id: string): Promise<SessionView>
   switchModel(id: string, model: ModelRef): Promise<void>
+  removeSession(id: string): Promise<void>
   store: { get(key: string): Promise<unknown>; set(key: string, v: unknown): Promise<void>; remove(key: string): Promise<void> }
   board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "started" | "finished">
   now: () => number
@@ -92,7 +93,12 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     try {
       await routeSession(sessionID, session)
     } catch (err) {
-      if (err instanceof RouterRefusal || !onTier) throw err
+      if (err instanceof RouterRefusal) {
+        // A subagent's child refused before its first turn holds nothing; it would only linger in the session list.
+        if (onTier && session.parentID !== undefined) await deps.removeSession(sessionID).catch(noop)
+        throw err
+      }
+      if (!onTier) throw err
       throw new RouterFault(err)
     }
   }

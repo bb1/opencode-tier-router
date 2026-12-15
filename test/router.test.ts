@@ -47,6 +47,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
     started: [] as [string, string][],
     finished: [] as string[],
     marked: [] as [string, number, string][],
+    removed: [] as string[],
   }
   const counted = new Map<string, string>() // sessionID → providerID
   const running = (providerID: string) => [...counted.values()].filter((v) => v === providerID).length
@@ -64,6 +65,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
       calls.switchModel.push(model)
       models.set(id, model)
     },
+    async removeSession(id) { calls.removed.push(id) },
     store: {
       async get(k) { return kv.get(k) },
       async set(k, v) { calls.set.push([k, v]); kv.set(k, v) },
@@ -550,6 +552,7 @@ function liveBoard() {
   const deps: RouterDeps = {
     async getSession(id) { await tick(); return { id, parentID: "parent", model: models.get(id) ?? m("tier/mid") } },
     async switchModel(id, model) { await tick(); models.set(id, model) },
+    async removeSession() {},
     store: { async get(k) { return kv.get(k) }, async set(k, v) { await tick(); kv.set(k, v) }, async remove(k) { kv.delete(k) } },
     board,
     now: () => NOW,
@@ -572,4 +575,45 @@ test("a session whose switch fails no longer counts as running (live race fix)",
   const router = createRouter(() => OPTIONS, deps)
   await expect(router.onPrompt("a")).rejects.toBeInstanceOf(RouterFault)
   expect((await board.snapshot(false)).providers.basalt!.running).toBe(0)
+})
+
+const DOWN = { basalt: p("local", "down"), "corridor-inference": p("local", "down"), "claude-agent": p("cloud", "exhausted", { usedPct: 100 }) }
+
+test("a subagent's child refused on its tier model is removed, and the refusal still reaches the caller (live: it lingered)", async () => {
+  const { router, deps, calls, env } = setup("tier/mid")
+  env.providers = DOWN
+  const real = deps.getSession
+  deps.getSession = async (id) => ({ ...(await real(id)), parentID: "parent" })
+  const err = await rejection(router.onPrompt(S))
+  expect(err).toBeInstanceOf(RouterRefusal)
+  expect((err as Error).message).toStartWith("mid unavailable: ")
+  expect(calls.removed).toEqual([S])
+})
+
+test("a refused primary session is kept", async () => {
+  const { router, calls, env } = setup("tier/mid")
+  env.providers = DOWN
+  await expect(router.onPrompt(S)).rejects.toBeInstanceOf(RouterRefusal)
+  expect(calls.removed).toEqual([])
+})
+
+test("a refused child already routed to a real model is kept: it holds earlier turns", async () => {
+  const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
+  const { router, deps, calls, env } = setup("basalt/q#xhigh", { record })
+  env.providers = DOWN
+  const real = deps.getSession
+  deps.getSession = async (id) => ({ ...(await real(id)), parentID: "parent" })
+  await expect(router.onPrompt(S)).rejects.toBeInstanceOf(RouterRefusal)
+  expect(calls.removed).toEqual([])
+})
+
+test("a child refused on an unknown tier is removed too; a failing removal does not hide the refusal", async () => {
+  const { router, deps, env } = setup("tier/nope")
+  env.providers = DOWN
+  const real = deps.getSession
+  deps.getSession = async (id) => ({ ...(await real(id)), parentID: "parent" })
+  deps.removeSession = async () => { throw new Error("remove failed") }
+  const err = await rejection(router.onPrompt(S))
+  expect(err).toBeInstanceOf(RouterRefusal)
+  expect((err as Error).message).toBe('unknown tier "nope"')
 })

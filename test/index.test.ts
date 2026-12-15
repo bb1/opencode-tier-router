@@ -12,7 +12,7 @@ function fakeContext(opts: {
   const hooks: Record<string, Hook> = {}
   const added: { provider?: any; tool?: any; command?: any } = {}
   const storage = new Map<string, unknown>()
-  const calls = { switchModel: [] as unknown[], synthetic: [] as any[], sessionGet: 0, providerGet: [] as string[] }
+  const calls = { switchModel: [] as unknown[], synthetic: [] as any[], sessionGet: 0, providerGet: [] as string[], removed: [] as string[] }
   const reg = { dispose: async () => {} }
   const ctx = {
     options: opts.options,
@@ -49,6 +49,7 @@ function fakeContext(opts: {
         opts.sessions[input.sessionID]!.model = input.model
       },
       synthetic: async (input: any) => void calls.synthetic.push(input),
+      remove: async ({ sessionID }: { sessionID: string }) => void calls.removed.push(sessionID),
       hook: async (name: string, cb: Hook) => ((hooks[`session.${name}`] = cb), reg),
     },
     tool: {
@@ -298,6 +299,13 @@ test("a cloud provider whose entries are all missing from the registry is neithe
   expect(fetched().some((u) => u.startsWith("https://openrouter.ai/"))).toBe(false)
   expect(content).not.toMatch(/^openrouter /m)
   expect(content).toContain('"openrouter/x" is not in the model registry')
+})
+
+test("a refused child session is removed through session.remove (live: it lingered)", async () => {
+  alive = false
+  const { hooks, calls } = await load({ child: { id: "child", parentID: "p", model: { providerID: "tier", id: "mid" } } })
+  await expect(hooks["session.prompt"]!({ sessionID: "child" })).rejects.toThrow(/^mid unavailable: basalt down/)
+  expect(calls.removed).toEqual(["child"])
 })
 
 test("control: the same setup with cloud on does contact the cloud usage endpoint (F6)", async () => {

@@ -128,6 +128,9 @@ export default Plugin.define({
         const model = m.variant === undefined ? { providerID: m.providerID, id: m.id } : { providerID: m.providerID, id: m.id, variant: m.variant }
         await ctx.session.switchModel({ sessionID, model })
       },
+      async removeSession(sessionID) {
+        await ctx.session.remove({ sessionID })
+      },
       store,
       board,
       now: Date.now,
