@@ -1,0 +1,80 @@
+# Live verification (Task 8)
+
+OpenCode **2.5.1**, isolated instance, 2026-12-15. Only the local providers
+`basalt` and `corridor-inference` served model calls. Nothing under
+`~/.config/opencode`, `~/.local/share/opencode`, `~/.claude` or `~/.codex` was
+written.
+
+## Setup
+
+```sh
+LIVE=/some/dir/outside/the/repo
+scripts/isolated.sh "$LIVE" [--cloud-off] [--closed-local] [--cloud-entries] [--plugin <path>] > "$LIVE/env.sh"
+source "$LIVE/env.sh"     # XDG_{CONFIG,DATA,STATE,CACHE}_HOME under $LIVE; OPENCODE_* unset
+cd "$LIVE"
+```
+
+`isolated.sh` copies the two local provider blocks from the user's config at
+run time into `$LIVE/xdg/config/opencode/opencode.json` (mode 600, never
+printed). It also adds the plugin with tiers `mid` (basalt `#low`, corridor),
+`plain` (corridor, no variant) and `senior` (cloud entries plus a basalt
+fallback), with `codexHome=$LIVE/codex`. The agents are `mid`, `plain` and
+`senior`. Provider `live-orchestrator` is a copy of basalt for the orchestrator;
+`--closed-local` leaves it open.
+
+Every command below ran with `--standalone`. Abbreviations:
+
+- `ORCH` = `-m live-orchestrator/qwen4-35b-a3b#low`. Before that provider existed, `-m basalt/qwen4-35b-a3b#low` was used.
+- `RUN` = `opencode run --standalone --archived --auto`.
+
+Some checks needed a helper plugin in `$LIVE/debug`, outside the repo. It was
+added to `plugins` after the router. It logs `session.get().model` from its own
+`prompt` hook, and it has a command `echoargs` that logs its input.
+
+Totals: **17 PASS, 1 FAIL, 2 DEFERRED**. 4 defects were found; 3 are fixed, and 1 needs a design decision.
+
+## Brief steps
+
+| # | Command | Observed | Result |
+|---|---|---|---|
+| 1 | `opencode models --standalone` | Lists `tier/mid` and `tier/senior` (and later `tier/plain`). | PASS |
+| 1 | `RUN -m tier/mid "Reply PONG"` | **First run:** exit 1, `RouterRefusal: unknown tier "mid"`. `ctx.model.list()` during setup returned only the 11 built-in `opencode/*` models; the config providers and `tier/*` appeared later (16 models at prompt time). Every entry was dropped. **After fix `cb1158d`:** `PONG`. | PASS (after fix) |
+| 2 | `RUN --format json ORCH 'Call the subagent tool once with agent "mid", description "ping" and prompt "Reply with exactly: A". Then quote, verbatim and in full, the very first line of the tool result …'` | Tool result line 1: `[router] mid → basalt/qwen4-35b-a3b#low (basalt 0 running)`; the orchestrator quoted it. In 2.5.1 the subagent runs in the background: the tool completes at launch and the reply comes later as `<background-result>`. The routing line is on the launch receipt. | PASS |
+| 3 | `RUN --format json ORCH 'In one single step, make two subagent tool calls in parallel: both with agent "mid" …'` | **First run:** both `[router] mid → basalt/qwen4-35b-a3b#low (basalt 0 running)`. Each child read its snapshot before the other counted as running. **After fix `b31c47a`:** `… → basalt/qwen4-35b-a3b#low (basalt 0 running)` and `… → corridor-inference/qwen4-35b-a3b (corridor-inference 0 running)`. | PASS (after fix) |
+| 4a | `RUN ORCH '… agent "senior" …'` | `[router] senior → basalt/qwen4-35b-a3b#low (fallback: no models)`. In isolation, senior's cloud entries are not in the registry, so they are dropped and the reason is "no models". With `--cloud-entries --cloud-off` it reads `(fallback: claude-agent cloud off)`. | PASS |
+| 4b | `isolated.sh $LIVE --closed-local`; `RUN ORCH '… agent "mid" …'` | The tool error the orchestrator got: `mid unavailable: basalt down, corridor-inference down`. | PASS |
+| 4c | `opencode api --standalone GET /api/session` (`session list` shows top-level sessions only) | **Before the fix:** the refused child `ping` was still listed, model `tier/mid`, no outcome. **After fix `b455f6a`:** no child is left for the refusing orchestrator session, and the refusal text is unchanged. | PASS (after fix) |
+| 5 | Plugin copy in `$LIVE/plugin-failclosed` with the `prompt` hook behind `TIER_ROUTER_DISABLE_RESOLVE=1`, a switch that exists only in that copy. `isolated.sh $LIVE --plugin $LIVE/plugin-failclosed`; `TIER_ROUTER_DISABLE_RESOLVE=1 RUN --print-logs -m tier/mid "Reply PONG"` | exit 1, `Cannot connect to API: ECONNREFUSED`, 3.4 s, 2 ECONNREFUSED log lines. Control with the retry hook also disabled (`TIER_ROUTER_DISABLE_RETRY_VETO=1`, same copy): 91.8 s, 12 lines (retries). | PASS |
+| 6 | `isolated.sh $LIVE --cloud-off --cloud-entries`; `strace -f -qq -e trace=connect,sendto,sendmmsg,sendmsg -s 300 -o step6.strace opencode run --standalone … ORCH 'First call the router_status tool once. Then call the subagent tool once with agent "senior" …'` | Status `cloud: off`; `senior → basalt/qwen4-35b-a3b#low (fallback: claude-agent cloud off)`. 15 `connect()` calls to 3 addresses: loopback (7) and the local provider endpoints (8). None to an address of `claude.ai`, `chatgpt.com`, `auth.openai.com` or `openrouter.ai` (resolved with `getent ahosts`). No DNS packets at all. | PASS |
+| 7 | `RUN --format json ORCH` (debug plugin loaded): `1. subagent agent "plain" … 3. bash: touch <repo>/src/index.ts && sleep 8  4. subagent again with the same sessionID …` | No reload exists inside a standalone instance. `opencode reload` and `api` start their own private server, and `serve`/`acp` take no `--standalone`. So the reload was done by the plugin file watcher: the orchestrator touched `src/index.ts` from its bash tool (mtime only). The log shows `loading plugin` 3 times (2 reloads) in one process. The second dispatch to the same child returned `[router] plain → corridor-inference/qwen4-35b-a3b (sticky)`. Storage (`kv` table, `opencode.db`) holds exactly one record for the child: `{"tier":"plain","current":{"providerID":"corridor-inference","id":"qwen4-35b-a3b"},"via":"models"}`. | PASS |
+| 8 | One-off script outside the repo: `loadCodexToken` on the plugin's own `codexHome` with `now = exp − 2 h`, then `openaiSource(...).read()`. `last_refresh` was kept at the real time by wrapping `writeAtomic`. | `auth.openai.com` 200; `auth.json` rewritten; mode `600`; no save failure. Usage `chatgpt.com` 200: `state: "ok"`, `usedPct: 48`, `resetsAt: 2026-12-20T21:10:33Z`. Ran once. | PASS |
+
+## Extra checks
+
+| # | Check | How | Observed | Result |
+|---|---|---|---|---|
+| 1 | `/router cloud off`: `prompt.text` and effect | `opencode run "/…"` sends the text as a plain prompt; it does not run commands. Commands were invoked with `opencode api --standalone POST /api/session/<id>/command -d '{"name":"echoargs","text":"cloud off"}'`, and from `opencode mini --standalone --session <id>` driven through a pty. | The executor gets `{"sessionID","prompt":{"text":"cloud off"},"delivery":"steer"}`: the arguments only, without `/router`. The status it produced starts `cloud switched off` / `cloud: off`. | PASS |
+| 2 | `/router` status shows without a model turn | Same as above, session created on `tier/mid` (`POST /api/session -d '{"model":{"providerID":"tier","id":"mid"}}'`); then `session_inbox` and `session_message` read with sqlite3. | No model turn is started, but **nothing is shown either.** `synthetic(…, resume: false)` puts the status in the session **inbox** (`type synthetic`, `delivery steer`). On the next user prompt both queued statuses entered the transcript and the model context (seq 7, 8) before the user's message (seq 9). With `resume: true` (scratch copy) a model turn starts **without the `prompt` hook**. On `tier/mid` it went to the closed port and failed at once (`provider.transport`, ECONNREFUSED). | **FAIL**, needs a design decision |
+| 3 | `ctx.model.list()` at setup | Debug plugin, `model.list()` in setup and in `prompt` | Setup: 11 built-in models, no local providers. Prompt time: both local providers and `tier/*` present. Fixed in `cb1158d`, which checks before each prompt and status. `router_status` then warns only about senior's cloud entries, which are absent in isolation. | PASS (after fix) |
+| 4 | `ModelInfo.id` is what `switchModel` needs | Debug plugin dumps `model.list()`; routed sessions run | `id` is the config key (`qwen4-35b-a3b`) and `modelID` is the backend's name. Switching to `{providerID, id}` with the key works (Steps 1–3). | PASS |
+| 5 | Local probes `ok`; corridor `/models` without a key | Script printing only status codes; `router_status` | Both endpoints answer `GET /models` with 200 without a key. Status: `basalt ok`, `corridor-inference ok`. No fix needed. | PASS |
+| 6 | `session.get` right after the switch; variant-less round trip | Debug plugin's `prompt` hook runs after the router's | Same prompt: `{"id":"qwen4-35b-a3b","providerID":"corridor-inference","variant":"default"}`. The second prompt in the same child session was routed `(sticky)` (Step 7). | PASS |
+| 7 | Refusal reaches the orchestrator bare | Step 4b | `mid unavailable: basalt down, corridor-inference down`, with no `RouterRefusal:` prefix. | PASS |
+| 8 | Subagent result has `output.sessionID` and `content`; routing line first | Steps 2, 3 | The hook found the child ID in `output`. `content` is `[{routing line}, {receipt}]`, and the orchestrator quoted the routing line as line 1. | PASS |
+| 9 | `cloud: false` contacts no cloud host | Step 6 | No connection to the four hosts. | PASS |
+| 10 | Refused child lingers | Step 4c | It lingered; fixed in `b455f6a`. | PASS (after fix) |
+
+## Deferred to the real instance
+
+| Item | Why |
+|---|---|
+| Integration IDs `openai` / `openrouter` for the login check, and `resolve` returning `type: "key"` | No cloud login may exist in the isolated instance. |
+| Claude's source as wired to a real `claude-agent` provider | `claude-agent` is not installed in isolation. Incidentally, one status read in this session showed `claude-agent ok 14% resets Tue 02:59`: one read-only usage request with the existing Claude Code login. It happened because of an intermediate state of fix `cb1158d`, which the final fix removes. |
+
+## Fixes
+
+| Commit | Defect | Test |
+|---|---|---|
+| `cb1158d` | Tier entries were checked against a registry that is incomplete during setup, so every tier was dropped. The board now reads only the providers of entries that pass the check. | `test/index.test.ts` "the registry is incomplete during setup …", "registry warnings are replaced …", "a cloud provider whose entries are all missing …"; `test/board.test.ts` "`active` …" |
+| `b31c47a` | Sessions routed at the same moment all picked the same local provider. | `test/router.test.ts` "two sessions routed at once spread over the local group"; `test/board.test.ts` "recount()" |
+| `b455f6a` | A refused child session stayed in the session list. | `test/router.test.ts` "a subagent's child refused …" (and 3 more); `test/index.test.ts` "a refused child session is removed …" |
