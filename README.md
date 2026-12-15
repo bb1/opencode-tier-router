@@ -155,7 +155,7 @@ Every request that carries a token or key (Claude usage, ChatGPT usage, Codex to
 - The cap is checked when a session is switched to an overflow entry. Sessions already running there may finish above it.
 - **The real hard stop is a credit limit set on the OpenRouter key itself.** Set one; `dailyCapUSD` is a routing rule, not a guarantee.
 - Each overflow routing line shows today's spend against the cap, for example `[router] principal → openrouter/openai/gpt-6.3-astra (overflow: $3.20 of $10 today)`.
-- A primary session shows no routing line of its own (see "Visibility"). A session you start yourself on a tier with an overflow entry therefore gives no notice in the session when it starts spending. Keep primary agents on tiers without overflow entries, and use `/router` to see the current route.
+- A primary session shows no routing line of its own (see "Visibility"). A session you start yourself on a tier with an overflow entry therefore gives you no notice in the session when it starts spending. Only its model is told, with today's spend, and asked to mention the cost if you ask for long or repeated work. Keep primary agents on tiers without overflow entries, and use `/router` to see the current route.
 
 ## Visibility
 
@@ -163,8 +163,17 @@ Every request that carries a token or key (Claude usage, ChatGPT usage, Codex to
   - In OpenCode 2.5.1 subagents run in the background. The tool returns a launch receipt at once, and the routing line is the receipt's first line.
   - The subagent's reply arrives later as a separate background-result message, without a routing line.
   - A follow-up sent to the same child session gets a routing line of its own, for example `(sticky)`.
-- **Primary sessions.** A session without a parent has no subagent result to carry the line. When its route is not sticky (a first route, a change of model, a fallback, an overflow entry, a return from fallback or overflow), the plugin writes a log line: `[tier-router] session <id>: [router] …`. A sticky route logs nothing.
-  - Nothing is posted into the session. In OpenCode 2.5.1 a synthetic message posted from the `prompt` hook reaches the model, but neither the TUI nor `opencode mini` shows it; showing the line would cost a model turn. Use `router_status` or `/router` to see the routing.
+- **Primary sessions.** A session without a parent has no subagent result to carry the line. Its route is given to the **model** instead, as a session instruction entry with key `tier-router`. OpenCode adds it to the session's instructions as a `<context key="tier-router">` block. This queues no message and starts no turn.
+  - On every route that is not sticky (a first route, a change of model, a fallback, an overflow entry, a return from fallback or overflow), the entry is set to one of:
+    - `This session uses tier "mid", currently served by basalt/qwen4-35b-a3b#low.`
+    - `This session uses tier "senior", currently served by the local fallback basalt/qwen4-35b-a3b#low because openai exhausted until 14:10. Answers may be weaker than usual for this tier; say so when it matters.`
+    - `This session uses tier "principal", currently served by the paid overflow model openrouter/openai/gpt-6.3-astra ($3.20 of $10 spent today). Mention the cost if the user asks for long or repeated work.`
+  - A sticky route leaves the entry as it is.
+  - When the plugin releases the session (a model picked by hand, or the tier removed from the config), it removes the entry. OpenCode then tells the model that the `tier-router` context no longer applies.
+  - Live on 2.5.1, the entry is in the model's request from the very first turn, and the model answers "which tier and model are you on?" from it.
+  - Each such route is also logged: `[tier-router] session <id>: [router] …`. A failure to set or remove the entry is logged and never holds or fails the prompt.
+  - **You still see no line of your own** in the session: the entry is not a message, and the TUI and `opencode mini` show none. (A synthetic message was tried first: it reached the model, but no client showed it.) Use `router_status` or `/router` to see the routing yourself.
+  - Child sessions get no entry; their line goes on the subagent result as above.
 - **Status.** The `router_status` tool and the `/router` command show:
   - whether cloud is on;
   - per provider: state, used %, reset time, running sessions and overflow spend today;
