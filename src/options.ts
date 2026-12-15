@@ -1,5 +1,6 @@
+import { realpathSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, resolve, sep } from "node:path"
 import { formatModel, isCloud, type Entry, type Fallback, type ModelRef, type Options, type Tier } from "./types.ts"
 
 /** Splits "provider/id#variant" on the first "/" and the last "#". Throws when there is no "/". */
@@ -23,7 +24,33 @@ const DEFAULTS = {
   cooldownMinutes: 15,
 } as const
 
-const defaultCodexHome = (): string => join(homedir(), ".local/share/opencode-tier-router/codex")
+const defaultCodexHome = (home: string): string => join(home, ".local/share/opencode-tier-router/codex")
+
+/** Where the user's home is, and how a path's symlinks are resolved (undefined when it does not exist). */
+export type OptionsEnv = { home: string; realpath: (p: string) => string | undefined }
+
+const defaultEnv = (): OptionsEnv => ({
+  home: homedir(),
+  realpath: (p) => {
+    try {
+      return realpathSync(p)
+    } catch {
+      return undefined
+    }
+  },
+})
+
+/** Whether `dir`, lexically or after following symlinks, is or is inside the real Codex or Claude login. */
+function isRealLoginDir(dir: string, env: OptionsEnv): boolean {
+  const forbidden = [".codex", ".claude"].flatMap((name) => {
+    const p = join(env.home, name)
+    const real = env.realpath(p)
+    return real === undefined ? [p] : [p, real]
+  })
+  const lexical = resolve(dir)
+  const candidates = [lexical, env.realpath(lexical)].filter((p): p is string => p !== undefined)
+  return candidates.some((c) => forbidden.some((f) => c === f || c.startsWith(f + sep)))
+}
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v)
@@ -35,13 +62,13 @@ const isNonNegative = (v: unknown): v is number => typeof v === "number" && Numb
  * to `errors` and is skipped (settings fall back to their default). A tier left
  * without a local model, in `models` or as `fallback`, is dropped.
  */
-export function parseOptions(raw: unknown): { options: Options; errors: string[] } {
+export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { options: Options; errors: string[] } {
   const errors: string[] = []
   const options: Options = {
     cloud: DEFAULTS.cloud,
     overflow: { ...DEFAULTS.overflow },
     cooldownMinutes: DEFAULTS.cooldownMinutes,
-    codexHome: defaultCodexHome(),
+    codexHome: defaultCodexHome(env.home),
     tiers: {},
   }
   if (!isRecord(raw)) {
@@ -58,8 +85,10 @@ export function parseOptions(raw: unknown): { options: Options; errors: string[]
     else errors.push("\"cooldownMinutes\" must be a number >= 0")
   }
   if (raw.codexHome !== undefined) {
-    if (typeof raw.codexHome === "string" && raw.codexHome !== "") options.codexHome = raw.codexHome
-    else errors.push("\"codexHome\" must be a non-empty path")
+    if (typeof raw.codexHome !== "string" || raw.codexHome === "") errors.push("\"codexHome\" must be a non-empty path")
+    else if (isRealLoginDir(raw.codexHome, env)) {
+      errors.push("\"codexHome\" must not be ~/.codex or ~/.claude or inside them (the real logins); the default is used")
+    } else options.codexHome = raw.codexHome
   }
   if (raw.overflow !== undefined) parseOverflow(raw.overflow, options, errors)
 

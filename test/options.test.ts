@@ -115,3 +115,31 @@ test("A1: a custom overflow.provider is honoured", () => {
   expect(errors[0]).toContain("openrouter/z")
   expect(options.tiers.mid!.models.map((e) => [e.model.providerID, e.overflow])).toEqual([["basalt", false], ["openai", true], ["openrouter", false]])
 })
+
+// ---- final review B2: codexHome must not be the real Codex or Claude login ----
+
+test("B2: a codexHome at or inside <home>/.codex or <home>/.claude is an error and the default is used", () => {
+  const env = { home: "/h", realpath: (p: string) => p }
+  for (const bad of ["/h/.codex", "/h/.codex/", "/h/.claude", "/h/.claude/sub/dir", "/h/x/../.codex"]) {
+    const { options, errors } = parseOptions({ codexHome: bad, tiers: {} }, env)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('"codexHome"')
+    expect(options.codexHome).toBe("/h/.local/share/opencode-tier-router/codex")
+  }
+})
+
+test("B2: a codexHome that resolves through a symlink into <home>/.codex is rejected", () => {
+  const env = { home: "/h", realpath: (p: string) => (p === "/data/link" ? "/h/.codex" : p) }
+  const { options, errors } = parseOptions({ codexHome: "/data/link", tiers: {} }, env)
+  expect(errors).toHaveLength(1)
+  expect(options.codexHome).toBe("/h/.local/share/opencode-tier-router/codex")
+})
+
+test("B2: neighbours of the forbidden directories are accepted", () => {
+  const env = { home: "/h", realpath: (p: string) => p }
+  for (const ok of ["/h/.codexx", "/h/.local/share/x/codex", "/other/.codex"]) {
+    const { options, errors } = parseOptions({ codexHome: ok, tiers: {} }, env)
+    expect(errors).toEqual([])
+    expect(options.codexHome).toBe(ok)
+  }
+})
