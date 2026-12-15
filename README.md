@@ -11,7 +11,7 @@ Paid OpenRouter overflow keeps the top tiers available, under a daily spend cap.
 - The plugin registers a provider `tier` whose models are the configured tier names. It has no backend: its base URL is a closed local port.
 - Each prompt passes the plugin's `prompt` hook. This includes the first prompt of a subagent's child session.
   - When the session's model is `tier/<name>`, the plugin chooses a real model and switches the session to it for that same prompt.
-  - When no model is eligible, the plugin refuses with the reasons and reset times. For a subagent, that text reaches the orchestrator as the tool error.
+  - When no model is eligible, the plugin refuses with the reasons and reset times. For a subagent, that text reaches the orchestrator as the tool error, and the refused child session, which never ran a turn, is removed.
 - A routed session is sticky. It keeps its model while that model stays eligible.
   - If you pick another model by hand, the plugin stops managing the session.
   - If you pick a `tier/*` model again, the plugin manages it again.
@@ -82,10 +82,12 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
 - A fallback written as `{ "model", "onlyWhenCloudOff": true }` is used only when cloud is off or has no login. When cloud is configured but dry, the tier refuses instead.
 - A provider is local when it has no limit source. The providers with a limit source are `claude-agent`, `openai` and `openrouter`.
 - Every tier needs a local model, in `models` or as `fallback`. The fallback must be local.
-- At load, each entry is checked against OpenCode's model registry (provider and model id; the variant is not checked).
+- Before each prompt and each status, every entry is checked against OpenCode's model registry (provider and model id; the variant is not checked).
+  - This is not done at load: during plugin setup, OpenCode 2.5.1's registry lists only its built-in models, not the configured providers.
   - An unknown entry is dropped.
-  - A tier left without a local model is dropped.
+  - A tier left without a local model is dropped. Its `tier/*` model stays in the picker and fails with `unknown tier`.
   - Each drop is listed under `warnings:` in the status.
+  - Only the providers of entries that pass are probed or read. A provider that appears later, for example after a login, is used from the next prompt without a reload.
 
 ## Policy
 
@@ -112,7 +114,7 @@ Reactive layer: a quota error vetoes the retry, so the session fails at once wit
 
 Every tier then resolves to its local entries or its fallback.
 
-`/router cloud off` and `/router cloud on` flip the switch at run time, until the next restart.
+`/router cloud off` and `/router cloud on` flip the switch at run time, until the next restart. See "Visibility" for how `/router` answers.
 
 ## ChatGPT usage
 
@@ -139,12 +141,23 @@ The Claude usage is read with the Claude Code login in `~/.claude/.credentials.j
 
 ## Visibility
 
-- **Routing line.** When a subagent finishes, the plugin puts one line in front of its result. The orchestrator reads that line, for example `[router] mid → corridor-inference/qwen4-35b-a3b (corridor-inference 0 running)`.
-- **`router_status` tool** and **`/router` command.** They show:
+- **Routing line.** When a subagent is launched, the plugin puts one line in front of the subagent tool's result. The orchestrator reads that line, for example `[router] mid → corridor-inference/qwen4-35b-a3b (corridor-inference 0 running)`.
+  - In OpenCode 2.5.1 subagents run in the background. The tool returns a launch receipt at once, and the routing line is the receipt's first line.
+  - The subagent's reply arrives later as a separate background-result message, without a routing line.
+  - A follow-up sent to the same child session gets a routing line of its own, for example `(sticky)`.
+- **Status.** The `router_status` tool and the `/router` command show:
   - whether cloud is on;
   - per provider: state, used %, reset time, running sessions and overflow spend today;
   - per tier: the model it would use now and why;
   - config warnings.
+- **`/router`.** The command:
+  1. applies `cloud on` or `cloud off` if given;
+  2. builds the status, preceded by `cloud switched on` or `cloud switched off` when the switch was given;
+  3. submits it as a normal prompt in the current session: `Show me this tier router status exactly as it is, in a code block, with no commentary and no tool calls:`, followed by the status.
+  - The model shows it at once. This costs one small model turn.
+  - The prompt passes the `prompt` hook like any other, so a session on a `tier/*` model is routed first.
+  - If the status cannot be built, the prompt carries `tier router status failed: <short error>` instead.
+- **Typing `/router`.** Type it in the TUI or `opencode mini`. `opencode run "/router"` does not run commands in 2.5.1: it sends the text to the model as a plain prompt. To run a command from a script, use the session command endpoint, `POST /api/session/<id>/command` with `{"name":"router","text":"cloud off"}`.
 
 ## Compatibility
 

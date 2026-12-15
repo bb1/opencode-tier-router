@@ -9,7 +9,7 @@ written.
 
 ```sh
 LIVE=/some/dir/outside/the/repo
-scripts/isolated.sh "$LIVE" [--cloud-off] [--closed-local] [--cloud-entries] [--plugin <path>] > "$LIVE/env.sh"
+scripts/isolated.sh "$LIVE" [--cloud-on] [--closed-local] [--cloud-entries] [--plugin <path>] > "$LIVE/env.sh"
 source "$LIVE/env.sh"     # XDG_{CONFIG,DATA,STATE,CACHE}_HOME under $LIVE; OPENCODE_* unset
 cd "$LIVE"
 ```
@@ -17,8 +17,19 @@ cd "$LIVE"
 `isolated.sh` copies the two local provider blocks from the user's config at
 run time into `$LIVE/xdg/config/opencode/opencode.json` (mode 600, never
 printed). It also adds the plugin with tiers `mid` (basalt `#low`, corridor),
-`plain` (corridor, no variant) and `senior` (cloud entries plus a basalt
-fallback), with `codexHome=$LIVE/codex`. The agents are `mid`, `plain` and
+`plain` (corridor, no variant) and `senior` (a basalt fallback), with
+`codexHome=$LIVE/codex`.
+
+The script's defaults changed during the second pass:
+
+- `cloud` is now `false` unless `--cloud-on` is given.
+- `senior` has a cloud entry, a fake `claude-agent/opus#high`, only with `--cloud-entries`.
+
+The first-pass runs below (Steps 1–8, checks 1 and 3–10) used the earlier
+script: `cloud: true` unless `--cloud-off` was given, and `senior` carried
+`openai/gpt-5.2#medium` and `claude-agent/opus#high`. Both were dropped by the
+registry check, because neither provider exists in isolation. The check 2
+runs used the new defaults. The agents are `mid`, `plain` and
 `senior`. Provider `live-orchestrator` is a copy of basalt for the orchestrator;
 `--closed-local` leaves it open.
 
@@ -31,7 +42,7 @@ Some checks needed a helper plugin in `$LIVE/debug`, outside the repo. It was
 added to `plugins` after the router. It logs `session.get().model` from its own
 `prompt` hook, and it has a command `echoargs` that logs its input.
 
-Totals: **17 PASS, 1 FAIL, 2 DEFERRED**. 4 defects were found; 3 are fixed, and 1 needs a design decision.
+Totals: **18 PASS, 0 FAIL, 2 DEFERRED**. 4 defects were found and fixed.
 
 ## Brief steps
 
@@ -54,7 +65,7 @@ Totals: **17 PASS, 1 FAIL, 2 DEFERRED**. 4 defects were found; 3 are fixed, and 
 | # | Check | How | Observed | Result |
 |---|---|---|---|---|
 | 1 | `/router cloud off`: `prompt.text` and effect | `opencode run "/…"` sends the text as a plain prompt; it does not run commands. Commands were invoked with `opencode api --standalone POST /api/session/<id>/command -d '{"name":"echoargs","text":"cloud off"}'`, and from `opencode mini --standalone --session <id>` driven through a pty. | The executor gets `{"sessionID","prompt":{"text":"cloud off"},"delivery":"steer"}`: the arguments only, without `/router`. The status it produced starts `cloud switched off` / `cloud: off`. | PASS |
-| 2 | `/router` status shows without a model turn | Same as above, session created on `tier/mid` (`POST /api/session -d '{"model":{"providerID":"tier","id":"mid"}}'`); then `session_inbox` and `session_message` read with sqlite3. | No model turn is started, but **nothing is shown either.** `synthetic(…, resume: false)` puts the status in the session **inbox** (`type synthetic`, `delivery steer`). On the next user prompt both queued statuses entered the transcript and the model context (seq 7, 8) before the user's message (seq 9). With `resume: true` (scratch copy) a model turn starts **without the `prompt` hook**. On `tier/mid` it went to the closed port and failed at once (`provider.transport`, ECONNREFUSED). | **FAIL**, needs a design decision |
+| 2 | `/router` shows its status | **First pass:** sessions created with `opencode api --standalone POST /api/session -d '{"model":{…}}'`; `/router` sent via the command endpoint and via `opencode mini --standalone --session <id>` on a pty; then `session_inbox` and `session_message` read with sqlite3. **Second pass**, after fix `f9f983c`, with the new script defaults: `opencode mini --standalone --session <id>`, typing `/router` (or `/router cloud off`), waiting 2 s, then Enter. When text and Enter arrive together, mini sends `/router` to the model as plain text. | **First pass, FAIL:** `synthetic(…, resume: false)` only put the status in the session **inbox** (`delivery steer`). Nothing was shown, and the queued statuses entered the transcript and model context at the next user prompt. `resume: true` (scratch copy) started a turn **without the `prompt` hook**, which failed on `tier/mid` (closed port). **Second pass, (a) session on `basalt/qwen4-35b-a3b#low`, `/router`:** user message `Show me this tier router status exactly as it is, …` followed by the status. The answer is the status, verbatim in a code block, with no tool calls. **(b) Session on `tier/mid`, `/router cloud off`:** `model-switched` `tier/mid` → `basalt/qwen4-35b-a3b#low` before the turn, and record `{"tier":"mid","current":{…basalt…#low},"via":"models"}` stored. The answer is a code block starting `cloud switched off` / `cloud: off`. | PASS (after fix) |
 | 3 | `ctx.model.list()` at setup | Debug plugin, `model.list()` in setup and in `prompt` | Setup: 11 built-in models, no local providers. Prompt time: both local providers and `tier/*` present. Fixed in `cb1158d`, which checks before each prompt and status. `router_status` then warns only about senior's cloud entries, which are absent in isolation. | PASS (after fix) |
 | 4 | `ModelInfo.id` is what `switchModel` needs | Debug plugin dumps `model.list()`; routed sessions run | `id` is the config key (`qwen4-35b-a3b`) and `modelID` is the backend's name. Switching to `{providerID, id}` with the key works (Steps 1–3). | PASS |
 | 5 | Local probes `ok`; corridor `/models` without a key | Script printing only status codes; `router_status` | Both endpoints answer `GET /models` with 200 without a key. Status: `basalt ok`, `corridor-inference ok`. No fix needed. | PASS |
@@ -77,4 +88,5 @@ Totals: **17 PASS, 1 FAIL, 2 DEFERRED**. 4 defects were found; 3 are fixed, and 
 |---|---|---|
 | `cb1158d` | Tier entries were checked against a registry that is incomplete during setup, so every tier was dropped. The board now reads only the providers of entries that pass the check. | `test/index.test.ts` "the registry is incomplete during setup …", "registry warnings are replaced …", "a cloud provider whose entries are all missing …"; `test/board.test.ts` "`active` …" |
 | `b31c47a` | Sessions routed at the same moment all picked the same local provider. | `test/router.test.ts` "two sessions routed at once spread over the local group"; `test/board.test.ts` "recount()" |
+| `f9f983c` | `/router` status was never shown: it was queued in the inbox for the next turn. It is now posted with `session.prompt`. | `test/index.test.ts` "/router posts the status through session.prompt …", "/router cloud on …", "/router cloud off …", "/router whose status cannot be built …", "/router: a failing session.prompt is logged …" |
 | `b455f6a` | A refused child session stayed in the session list. | `test/router.test.ts` "a subagent's child refused …" (and 3 more); `test/index.test.ts` "a refused child session is removed …" |

@@ -1,39 +1,43 @@
 #!/usr/bin/env bash
 # Prepares an isolated OpenCode instance for the live checks in test/live/README.md.
 #
-   scripts/isolated.sh <dir> [--cloud-off] [--closed-local] [--cloud-entries] [--plugin <path>]
+#   scripts/isolated.sh <dir> [--cloud-on] [--closed-local] [--cloud-entries] [--plugin <path>]
 #
 # Creates <dir>/xdg/{config/opencode,data,state,cache} and writes
 # <dir>/xdg/config/opencode/opencode.json (mode 600) holding:
 #   - the `basalt` and `corridor-inference` provider blocks, copied at run time
 #     from ~/.config/opencode/opencode.jsonc (override with TIER_ROUTER_SOURCE_CONFIG);
 #     they are never printed;
-#   - this plugin (or --plugin <path>) with test tiers and codexHome=<dir>/codex,
+#   - this plugin (or --plugin <path>) with test tiers, cloud: false unless
+#     --cloud-on, no cloud entries unless --cloud-entries, and codexHome=<dir>/codex,
 #     so the real Codex login is never touched;
 #   - provider `live-orchestrator`, a copy of `basalt` that --closed-local leaves open,
 #     for the orchestrator (`-m live-orchestrator/qwen4-35b-a3b#low`);
 #   - agents `mid` (tier/mid), `senior` (tier/senior) and `plain` (tier/plain).
 # Then prints the exports to run OpenCode inside it. Always add --standalone.
 #
-#   --cloud-off     plugin option cloud: false
+#   --cloud-on      plugin option cloud: true (default: false; --cloud-off is accepted
+#                   and changes nothing)
 #   --closed-local  both local providers' base URLs point at a closed port
 #   --plugin <path> load the plugin from <path> instead of this checkout
-#   --cloud-entries also add provider `claude-agent` with model `opus`, a copy of
-#                   basalt, so senior's cloud entry passes the registry check
-#                   (it serves from basalt; with a Claude Code login present the
-#                   plugin reads Claude usage when cloud is on)
+#   --cloud-entries give senior a cloud entry, `claude-agent/opus#high`, and add
+#                   provider `claude-agent` with model `opus`, a copy of basalt,
+#                   so the entry passes the registry check. Without it no tier has
+#                   a cloud entry. With a Claude Code login present and --cloud-on
+#                   the plugin would read Claude usage: never combine the two.
 set -euo pipefail
 
-usage() { echo "usage: $0 <dir> [--cloud-off] [--closed-local] [--cloud-entries] [--plugin <path>]" >&2; exit 2; }
+usage() { echo "usage: $0 <dir> [--cloud-on] [--closed-local] [--cloud-entries] [--plugin <path>]" >&2; exit 2; }
 [ $# -ge 1 ] || usage
 dir=$1; shift
 repo=$(cd "$(dirname "$0")/.." && pwd)
 plugin=$repo
-cloud=true
+cloud=false
 closed=false
 cloudEntries=false
 while [ $# -gt 0 ]; do
   case $1 in
+    --cloud-on) cloud=true ;;
     --cloud-off) cloud=false ;;
     --closed-local) closed=true ;;
     --cloud-entries) cloudEntries=true ;;
@@ -82,10 +86,7 @@ const config = {
         mid: { models: ["basalt/qwen4-35b-a3b#low", "corridor-inference/qwen4-35b-a3b"] },
         plain: { models: ["corridor-inference/qwen4-35b-a3b"] }, // no variant: OpenCode reports "default"
         senior: {
-          models: [
-            { model: "openai/gpt-5.2#medium", ceiling: 90 },
-            { model: "claude-agent/opus#high", ceiling: 90 },
-          ],
+          models: env.CLOUD_ENTRIES === "true" ? [{ model: "claude-agent/opus#high", ceiling: 90 }] : [],
           fallback: "basalt/qwen4-35b-a3b#low",
         },
       },
