@@ -203,7 +203,8 @@ test("A2: principal-style, every cloud entry dropped, cloud on → refuse naming
   const msg = expectRefuse(choose(droppedAll(principal), snap(true, { basalt: p("local", "ok") }), opts))
   expect(msg).toBe(
     "principal unavailable: openai/astra#high not in the model registry, claude-agent/opus#high not in the model registry, " +
-      "openrouter/openai/astra not in the model registry, fallback basalt/q#xhigh only when cloud is off",
+      "openrouter/openai/astra not in the model registry, fallback basalt/q#xhigh only when cloud is off" +
+      " — remove or correct the entry, or switch cloud off with /router cloud off",
   )
 })
 
@@ -234,4 +235,30 @@ test("A5: an overflow route's reason is `overflow: $<spend today> of $<cap> toda
   const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "exhausted"), openrouter: p("cloud", "ok", { usedPct: 0, spendTodayUSD: 3 }), basalt: p("local", "ok") })
   const d = expectRoute(choose(principal, s, opts), "openrouter/openai/astra")
   expect(d.kind === "route" && d.reason).toBe("overflow: $3.00 of $10 today")
+})
+
+// ---- re-review R2: the dropped-entries refusal says how to resolve it ----
+
+const REMEDY = " — remove or correct the entry, or switch cloud off with /router cloud off"
+
+test("R2: every cloud entry dropped, onlyWhenCloudOff fallback, cloud on → the refusal ends with the remedy", () => {
+  const msg = expectRefuse(choose(droppedAll(architect), snap(true, { basalt: p("local", "ok") }), opts))
+  expect(msg.endsWith(REMEDY)).toBe(true)
+  expect(msg).toBe(
+    "architect unavailable: claude-agent/claude-fable-5-2#medium not in the model registry, openai/astra#high not in the model registry, " +
+      "fallback basalt/q#xhigh only when cloud is off" + REMEDY,
+  )
+})
+
+test("R2: other refusals carry no remedy", () => {
+  // one cloud entry kept (no login), one dropped
+  const kept: Tier = { ...principal, models: [principal.models[0]!], dropped: [m("claude-agent/opus#high")] }
+  const a = expectRefuse(choose(kept, snap(true, { openai: p("cloud", "unknown", { hasLogin: false }), basalt: p("local", "ok") }), opts))
+  // cloud configured and dry, nothing dropped
+  const b = expectRefuse(choose(principal, snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "exhausted"), openrouter: p("cloud", "exhausted"), basalt: p("local", "ok") }), opts))
+  // every cloud entry dropped, but the fallback's provider is down
+  const c = expectRefuse(choose(droppedAll(principal), snap(true, { basalt: p("local", "down") }), opts))
+  // local tier refused
+  const d = expectRefuse(choose(mid, snap(false, { basalt: p("local", "down"), "corridor-inference": p("local", "down") }), opts))
+  for (const msg of [a, b, c, d]) expect(msg).not.toContain("/router cloud off")
 })

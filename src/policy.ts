@@ -69,7 +69,22 @@ export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: Mode
     return { kind: "route", model: tier.fallback.model, via: "fallback", reason: `fallback: ${why}` }
   }
   const causes = fallbackBlocked === undefined ? skips : [...skips, fallbackBlocked]
-  return { kind: "refuse", message: `${tier.name} unavailable: ${causes.length > 0 ? causes.join(", ") : "no models"}` }
+  const message = `${tier.name} unavailable: ${causes.length > 0 ? causes.join(", ") : "no models"}`
+  return { kind: "refuse", message: onlyDroppedCloud(tier, fallbackBlocked) ? message + DROPPED_REMEDY : message }
+}
+
+const ONLY_WHEN_CLOUD_OFF = "only when cloud is off"
+const DROPPED_REMEDY = " — remove or correct the entry, or switch cloud off with /router cloud off"
+
+/**
+ * The tier refuses only because cloud is on: its `onlyWhenCloudOff` fallback is blocked, and every
+ * cloud entry it was configured with was dropped by the registry check. Then the refusal says how
+ * to resolve it.
+ */
+function onlyDroppedCloud(tier: Tier, fallbackBlocked: string | undefined): boolean {
+  return fallbackBlocked !== undefined && fallbackBlocked.endsWith(ONLY_WHEN_CLOUD_OFF) &&
+    !tier.models.some((e) => isCloud(e.model.providerID)) &&
+    (tier.dropped ?? []).some((model) => isCloud(model.providerID))
 }
 
 /**
@@ -157,7 +172,7 @@ function fallbackCause(tier: Tier, snap: Snapshot): string | undefined {
   )
   // A cloud entry the registry does not list is still configured cloud: its login is never read.
   const droppedCloud = (tier.dropped ?? []).some((model) => isCloud(model.providerID))
-  if (fb.onlyWhenCloudOff && snap.cloud && (anyCloudLogin || droppedCloud)) return `${name} only when cloud is off`
+  if (fb.onlyWhenCloudOff && snap.cloud && (anyCloudLogin || droppedCloud)) return `${name} ${ONLY_WHEN_CLOUD_OFF}`
   return undefined
 }
 
