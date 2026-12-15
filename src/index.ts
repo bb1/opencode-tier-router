@@ -171,7 +171,9 @@ export default Plugin.define({
       store,
       board,
       now: Date.now,
+      log: (line) => console.error(line),
     })
+    await router.load() // the `/router cloud on|off` switch survives a reload
 
     const statusText = async (): Promise<string> => {
       await checkRegistry()
@@ -247,7 +249,7 @@ export default Plugin.define({
         execute: async ({ sessionID, prompt, delivery }) => {
           try {
             const on = cloudSwitch(prompt.text)
-            if (on !== undefined) router.setCloud(on)
+            if (on !== undefined) await router.setCloud(on)
             const head = on === undefined ? "" : `cloud switched ${on ? "on" : "off"}\n`
             let status: string
             try {

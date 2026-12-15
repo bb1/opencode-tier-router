@@ -1,4 +1,4 @@
-import type { LimitBoard } from "./board.ts"
+import { describeError, type LimitBoard } from "./board.ts"
 import { choose } from "./policy.ts"
 import { formatModel, TIER_PROVIDER, type ModelRef, type Options, type Tier } from "./types.ts"
 
@@ -22,6 +22,8 @@ export type RouterDeps = {
   store: { get(key: string): Promise<unknown>; set(key: string, v: unknown): Promise<void>; remove(key: string): Promise<void> }
   board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "started" | "finished">
   now: () => number
+  /** One complete log line. Never given a secret. */
+  log: (line: string) => void
 }
 export type RetryEvent = { model: ModelRef; error: { type?: string; message?: string; status?: number; retryAfterMs?: number }; decision: { retry: boolean; delay?: number } }
 
@@ -51,6 +53,9 @@ const QUOTA = /usage[ _]limit|quota|(?<!rate_)limit_exceeded|insufficient_quota/
 const MAX_LINES = 256
 
 const keyOf = (sessionID: string) => `session/${sessionID}`
+/** Storage key of the `/router cloud on|off` switch; absent when it equals the configured value. */
+const CLOUD_KEY = "cloud-override"
+const LOG = "[tier-router]"
 
 /** OpenCode reports a model chosen without a variant as variant "default". */
 const variantOf = (m: ModelRef): string | undefined => (m.variant === "default" ? undefined : m.variant)
@@ -243,8 +248,28 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       return line
     },
 
-    setCloud(on: boolean): void {
+    /** Reads the stored cloud switch, if any. Never throws; a failure is logged and the configured value stays. */
+    async load(): Promise<void> {
+      try {
+        const stored = await deps.store.get(CLOUD_KEY)
+        if (typeof stored === "boolean") cloudOverride = stored
+      } catch (err) {
+        deps.log(`${LOG} could not read the cloud switch: ${describeError(err)}`)
+      }
+    },
+
+    /**
+     * Applies at once, then stores the switch so it survives a reload (removed when it equals the
+     * configured value). Never throws; a storage failure is logged and the switch stays in memory.
+     */
+    async setCloud(on: boolean): Promise<void> {
       cloudOverride = on
+      try {
+        if (on === getOptions().cloud) await deps.store.remove(CLOUD_KEY)
+        else await deps.store.set(CLOUD_KEY, on)
+      } catch (err) {
+        deps.log(`${LOG} could not save the cloud switch: ${describeError(err)}`)
+      }
     },
 
     cloud,

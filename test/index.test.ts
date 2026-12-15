@@ -484,3 +484,15 @@ test("A2: a tier whose cloud entries are missing from the registry refuses while
   )
   expect(f.calls.switchModel).toEqual([])
 })
+
+// ---- final review A7 ----
+
+test("A7: /router cloud off survives a plugin reload over the same storage", async () => {
+  const f = await load({}, { options: { ...OPTIONS, cloud: true } })
+  await f.added.command.execute({ sessionID: "s1", prompt: { text: "cloud off" }, delivery: "steer" })
+  const g = fakeContext({ options: { ...OPTIONS, cloud: true }, models: ["basalt/q", "openai/sol"], sessions: {}, baseURLs: { basalt: "http://basalt.test/v1" } })
+  g.ctx.storage = f.ctx.storage // the plugin's storage outlives a reload
+  await plugin.setup(g.ctx as any)
+  const { content } = await g.added.tool.execute({}, {})
+  expect(content).toStartWith("cloud: off\n")
+})

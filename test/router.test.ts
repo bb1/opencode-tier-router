@@ -50,6 +50,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
     removed: [] as string[],
     history: [] as [string, string | undefined][],
     refresh: 0,
+    logs: [] as string[],
   }
   const counted = new Map<string, string>() // sessionID → providerID
   const running = (providerID: string) => [...counted.values()].filter((v) => v === providerID).length
@@ -90,6 +91,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
       recount: (snap) => snap, // running counts come from `providers` in these tests
     },
     now: () => NOW,
+    log: (line) => void calls.logs.push(line),
   }
   const router = createRouter(() => env.options, deps)
   return { router, deps, kv, calls, env, running }
@@ -179,7 +181,7 @@ test("policy refuses → onPrompt rejects with the policy message; no switchMode
   expect(expected.message.startsWith("mid unavailable: ")).toBe(true)
   expect(calls.switchModel).toEqual([])
   expect(kv.has(KEY)).toBe(false)
-  expect(calls.set).toEqual([])
+  expect(calls.set.filter(([k]) => k.startsWith("session/"))).toEqual([]) // the cloud switch itself is stored
   expect(calls.started).toEqual([])
 })
 
@@ -565,6 +567,7 @@ function liveBoard() {
     store: { async get(k) { return kv.get(k) }, async set(k, v) { await tick(); kv.set(k, v) }, async remove(k) { kv.delete(k) } },
     board,
     now: () => NOW,
+    log: () => {},
   }
   return { board, models, deps }
 }
@@ -791,6 +794,7 @@ function countingBoard() {
     store: { async get(k) { return kv.get(k) }, async set(k, v) { kv.set(k, v) }, async remove(k) { kv.delete(k) } },
     board,
     now: () => NOW,
+    log: () => {},
   }
   return { sources, probed, logins, deps, models }
 }
@@ -811,4 +815,46 @@ test("A6: routing senior reads only senior's providers (its entries and its fall
   expect(models.get("senior")).toEqual(m("openai/sol#medium"))
   expect([sources.claude.calls, sources.openai.calls, logins]).toEqual([0, 1, ["openai"]])
   expect(probed).toEqual(["basalt"])
+})
+
+// ---- final review A7: the cloud switch survives a reload ----
+
+test("A7: setCloud(false) is stored; a router rebuilt from the same store starts with cloud off", async () => {
+  const { router, deps, kv, env } = setup("tier/mid")
+  await router.setCloud(false)
+  expect(kv.get("cloud-override")).toBe(false)
+  const again = createRouter(() => env.options, deps)
+  expect(again.cloud()).toBe(true) // nothing read yet
+  await again.load()
+  expect(again.cloud()).toBe(false)
+})
+
+test("A7: switching back to the configured value removes the stored override", async () => {
+  const { router, deps, kv, env } = setup("tier/mid")
+  await router.setCloud(false)
+  await router.setCloud(true)
+  expect(kv.has("cloud-override")).toBe(false)
+  const again = createRouter(() => env.options, deps)
+  await again.load()
+  expect(again.cloud()).toBe(true)
+})
+
+test("A7: a failing store write still switches in memory and is logged", async () => {
+  const { router, deps, calls } = setup("tier/mid")
+  deps.store.set = async () => { throw new Error("disk full at https://x.test/a") }
+  await router.setCloud(false)
+  expect(router.cloud()).toBe(false)
+  expect(calls.logs).toEqual(["[tier-router] could not save the cloud switch: Error: disk full at <url>"])
+})
+
+test("A7: a failing or odd stored value at load keeps the configured value; a failure is logged", async () => {
+  const a = setup("tier/mid")
+  a.deps.store.get = async () => { throw new Error("store down") }
+  await a.router.load()
+  expect(a.router.cloud()).toBe(true)
+  expect(a.calls.logs).toEqual(["[tier-router] could not read the cloud switch: Error: store down"])
+  const b = setup("tier/mid")
+  b.kv.set("cloud-override", "off")
+  await b.router.load()
+  expect(b.router.cloud()).toBe(true)
 })
