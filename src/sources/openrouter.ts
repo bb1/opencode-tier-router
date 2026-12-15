@@ -12,8 +12,9 @@ const unknown = (detail: string): SourceReading => ({ state: "unknown", detail }
 /**
  * Reads a `GET /api/v1/key` body. `spendTodayUSD` is `data.usage_daily`;
  * `usedPct` is `usage / limit` as a percentage when the key has a limit, else 0;
- * "exhausted" when `limit_remaining` is a number not above 0. Anything
- * malformed yields "unknown"; never throws.
+ * "exhausted" when `limit_remaining` is a number not above 0. The key's own
+ * credit limit and remaining credit, when it has them, as `creditLimitUSD` and
+ * `creditRemainingUSD`. Anything malformed yields "unknown"; never throws.
  */
 export function parseOpenRouterKey(body: unknown): SourceReading {
   try {
@@ -39,12 +40,15 @@ function parse(body: unknown): SourceReading {
   if (remaining !== null && remaining !== undefined && typeof remaining !== "number") return unknown("openrouter key: unreadable limit_remaining")
   const exhausted = typeof remaining === "number" && !(remaining > 0) // NaN counts as none left
 
-  return {
+  const reading: SourceReading = {
     state: exhausted ? "exhausted" : "ok",
     usedPct,
     spendTodayUSD: spend,
     detail: exhausted ? "openrouter key limit reached" : `openrouter $${spend.toFixed(2)} spent today`,
   }
+  if (isAmount(limit)) reading.creditLimitUSD = limit
+  if (typeof remaining === "number" && Number.isFinite(remaining)) reading.creditRemainingUSD = remaining
+  return reading
 }
 
 /** Usage of the OpenRouter API key returned by `key()`. No key, no request. */

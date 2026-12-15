@@ -13,6 +13,12 @@ export type Options = {
   codexHome: string
   tiers: Record<string, Tier>
 }
+/**
+ * One usage window of a cloud provider, as its usage source reports it: e.g. "5-hour", "weekly",
+ * or a per-model cap ("fable cap", `scope` = the lower-cased key the policy matches against model ids).
+ * `lengthMs` only when the answer states it or the provider's window length is a known constant.
+ */
+export type UsageWindow = { name: string; usedPct: number; resetsAt?: number; lengthMs?: number; scope?: string }
 export type ProviderState = {
   kind: "local" | "cloud"
   state: "ok" | "exhausted" | "unknown" | "down" // "down" is local only
@@ -21,6 +27,9 @@ export type ProviderState = {
   scoped?: Record<string, number> // per-model caps, key lower-case, e.g. { fable: 6 }
   resetsAt?: number
   spendTodayUSD?: number
+  windows?: UsageWindow[] // every window the source reports; informational, not used for routing
+  creditLimitUSD?: number // the OpenRouter key's own credit limit, when it has one
+  creditRemainingUSD?: number
   running: number
   detail: string
 }

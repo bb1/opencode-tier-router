@@ -1,4 +1,5 @@
 import type { LimitSource, SourceReading } from "../board.ts"
+import type { UsageWindow } from "../types.ts"
 import { bounded, discard, errorName, TIMEOUT } from "./bounded.ts"
 import type { CodexToken } from "./codex-auth.ts"
 
@@ -10,7 +11,16 @@ const TTL_MS = 180_000
 const DEFAULT_TIMEOUT_MS = 10_000
 const WINDOWS = ["primary_window", "secondary_window"] as const
 
-type Window = { pct: number; resetsAt?: number }
+type Window = { pct: number; resetsAt?: number; lengthMs?: number }
+
+const HOUR_MS = 3_600_000
+
+/** "5-hour", "weekly", "<n>-hour"; without a stated length, the field's own name. */
+function windowName(field: (typeof WINDOWS)[number], lengthMs: number | undefined): string {
+  if (lengthMs === undefined) return field === "primary_window" ? "primary" : "secondary"
+  if (lengthMs === 7 * 24 * HOUR_MS) return "weekly"
+  return `${Math.round(lengthMs / HOUR_MS)}-hour`
+}
 
 const unknown = (detail: string): SourceReading => ({ state: "unknown", detail })
 
@@ -33,12 +43,17 @@ function parse(body: unknown): SourceReading {
   if (!isRecord(body) || !isRecord(body.rate_limit)) return unknown("openai usage: unexpected response")
   const limit = body.rate_limit
   const windows: Window[] = []
+  const named: UsageWindow[] = []
   for (const name of WINDOWS) {
     const w = limit[name]
     if (w === null || w === undefined) continue
-    const read = isRecord(w) ? readWindow(w.used_percent, w.reset_at) : undefined
+    const read = isRecord(w) ? readWindow(w.used_percent, w.reset_at, w.limit_window_seconds) : undefined
     if (read === undefined) return unknown(`openai usage: unreadable ${name}`)
     windows.push(read)
+    const entry: UsageWindow = { name: windowName(name, read.lengthMs), usedPct: read.pct }
+    if (read.resetsAt !== undefined) entry.resetsAt = read.resetsAt
+    if (read.lengthMs !== undefined) entry.lengthMs = read.lengthMs
+    named.push(entry)
   }
   if (windows.length === 0) return unknown("openai usage: no usage windows")
 
@@ -48,11 +63,11 @@ function parse(body: unknown): SourceReading {
   if (limit.limit_reached === true || limit.allowed === false) {
     const full = windows.filter((w) => w.pct >= 100)
     const until = full.length > 0 ? full.reduce(later) : top
-    const reading: SourceReading = { state: "exhausted", usedPct: top.pct, detail: "openai plan limit reached" }
+    const reading: SourceReading = { state: "exhausted", usedPct: top.pct, windows: named, detail: "openai plan limit reached" }
     if (until.resetsAt !== undefined) reading.resetsAt = until.resetsAt
     return reading
   }
-  const reading: SourceReading = { state: "ok", usedPct: top.pct, detail: `openai ${top.pct}% used` }
+  const reading: SourceReading = { state: "ok", usedPct: top.pct, windows: named, detail: `openai ${top.pct}% used` }
   if (top.resetsAt !== undefined) reading.resetsAt = top.resetsAt
   return reading
 }
@@ -113,10 +128,11 @@ export function openaiSource(deps: { fetch: Fetch; token: () => Promise<CodexTok
   }
 }
 
-function readWindow(pct: unknown, resetAt: unknown): Window | undefined {
+function readWindow(pct: unknown, resetAt: unknown, lengthSeconds?: unknown): Window | undefined {
   if (typeof pct !== "number" || !Number.isFinite(pct) || pct < 0) return undefined
   const w: Window = { pct }
   if (typeof resetAt === "number" && Number.isFinite(resetAt)) w.resetsAt = resetAt * 1000
+  if (typeof lengthSeconds === "number" && Number.isFinite(lengthSeconds) && lengthSeconds > 0) w.lengthMs = lengthSeconds * 1000
   return w
 }
 

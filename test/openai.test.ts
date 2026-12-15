@@ -359,3 +359,23 @@ test("B1: the ChatGPT usage request is sent with redirect: \"error\"", async () 
   expect(f.calls).toHaveLength(1)
   expect(f.calls[0].init?.redirect).toBe("error")
 })
+
+// ---- D1: the ChatGPT windows ----
+
+test("D1: wham fixture windows: primary (5-hour) and secondary (weekly), lengths from limit_window_seconds", () => {
+  const r = parseWhamUsage(fixture("wham-usage-plus.json"))
+  expect(r.windows).toEqual([
+    { name: "5-hour", usedPct: 0, resetsAt: 1797351189000, lengthMs: 18_000_000 },
+    { name: "weekly", usedPct: 48, resetsAt: 1797801032000, lengthMs: 604_800_000 },
+  ])
+  expect(r).toMatchObject({ state: "ok", usedPct: 48, resetsAt: 1797801032000 })
+})
+
+test("D1: a window of another or unstated length is named primary/secondary or by its hours", () => {
+  const r = parseWhamUsage({ rate_limit: { allowed: true, limit_reached: false,
+    primary_window: { used_percent: 10, reset_at: 1797351189 }, secondary_window: { used_percent: 20, limit_window_seconds: 86_400, reset_at: 1797801032 } } })
+  expect(r.windows).toEqual([
+    { name: "primary", usedPct: 10, resetsAt: 1797351189000 },
+    { name: "24-hour", usedPct: 20, resetsAt: 1797801032000, lengthMs: 86_400_000 },
+  ])
+})

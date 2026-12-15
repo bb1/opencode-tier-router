@@ -1,4 +1,5 @@
 import type { LimitSource, SourceReading } from "../board.ts"
+import type { UsageWindow } from "../types.ts"
 import { bounded, discard, errorName, TIMEOUT } from "./bounded.ts"
 
 type Fetch = typeof fetch
@@ -7,6 +8,10 @@ const USAGE_URL = "https://claude.ai/api/oauth/usage"
 const USER_AGENT = "claude-cli/2.1.330"
 const TTL_MS = 180_000
 const DEFAULT_TIMEOUT_MS = 10_000
+const HOUR_MS = 3_600_000
+/** Claude's window lengths are fixed and not stated in the answer. */
+const LENGTH_MS: Record<string, number> = { "5-hour": 5 * HOUR_MS, weekly: 7 * 24 * HOUR_MS }
+const NAME: Record<string, string> = { five_hour: "5-hour", seven_day: "weekly" }
 
 type Window = { pct: number; resetsAt?: number }
 type Credentials = { accessToken: string; expiresAt?: number }
@@ -17,7 +22,9 @@ const unknown = (detail: string): SourceReading => ({ state: "unknown", detail }
  * Reads a `GET /api/oauth/usage` body. `usedPct` is the fullest of the 5-hour,
  * 7-day and non-scoped `limits[]` windows, `resetsAt` that window's reset (on a
  * tie the later one). Scoped weekly caps go to `scoped`, keyed by lower-cased
- * `scope_key`. Anything malformed yields "unknown"; never throws.
+ * `scope_key`. `windows` lists each window by name (5-hour, weekly, any other `limits[]` kind once,
+ * and each scoped cap as "<key> cap" with `scope`), with the known lengths. Anything malformed
+ * yields "unknown"; never throws.
  */
 export function parseClaudeUsage(body: unknown): SourceReading {
   try {
@@ -31,6 +38,18 @@ function parse(body: unknown): SourceReading {
   if (!isRecord(body)) return unknown("claude usage: unexpected response")
   const windows: Window[] = []
   const scoped: Record<string, number> = {}
+  const named: UsageWindow[] = []
+  const addNamed = (name: string, w: Window, scope?: string) => {
+    const at = named.findIndex((n) => n.name === name)
+    if (at >= 0 && (scope === undefined || named[at]!.usedPct >= w.pct)) return // a window is listed once (a scoped key: its fullest)
+    const entry: UsageWindow = { name, usedPct: w.pct }
+    if (w.resetsAt !== undefined) entry.resetsAt = w.resetsAt
+    const length = LENGTH_MS[scope === undefined ? name : "weekly"]
+    if (length !== undefined) entry.lengthMs = length
+    if (scope !== undefined) entry.scope = scope
+    if (at >= 0) named[at] = entry
+    else named.push(entry)
+  }
 
   for (const name of ["five_hour", "seven_day"] as const) {
     const w = body[name]
@@ -38,6 +57,7 @@ function parse(body: unknown): SourceReading {
     const read = isRecord(w) ? readWindow(w.utilization, w.resets_at) : undefined
     if (read === undefined) return unknown(`claude usage: unreadable ${name}`)
     windows.push(read)
+    addNamed(NAME[name]!, read)
   }
 
   const limits = body.limits ?? []
@@ -49,11 +69,13 @@ function parse(body: unknown): SourceReading {
       if (typeof key !== "string" || key === "" || !isPct(item.percent)) return unknown("claude usage: unreadable scoped limit")
       const k = key.toLowerCase()
       scoped[k] = Math.max(scoped[k] ?? 0, item.percent)
+      addNamed(`${k} cap`, readWindow(item.percent, item.resets_at)!, k)
       continue
     }
     const read = readWindow(item.percent, item.resets_at)
     if (read === undefined) return unknown("claude usage: unreadable limits")
     windows.push(read)
+    if (typeof item.kind === "string" && item.kind !== "") addNamed(item.kind.replace(/_all$/, ""), read)
   }
 
   if (windows.length === 0) return unknown("claude usage: no usage windows")
@@ -63,6 +85,7 @@ function parse(body: unknown): SourceReading {
     state: top.pct >= 100 ? "exhausted" : "ok",
     usedPct: top.pct,
     scoped,
+    windows: named,
     detail: `claude ${top.pct}% used`,
   }
   if (top.resetsAt !== undefined) reading.resetsAt = top.resetsAt

@@ -333,3 +333,41 @@ test("B1: the openrouter key request is sent with redirect: \"error\"", async ()
   expect(f.calls).toHaveLength(1)
   expect(f.calls[0]!.init?.redirect).toBe("error")
 })
+
+// ---- D1: sources report each window ----
+
+const H = 3_600_000
+const WEEK = 7 * 24 * H
+
+test("D1: claude fixture windows: weekly (7-day, length known) and the fable cap with its scope; no duplicate weekly_all", () => {
+  const r = parseClaudeUsage(fixture("claude-usage.json"))
+  expect(r.windows).toEqual([
+    { name: "weekly", usedPct: 9, resetsAt: Date.parse("2026-12-22T02:00:00.020679+00:00"), lengthMs: WEEK },
+    { name: "fable cap", usedPct: 6, resetsAt: Date.parse("2026-12-22T02:00:00.020857+00:00"), lengthMs: WEEK, scope: "fable" },
+  ])
+  expect(r).toMatchObject({ state: "ok", usedPct: 9, scoped: { fable: 6 } }) // the existing fields are unchanged
+})
+
+test("D1: claude 5-hour window first when present; another limits[] kind is its own window without a known length", () => {
+  const r = parseClaudeUsage({
+    five_hour: { utilization: 40, resets_at: "2026-12-15T14:00:00Z" },
+    seven_day: { utilization: 20, resets_at: "2026-12-22T02:00:00Z" },
+    limits: [{ kind: "monthly_all", percent: 55, resets_at: "2027-01-01T00:00:00Z" }],
+  })
+  expect(r.windows).toEqual([
+    { name: "5-hour", usedPct: 40, resetsAt: Date.parse("2026-12-15T14:00:00Z"), lengthMs: 5 * H },
+    { name: "weekly", usedPct: 20, resetsAt: Date.parse("2026-12-22T02:00:00Z"), lengthMs: WEEK },
+    { name: "monthly", usedPct: 55, resetsAt: Date.parse("2027-01-01T00:00:00Z") },
+  ])
+  expect(r.usedPct).toBe(55)
+})
+
+test("D1: openrouter fixture: no windows; the key's credit limit and remaining credit from the same response", () => {
+  const r = parseOpenRouterKey(fixture("openrouter-key.json"))
+  expect(r.windows).toBeUndefined()
+  expect(r.creditLimitUSD).toBe(1)
+  expect(r.creditRemainingUSD).toBeCloseTo(0.926916098, 9)
+  const unlimited = parseOpenRouterKey({ data: { limit: null, limit_remaining: null, usage: 12.5, usage_daily: 1.25 } })
+  expect(unlimited.creditLimitUSD).toBeUndefined()
+  expect(unlimited.creditRemainingUSD).toBeUndefined()
+})

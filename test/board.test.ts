@@ -409,3 +409,17 @@ test("R1: a 5 min mark with an ok reading at T0 + 1 min stays until T0 + 5 min, 
   clock.advance(1 * SEC) // T0 + 5 min
   expect((await b.snapshot(true)).providers["openai"]!.state).toBe("ok")
 })
+
+// ---- D1: the board passes windows and credit figures through ----
+
+test("D1: windows and the key's credit figures reach the provider state; a mark does not remove them", async () => {
+  const windows = [{ name: "weekly", usedPct: 30, resetsAt: T0 + 3_600 * SEC, lengthMs: 7 * 86_400 * SEC }]
+  const claude = new FakeSource("claude-agent", 180 * SEC, { state: "ok", usedPct: 30, windows, detail: "30%" })
+  const openrouter = new FakeSource("openrouter", 60 * SEC, { state: "ok", usedPct: 7, spendTodayUSD: 0.07, creditLimitUSD: 1, creditRemainingUSD: 0.93, detail: "x" })
+  const { b } = board({ sources: [claude, openrouter] })
+  const snap = await b.snapshot(true)
+  expect(snap.providers["claude-agent"]!.windows).toEqual(windows)
+  expect(snap.providers.openrouter).toMatchObject({ creditLimitUSD: 1, creditRemainingUSD: 0.93 })
+  b.markExhausted("claude-agent", T0 + 60 * SEC, "quota error")
+  expect((await b.snapshot(true)).providers["claude-agent"]!).toMatchObject({ state: "exhausted", windows })
+})

@@ -1,9 +1,10 @@
-import type { ProviderState, Snapshot } from "./types.ts"
+import type { ProviderState, Snapshot, UsageWindow } from "./types.ts"
 
 /** What a cloud limit source reports for its provider. */
 export type SourceReading = {
   state: "ok" | "exhausted" | "unknown"
   usedPct?: number; scoped?: Record<string, number>; resetsAt?: number; spendTodayUSD?: number
+  windows?: UsageWindow[]; creditLimitUSD?: number; creditRemainingUSD?: number
   detail: string
 }
 /** A cloud provider's usage reader. Its reading is cached for `ttlMs`. */
@@ -171,6 +172,9 @@ export class LimitBoard {
     if (reading.scoped !== undefined) st.scoped = reading.scoped
     if (reading.resetsAt !== undefined) st.resetsAt = reading.resetsAt
     if (reading.spendTodayUSD !== undefined) st.spendTodayUSD = reading.spendTodayUSD
+    if (reading.windows !== undefined) st.windows = reading.windows
+    if (reading.creditLimitUSD !== undefined) st.creditLimitUSD = reading.creditLimitUSD
+    if (reading.creditRemainingUSD !== undefined) st.creditRemainingUSD = reading.creditRemainingUSD
     // An "ok" reading taken once the mark had lived `minMarkMs` ends it; the same mark, not a later one.
     const current = this.marks.get(source.providerID)
     if (current !== undefined && reading.state === "ok" && cell.readAt > current.setAt && cell.readAt - current.setAt >= this.minMarkMs) {
