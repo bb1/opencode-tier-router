@@ -25,7 +25,7 @@ function fakeContext(opts: {
       },
     },
     model: {
-      list: async () => ({ location: {}, data: opts.models.map((s) => ({ providerID: s.split("/")[0], id: s.slice(s.indexOf("/") + 1) })) }),
+      list: async () => (calls.modelList++, { location: {}, data: opts.models.map((s) => ({ providerID: s.split("/")[0], id: s.slice(s.indexOf("/") + 1) })) }),
     },
     integration: {
       connection: {
@@ -381,4 +381,78 @@ test("control: the same setup with cloud on does contact the cloud usage endpoin
   const f = await load({}, { options: { ...CLOUDY, cloud: true }, loggedIn: true, models: ["basalt/q", "openai/sol", "openrouter/x"] })
   await f.added.tool.execute({}, {})
   expect(fetched().some((u) => u.startsWith("https://openrouter.ai/"))).toBe(true)
+})
+
+// ---- Task 8 review F2/F3/F4: the registry check ----
+
+const NOT_IN_REGISTRY = "mid unavailable: its models are not in the model registry right now"
+
+test("F3: a session that is not tier-managed makes no registry call at all", async () => {
+  const f = await load({ s2: { id: "s2", model: { providerID: "basalt", id: "q" } } })
+  await f.hooks["session.prompt"]!({ sessionID: "s2", messageID: "m1" })
+  await f.hooks["session.prompt"]!({ sessionID: "s2", messageID: "m2" })
+  expect(f.calls.modelList).toBe(0)
+  expect(fetched()).toEqual([])
+})
+
+test("F2: a short registry read leaves a recorded session untouched; the tier session is refused; both recover", async () => {
+  const models = ["basalt/q", "openai/sol"]
+  const f = await load({
+    tierS: { id: "tierS", model: { providerID: "tier", id: "mid" } },
+    rec: { id: "rec", model: { providerID: "tier", id: "mid" } },
+  }, { models })
+  await f.hooks["session.prompt"]!({ sessionID: "rec" }) // routed: record written, now on basalt/q#xhigh
+  const record = f.storage.get("session/rec")
+  expect(record).toMatchObject({ tier: "mid", current: { providerID: "basalt", id: "q", variant: "xhigh" } })
+
+  models.length = 0 // the registry lists nothing for a while
+  await f.hooks["session.prompt"]!({ sessionID: "rec" })
+  expect(f.storage.get("session/rec")).toEqual(record)
+  expect(f.calls.switchModel).toHaveLength(1)
+  await expect(f.hooks["session.prompt"]!({ sessionID: "tierS" })).rejects.toThrow(NOT_IN_REGISTRY)
+
+  models.push("basalt/q", "openai/sol")
+  await f.hooks["session.prompt"]!({ sessionID: "tierS" })
+  expect(f.calls.switchModel).toHaveLength(2)
+  await f.hooks["session.prompt"]!({ sessionID: "rec" })
+  expect(f.storage.get("session/rec")).toEqual(record)
+})
+
+test("F3: a failing registry read keeps the previous checked result; status says the check failed", async () => {
+  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } })
+  await f.added.tool.execute({}, {}) // one good check
+  f.ctx.model.list = async () => { throw new Error("registry down") }
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  expect(f.calls.switchModel).toHaveLength(1)
+  const { content } = await f.added.tool.execute({}, {})
+  expect(content).toMatch(/^mid → basalt\/q#xhigh/m)
+  expect(content).toContain('tier "mid": "basalt/typo" is not in the model registry; entry skipped') // previous warnings kept
+  expect(content).toContain("model registry check failed (Error: registry down); the previous check stays in force")
+})
+
+test("F3: a registry read that hangs is abandoned after 5 s and the previous result is used", async () => {
+  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } })
+  await f.added.tool.execute({}, {})
+  f.ctx.model.list = () => new Promise(() => {})
+  const t0 = Date.now()
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  const took = Date.now() - t0
+  expect(took).toBeGreaterThanOrEqual(4_900)
+  expect(took).toBeLessThan(6_500)
+  expect(f.calls.switchModel).toHaveLength(1)
+}, 10_000)
+
+test("F4: until one registry check succeeds, no tier is available and no cloud source is read", async () => {
+  const f = await load(
+    { s1: { id: "s1", model: { providerID: "tier", id: "mid" } } },
+    { options: { ...CLOUDY, cloud: true }, loggedIn: true, models: ["basalt/q", "openai/sol", "openrouter/x"] },
+  )
+  f.ctx.model.list = async () => { throw new Error("registry down") }
+  await expect(f.hooks["session.prompt"]!({ sessionID: "s1" })).rejects.toThrow(NOT_IN_REGISTRY)
+  const { content } = await f.added.tool.execute({}, {})
+  expect(fetched()).toEqual([])
+  expect(content).toStartWith("cloud: on\n")
+  expect(content).not.toMatch(/^(basalt|openai|openrouter) /m)
+  expect(content).toContain("model registry not read yet (Error: registry down); no tier is available until it is")
+  expect(f.calls.switchModel).toEqual([])
 })

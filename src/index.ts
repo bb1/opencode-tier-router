@@ -11,6 +11,7 @@ import { parseOptions } from "./options.ts"
 import { createRouter, RouterFault, RouterRefusal, type RetryEvent, type RouterDeps } from "./router.ts"
 import { claudeHasLogin, claudeSource } from "./sources/claude.ts"
 import { loadCodexToken, nodeCodexFs } from "./sources/codex-auth.ts"
+import { bounded, TIMEOUT } from "./sources/bounded.ts"
 import { localProbe } from "./sources/local.ts"
 import { openaiSource } from "./sources/openai.ts"
 import { openRouterSource } from "./sources/openrouter.ts"
@@ -21,6 +22,7 @@ import { childSessionID, cloudSwitch, providersIn, validateTiers, withRoutingLin
 /** A closed local port: a tier model the router did not resolve fails at once instead of reaching anything. */
 const CLOSED_BASE_URL = "http://127.0.0.1:9/v1"
 const LOG = "[tier-router]"
+const REGISTRY_TIMEOUT_MS = 5_000
 const STATUS_ASK = "Show me this tier router status exactly as it is, in a code block, with no commentary and no tool calls:\n\n"
 
 const readText = (p: string) => readFile(p, "utf8")
@@ -49,22 +51,48 @@ export default Plugin.define({
 
     // 3. Entries the model registry does not know are dropped with a warning. During setup the
     //    registry lists only OpenCode's built-in models (config providers come later), so the check
-    //    runs before each routed prompt and each status instead; it also heals after a late login.
-    let options: Options = parsed.options
-    let registryErrors: string[] = []
-    let inUse = providersIn(parsed.options.tiers) // providers of the entries that passed the last check
-    const checkRegistry = async (): Promise<void> => {
+    //    runs when a tier-managed session prompts and for each status; it also heals after a late login.
+    //    Until one check has succeeded no entry counts as checked: no tier is available and no
+    //    provider is read. A failed or timed-out check keeps the previous checked result.
+    let options: Options = { ...parsed.options, tiers: {} }
+    let inUse = new Set<string>() // providers of the entries that passed the last successful check
+    let checkedErrors: string[] = [] // warnings of the last successful check
+    let registryErrors: string[] = ["model registry not read yet; no tier is available until it is"]
+    let checkedOnce = false
+    let checking: Promise<void> | undefined
+    const runCheck = async (): Promise<void> => {
+      let failure: string
       try {
-        const known = new Set((await ctx.model.list()).data.map((m) => `${m.providerID}/${m.id}`))
-        const checked = validateTiers(parsed.options.tiers, (m) => known.has(`${m.providerID}/${m.id}`))
-        options = { ...parsed.options, tiers: checked.tiers }
-        inUse = providersIn(checked.tiers)
-        registryErrors = checked.errors
+        const listed = await bounded(REGISTRY_TIMEOUT_MS, () => ctx.model.list())
+        if (listed !== TIMEOUT) {
+          const known = new Set(listed.data.map((m) => `${m.providerID}/${m.id}`))
+          const checked = validateTiers(parsed.options.tiers, (m) => known.has(`${m.providerID}/${m.id}`))
+          options = { ...parsed.options, tiers: checked.tiers }
+          inUse = providersIn(checked.tiers)
+          checkedErrors = checked.errors
+          registryErrors = checkedErrors
+          checkedOnce = true
+          return
+        }
+        failure = `no answer within ${REGISTRY_TIMEOUT_MS / 1000} s`
       } catch (err) {
-        // The last successful check stays in force.
-        console.error(LOG, "could not read the model registry:", describeError(err))
-        registryErrors = [`models not checked against the registry (${describeError(err)})`]
+        failure = describeError(err)
       }
+      console.error(LOG, "could not read the model registry:", failure)
+      registryErrors = checkedOnce
+        ? [...checkedErrors, `model registry check failed (${failure}); the previous check stays in force`]
+        : [`model registry not read yet (${failure}); no tier is available until it is`]
+    }
+    /** Never throws; concurrent callers share the check in flight. */
+    const checkRegistry = (): Promise<void> => {
+      checking ??= runCheck().finally(() => {
+        checking = undefined
+      })
+      return checking
+    }
+    const registry: RouterDeps["registry"] = {
+      refresh: checkRegistry,
+      missing: (tier) => Object.hasOwn(parsed.options.tiers, tier) && !Object.hasOwn(options.tiers, tier),
     }
 
     // 4. Limit sources for the cloud providers configured, a liveness probe per local provider.
@@ -139,6 +167,7 @@ export default Plugin.define({
         const messages = await ctx.session.context({ sessionID })
         return messages.some((m) => m.id !== admittedMessageID)
       },
+      registry,
       store,
       board,
       now: Date.now,
@@ -151,7 +180,6 @@ export default Plugin.define({
 
     // 6. Session hooks.
     await ctx.session.hook("prompt", async (event) => {
-      await checkRegistry() // never throws
       try {
         await router.onPrompt(event.sessionID, event.messageID)
       } catch (err) {

@@ -49,11 +49,12 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
     marked: [] as [string, number, string][],
     removed: [] as string[],
     history: [] as [string, string | undefined][],
+    refresh: 0,
   }
   const counted = new Map<string, string>() // sessionID → providerID
   const running = (providerID: string) => [...counted.values()].filter((v) => v === providerID).length
   // `queue` feeds the next snapshots in order; once empty, `providers` is used
-  const env = { providers: allUp(), queue: [] as Record<string, ProviderState>[], options: init.options ?? OPTIONS }
+  const env = { providers: allUp(), queue: [] as Record<string, ProviderState>[], options: init.options ?? OPTIONS, missing: new Set<string>() }
   const deps: RouterDeps = {
     async getSession(id) {
       calls.getSession++
@@ -68,6 +69,10 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
     },
     async removeSession(id) { calls.removed.push(id) },
     async hasHistory(id, admitted) { calls.history.push([id, admitted]); return false },
+    registry: {
+      async refresh() { calls.refresh++ },
+      missing: (tier) => env.missing.has(tier),
+    },
     store: {
       async get(k) { return kv.get(k) },
       async set(k, v) { calls.set.push([k, v]); kv.set(k, v) },
@@ -556,6 +561,7 @@ function liveBoard() {
     async switchModel(id, model) { await tick(); models.set(id, model) },
     async removeSession() {},
     async hasHistory() { return false },
+    registry: { async refresh() {}, missing: () => false },
     store: { async get(k) { return kv.get(k) }, async set(k, v) { await tick(); kv.set(k, v) }, async remove(k) { kv.delete(k) } },
     board,
     now: () => NOW,
@@ -668,4 +674,75 @@ test("I1: a failing record read keeps the session", async () => {
   deps.store.get = async () => { throw new Error("storage down") }
   await expect(router.onPrompt(S, "msg_1")).rejects.toBeInstanceOf(RouterRefusal)
   expect(calls.removed).toEqual([])
+})
+
+// ---- Task 8 review F2/F3/F4: the registry check ----
+
+const NOT_IN_REGISTRY = "mid unavailable: its models are not in the model registry right now"
+
+test("F2: a tier session whose tier is configured but missing from the registry is refused with the registry message", async () => {
+  const { router, env, calls } = setup("tier/mid", { options: makeOptions({ senior: SENIOR }) }) // checked options lack mid
+  env.missing.add("mid")
+  const err = await rejection(router.onPrompt(S))
+  expect(err).toBeInstanceOf(RouterRefusal)
+  expect((err as Error).message).toBe(NOT_IN_REGISTRY)
+  expect(calls.snapshot).toEqual([])
+})
+
+test("F2: a recorded session whose tier is missing from the registry is left untouched, record kept", async () => {
+  const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
+  const { router, env, kv, calls } = setup("basalt/q#xhigh", { record, options: makeOptions({ senior: SENIOR }) })
+  env.missing.add("mid")
+  await router.onPrompt(S)
+  expect(kv.get(KEY)).toEqual(record)
+  expect([calls.remove, calls.set, calls.switchModel, calls.snapshot, calls.started]).toEqual([[], [], [], [], []])
+  expect(router.takeRoutingLine(S)).toBeUndefined()
+})
+
+test("F2: recovery: once the registry lists the tier again, both sessions are routed on their next prompt", async () => {
+  const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
+  const a = setup("basalt/q#xhigh", { record, options: makeOptions({ senior: SENIOR }) })
+  a.env.missing.add("mid")
+  await a.router.onPrompt(S)
+  a.env.missing.delete("mid")
+  a.env.options = OPTIONS
+  await a.router.onPrompt(S)
+  expect(a.router.takeRoutingLine(S)).toBe("[router] mid → basalt/q#xhigh (sticky)")
+  expect(a.kv.get(KEY)).toEqual(record)
+
+  const b = setup("tier/mid", { options: makeOptions({ senior: SENIOR }) })
+  b.env.missing.add("mid")
+  await expect(b.router.onPrompt(S)).rejects.toThrow(NOT_IN_REGISTRY)
+  b.env.missing.delete("mid")
+  b.env.options = OPTIONS
+  await b.router.onPrompt(S)
+  expect(b.calls.switchModel).toEqual([m("basalt/q#xhigh")])
+})
+
+test("F2: a tier absent from the configured options still releases a recorded session", async () => {
+  const record = { tier: "gone", current: m("basalt/q#xhigh"), via: "models" }
+  const { router, kv, calls } = setup("basalt/q#xhigh", { record })
+  await router.onPrompt(S)
+  expect(kv.has(KEY)).toBe(false)
+  expect(calls.switchModel).toEqual([])
+})
+
+test("F3: the registry is refreshed only for a tier session or a session with a valid record, before options are read", async () => {
+  const plain = setup("basalt/q#xhigh")
+  await plain.router.onPrompt(S)
+  expect(plain.calls.refresh).toBe(0)
+
+  const handPicked = setup("corridor-inference/q", { record: { tier: "mid", current: m("basalt/q#xhigh"), via: "models" } })
+  await handPicked.router.onPrompt(S)
+  expect(handPicked.calls.refresh).toBe(0)
+
+  const tier = setup("tier/mid", { options: makeOptions({ senior: SENIOR }) })
+  tier.deps.registry.refresh = async () => { tier.calls.refresh++; tier.env.options = OPTIONS } // the refresh brings mid in
+  await tier.router.onPrompt(S)
+  expect(tier.calls.refresh).toBe(1)
+  expect(tier.calls.switchModel).toEqual([m("basalt/q#xhigh")])
+
+  const recorded = setup("basalt/q#xhigh", { record: { tier: "mid", current: m("basalt/q#xhigh"), via: "models" } })
+  await recorded.router.onPrompt(S)
+  expect(recorded.calls.refresh).toBe(1)
 })

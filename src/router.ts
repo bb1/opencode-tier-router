@@ -12,6 +12,13 @@ export type RouterDeps = {
    * being admitted. Used only before removing a session; a rejection means "do not remove".
    */
   hasHistory(id: string, admittedMessageID?: string): Promise<boolean>
+  /**
+   * The model registry check behind `getOptions`. `refresh` is awaited before options are read for
+   * a tier session or a session with a valid record, never for others; it must not throw.
+   * `missing(tier)` is true for a tier that is configured but has no checked entries right now
+   * (registry not read yet, or its entries not listed).
+   */
+  registry: { refresh(): Promise<void>; missing(tier: string): boolean }
   store: { get(key: string): Promise<unknown>; set(key: string, v: unknown): Promise<void>; remove(key: string): Promise<void> }
   board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "started" | "finished">
   now: () => number
@@ -124,14 +131,17 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
   }
 
   async function routeSession(sessionID: string, session: SessionView): Promise<void> {
-    const options = getOptions()
     const key = keyOf(sessionID)
 
     let tierName: string
     let current: ModelRef | undefined
     let previous: SessionRecord | undefined // the record to restore if the switch fails
+    let options: Options
     if (session.model.providerID === TIER_PROVIDER) {
       tierName = session.model.id
+      await deps.registry.refresh()
+      options = getOptions()
+      if (deps.registry.missing(tierName)) throw new RouterRefusal(notInRegistry(tierName))
       if (!Object.hasOwn(options.tiers, tierName)) throw new RouterRefusal(`unknown tier "${tierName}"`)
     } else {
       const record = await deps.store.get(key)
@@ -140,6 +150,10 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
         await deps.store.remove(key) // the user picked a model by hand
         return
       }
+      await deps.registry.refresh()
+      options = getOptions()
+      // A short registry read must not unmanage the session: leave it on its model for this prompt.
+      if (deps.registry.missing(record.tier)) return
       if (!Object.hasOwn(options.tiers, record.tier)) {
         await deps.store.remove(key) // tier gone from the config: release the session where it is
         return
@@ -234,6 +248,8 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
 }
 
 const noop = () => {}
+
+const notInRegistry = (tier: string) => `${tier} unavailable: its models are not in the model registry right now`
 
 /** In place, so a caller holding either the event or the decision object sees it. */
 function veto(decision: RetryEvent["decision"]): void {
