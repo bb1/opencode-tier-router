@@ -1,6 +1,6 @@
 import type { LimitBoard } from "./board.ts"
 import { choose } from "./policy.ts"
-import { formatModel, sameModel, type ModelRef, type Options } from "./types.ts"
+import { formatModel, type ModelRef, type Options } from "./types.ts"
 
 export type SessionView = { id: string; parentID?: string; model: ModelRef }
 export type RouterDeps = {
@@ -17,11 +17,19 @@ type SessionRecord = { tier: string; current: ModelRef; via: "models" | "fallbac
 
 /** The placeholder provider whose model ids are tier names. */
 const TIER_PROVIDER = "tier"
-const QUOTA = /usage[ _]limit|quota|limit_exceeded|insufficient_quota/i
+/** `rate_limit_exceeded` is a short rate limit, so it is excluded. */
+const QUOTA = /usage[ _]limit|quota|(?<!rate_)limit_exceeded|insufficient_quota/i
 /** Routing lines not taken (primary sessions have no subagent tool result) are dropped oldest first past this. */
 const MAX_LINES = 256
 
 const keyOf = (sessionID: string) => `session/${sessionID}`
+
+/** OpenCode reports a model chosen without a variant as variant "default". */
+const variantOf = (m: ModelRef): string | undefined => (m.variant === "default" ? undefined : m.variant)
+
+/** `sameModel`, except that a missing variant and "default" are equal. */
+const sameSessionModel = (a: ModelRef, b: ModelRef): boolean =>
+  a.providerID === b.providerID && a.id === b.id && variantOf(a) === variantOf(b)
 
 /** A 429 whose type or message names a usage limit or quota; short rate limits are not. */
 export function isQuotaError(e: RetryEvent["error"]): boolean {
@@ -47,6 +55,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
   }
 
   async function route(sessionID: string): Promise<void> {
+    lines.delete(sessionID) // a refused or failed attempt must not leave an earlier turn's line behind
     const options = getOptions()
     const session = await deps.getSession(sessionID)
     const key = keyOf(sessionID)
@@ -59,7 +68,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     } else {
       const record = await deps.store.get(key)
       if (!isSessionRecord(record)) return
-      if (!sameModel(session.model, record.current)) {
+      if (!sameSessionModel(session.model, record.current)) {
         await deps.store.remove(key) // the user picked a model by hand
         return
       }
@@ -76,7 +85,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     const decision = choose(options.tiers[tierName]!, snap, { ...options, cloud: on }, current)
     if (decision.kind === "refuse") throw new Error(decision.message)
 
-    if (!sameModel(decision.model, session.model)) await deps.switchModel(sessionID, decision.model)
+    if (!sameSessionModel(decision.model, session.model)) await deps.switchModel(sessionID, decision.model)
     const next: SessionRecord = { tier: tierName, current: decision.model, via: decision.via }
     await deps.store.set(key, next)
     deps.board.started(sessionID, decision.model.providerID)
@@ -111,9 +120,9 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
           return
         }
         if (!isQuotaError(e.error)) return
+        veto(e.decision) // first, so a failure below cannot leave the retry enabled
         const until = deps.now() + getOptions().cooldownMinutes * 60_000
         deps.board.markExhausted(e.model.providerID, until, `quota error (429) on ${formatModel(e.model)}`)
-        veto(e.decision)
       } catch {
         // never throws
       }

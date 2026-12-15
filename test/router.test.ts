@@ -33,7 +33,8 @@ const allUp = (): Record<string, ProviderState> => ({
  * like LimitBoard, counts running sessions in a map of session → provider.
  */
 function setup(model: string, init: { record?: unknown; options?: Options } = {}) {
-  const session: SessionView = { id: S, model: m(model) }
+  const initial = m(model)
+  const models = new Map<string, ModelRef>() // sessionID → model set by switchModel; others report `initial`
   const kv = new Map<string, unknown>()
   if (init.record !== undefined) kv.set(KEY, init.record)
   const calls = {
@@ -54,12 +55,13 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
     async getSession(id) {
       calls.getSession++
       await Promise.resolve()
-      return { ...session, id }
+      const view: SessionView = { id, model: models.get(id) ?? initial }
+      return view
     },
-    async switchModel(_id, model) {
+    async switchModel(id, model) {
       await Promise.resolve()
       calls.switchModel.push(model)
-      session.model = model
+      models.set(id, model)
     },
     store: {
       async get(k) { return kv.get(k) },
@@ -79,7 +81,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
     now: () => NOW,
   }
   const router = createRouter(() => env.options, deps)
-  return { router, session, kv, calls, env, running }
+  return { router, deps, kv, calls, env, running }
 }
 
 test("session on tier/mid → switchModel called once with basalt/q#xhigh; record stored; started(session, \"basalt\")", async () => {
@@ -291,4 +293,111 @@ test("setCloud(false) → next snapshot requested with cloud false", async () =>
   expect(router.cloud()).toBe(false)
   await router.onPrompt(S)
   expect(calls.snapshot).toEqual([false])
+})
+
+// ---- fix round 1 ----
+
+test("isQuotaError: a per-minute rate limit is not a quota error (I1)", () => {
+  expect(isQuotaError({ status: 429, type: "rate_limit_exceeded" })).toBe(false)
+  expect(isQuotaError({ status: 429, message: "rate_limit_exceeded: slow down" })).toBe(false)
+})
+
+test("isQuotaError: spend_limit_exceeded and the subscription-sharing message are quota errors (I1)", () => {
+  expect(isQuotaError({ status: 429, type: "spend_limit_exceeded" })).toBe(true)
+  expect(isQuotaError({
+    status: 429,
+    message: "subscription_sharing_usage_limit_exceeded: The ChatGPT user has reached their Subscription Sharing usage limit.",
+  })).toBe(true)
+})
+
+test("switchModel rejects → onPrompt rejects with that error; no record; not started; next prompt still runs (I2a)", async () => {
+  const { router, deps, kv, calls, running } = setup("tier/mid")
+  const boom = new Error("switch failed")
+  const real = deps.switchModel
+  let failNext = true
+  deps.switchModel = async (id, model) => {
+    if (!failNext) return real(id, model)
+    failNext = false
+    throw boom
+  }
+  const first = router.onPrompt(S)
+  const second = router.onPrompt(S) // queued behind the failing one
+  await expect(first).rejects.toBe(boom)
+  await second
+  expect(calls.switchModel).toEqual([m("basalt/q#xhigh")]) // only the second prompt's switch
+  expect(calls.started).toEqual([[S, "basalt"]])
+  expect(running("basalt")).toBe(1)
+  expect(kv.get(KEY)).toEqual({ tier: "mid", current: m("basalt/q#xhigh"), via: "models" })
+  expect(calls.set).toHaveLength(1)
+})
+
+test("switchModel rejects → nothing written, nothing started (I2a)", async () => {
+  const { router, deps, kv, calls } = setup("tier/mid")
+  const boom = new Error("switch failed")
+  deps.switchModel = async () => { throw boom }
+  await expect(router.onPrompt(S)).rejects.toBe(boom)
+  expect(kv.has(KEY)).toBe(false)
+  expect(calls.set).toEqual([])
+  expect(calls.started).toEqual([])
+  expect(router.takeRoutingLine(S)).toBeUndefined()
+})
+
+test("getSession and store.set rejections propagate by identity (I2b)", async () => {
+  const a = setup("tier/mid")
+  const e1 = new Error("no session")
+  a.deps.getSession = async () => { throw e1 }
+  await expect(a.router.onPrompt(S)).rejects.toBe(e1)
+
+  const b = setup("tier/mid")
+  const e2 = new Error("store full")
+  b.deps.store.set = async () => { throw e2 }
+  await expect(b.router.onPrompt(S)).rejects.toBe(e2)
+  expect(b.calls.started).toEqual([])
+})
+
+test("257 routed sessions → the first session's routing line is gone, the last is present (I2c)", async () => {
+  const { router } = setup("tier/mid")
+  const ids = Array.from({ length: 257 }, (_, i) => `ses_${i}`)
+  for (const id of ids) await router.onPrompt(id)
+  expect(router.takeRoutingLine(ids[0]!)).toBeUndefined()
+  expect(router.takeRoutingLine(ids[1]!)).toStartWith("[router] mid → ")
+  expect(router.takeRoutingLine(ids[256]!)).toStartWith("[router] mid → ")
+})
+
+test("record without variant, session reports variant \"default\" → still managed; no switchModel; record kept (F3)", async () => {
+  const record = { tier: "mid", current: m("corridor-inference/q"), via: "models" }
+  const { router, kv, calls, env } = setup("corridor-inference/q#default", { record })
+  env.providers = { ...allUp(), basalt: p("local", "down") }
+  await router.onPrompt(S)
+  expect(calls.remove).toEqual([])
+  expect(calls.switchModel).toEqual([])
+  expect(kv.get(KEY)).toEqual(record)
+  expect(calls.started).toEqual([[S, "corridor-inference"]])
+  expect(router.takeRoutingLine(S)).toBe("[router] mid → corridor-inference/q (sticky)")
+})
+
+test("record with variant \"xhigh\", session reports variant \"default\" → released (F3)", async () => {
+  const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
+  const { router, kv, calls } = setup("basalt/q#default", { record })
+  await router.onPrompt(S)
+  expect(kv.has(KEY)).toBe(false)
+  expect(calls.switchModel).toEqual([])
+  expect(calls.started).toEqual([])
+})
+
+test("onRetry quota: markExhausted throws → decision { retry: false }; onRetry does not throw (F4)", () => {
+  const { router, deps } = setup("tier/mid")
+  deps.board.markExhausted = () => { throw new Error("board broke") }
+  const e = retryEvent("openai/sol#medium", { status: 429, type: "insufficient_quota" })
+  expect(() => router.onRetry(e)).not.toThrow()
+  expect(e.decision).toEqual({ retry: false })
+})
+
+test("routed, line not taken, then a refused prompt → takeRoutingLine returns undefined (F5)", async () => {
+  const { router, env } = setup("tier/mid")
+  await router.onPrompt(S)
+  env.providers = { basalt: p("local", "down"), "corridor-inference": p("local", "down") }
+  router.setCloud(false)
+  await expect(router.onPrompt(S)).rejects.toThrow(/^mid unavailable: /)
+  expect(router.takeRoutingLine(S)).toBeUndefined()
 })
