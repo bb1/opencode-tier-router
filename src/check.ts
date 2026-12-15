@@ -23,6 +23,15 @@ function isRouterEntry(p: unknown): p is { options?: unknown } {
   return isRecord(p.options) && isRecord(p.options.tiers)
 }
 
+/** The tier router's plugin entry in a parsed OpenCode config: its raw options, or why there is none to use. */
+export function findRouterEntry(config: unknown): { options: unknown } | { error: string } {
+  const cfg = isRecord(config) ? config : {}
+  const entries = (Array.isArray(cfg.plugins) ? cfg.plugins : []).filter(isRouterEntry)
+  if (entries.length === 0) return { error: 'no tier router entry in "plugins"' }
+  if (entries.length > 1) return { error: `${entries.length} tier router entries in "plugins"; expected one` }
+  return { options: entries[0]!.options }
+}
+
 /** The variant names a provider block declares for a model, or undefined when it declares none. */
 function declaredVariants(config: Record<string, unknown>, m: ModelRef): Set<string> | undefined {
   const providers = isRecord(config.providers) ? config.providers : isRecord(config.provider) ? config.provider : {}
@@ -103,16 +112,12 @@ function tierLine(t: Tier): string {
 export function checkTiers(config: unknown, models: readonly string[], env?: OptionsEnv): CheckResult {
   const result: CheckResult = { tiers: [], agents: [], fixedAgents: [], errors: [], warnings: [] }
   const cfg = isRecord(config) ? config : {}
-  const entries = (Array.isArray(cfg.plugins) ? cfg.plugins : []).filter(isRouterEntry)
-  if (entries.length === 0) {
-    result.errors.push('no tier router entry in "plugins"')
+  const entry = findRouterEntry(cfg)
+  if ("error" in entry) {
+    result.errors.push(entry.error)
     return result
   }
-  if (entries.length > 1) {
-    result.errors.push(`${entries.length} tier router entries in "plugins"; expected one`)
-    return result
-  }
-  const rawOptions = entries[0]!.options
+  const rawOptions = entry.options
   const parsed = env === undefined ? parseOptions(rawOptions) : parseOptions(rawOptions, env)
   const options: Options = parsed.options
   result.errors.push(...parsed.errors)

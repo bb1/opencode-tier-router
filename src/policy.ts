@@ -136,13 +136,16 @@ function judge(entry: Entry, snap: Snapshot, opts: Options): Verdict {
 
 type Usage = { pct: number; scope?: string }
 
+/** Whether a per-model cap keyed `key` (lower-case) applies to a model id: the key is part of the lower-cased id. */
+export const scopeApplies = (modelId: string, key: string): boolean => key !== "" && modelId.toLowerCase().includes(key)
+
 /** Max of `usedPct` (missing = 0) and the matching scoped caps. A NaN anywhere wins. */
 function effectiveUsage(model: ModelRef, st: ProviderState): Usage {
   const id = model.id.toLowerCase()
   let best: Usage = { pct: st.usedPct ?? 0 }
   for (const [key, pct] of Object.entries(st.scoped ?? {})) {
     if (Number.isNaN(best.pct)) break
-    if (key !== "" && id.includes(key) && (Number.isNaN(pct) || pct > best.pct)) best = { pct, scope: key }
+    if (scopeApplies(id, key) && (Number.isNaN(pct) || pct > best.pct)) best = { pct, scope: key }
   }
   return best
 }
