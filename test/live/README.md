@@ -105,3 +105,49 @@ Config: script defaults, so `cloud: false` and no cloud entries in any tier (`se
 | Step 6 | `strace -f -qq -e trace=connect,sendto,sendmmsg,sendmsg -s 300 -o r6.strace opencode run --standalone … ORCH 'First call the router_status tool once. Then call the subagent tool once with agent "mid" …'` | Status `cloud: off`, both local providers ok, no warnings. 15 `connect()` calls: 7 loopback and 8 to the local provider endpoints. 0 to addresses of `claude.ai`, `chatgpt.com`, `auth.openai.com` or `openrouter.ai`; 0 DNS packets. | PASS |
 
 History check, observed live with a helper plugin before the fix, at `6592433`'s parent: when a fresh child's first prompt is admitted, `ctx.session.context` is `[]`; the admitted prompt is stored after the hook. A follow-up prompt to the same child sees `["model-switched","user","assistant","idle"]`.
+
+## Step 6 rerun at `83e3039`: cloud off, with a cloud entry
+
+This run shows that `cloud: false` is what prevents a cloud read. The code is identical to `7825b47`; `83e3039` changed only the record and the script.
+
+**Config:** `isolated.sh $LIVE --cloud-off --cloud-entries`, never `--cloud-on`.
+
+- Plugin option `cloud: false`.
+- `senior` has the cloud entry `claude-agent/opus#high` (ceiling 90) plus a basalt fallback.
+- Provider `claude-agent`, a basalt copy, makes the entry pass the registry check.
+- A Claude Code login file is present on the machine.
+- Only the plugin is loaded.
+
+**Commands.** Both processes ran under `strace -f -qq -e trace=connect,sendto,sendmmsg,sendmsg -s 300`:
+
+1. `opencode api --standalone POST /api/session -d '{"model":{"providerID":"tier","id":"senior"}}'`, which creates the session.
+2. In one process, `opencode mini --standalone --session <id>` on a pty, which sent:
+   - **(a) a tier prompt:** `Call the router_status tool once, then reply with its result verbatim in a code block.`;
+   - **(b)** the `router_status` call that prompt makes;
+   - **(c)** `/router`.
+
+**Observed in the session** (sqlite):
+
+- (a) `model-switched` `tier/senior` → `basalt/qwen4-35b-a3b#low` before the turn.
+- (b) One `router_status` call (through `execute`). The answer is the status in a code block: `cloud: off`, basalt and corridor ok, `senior → basalt/qwen4-35b-a3b#low (fallback: claude-agent cloud off)`.
+- (c) The user message `Show me this tier router status exactly as it is, …`, answered with the same status (`cloud: off`, `fallback: claude-agent cloud off`).
+
+**Captured connections:**
+
+| Process | `connect()` | Destinations |
+|---|---|---|
+| session create | 1 | loopback |
+| `mini` | 42 | 23 loopback; 6 to the local provider endpoints; 1 to the WSL DNS resolver (private range); 4 to port 443 at two Cloudflare addresses |
+
+The one DNS query in the run asked for `models.opencode.ai`, OpenCode's own model catalog, which `mini` fetches itself. The four port-443 connects go to that host: the two addresses are exactly those of `opencode.ai`/`api.opencode.ai`.
+
+| Host | Connections | DNS queries |
+|---|---|---|
+| `claude.ai` | 0 | 0 |
+| `chatgpt.com` | 0 | 0 |
+| `auth.openai.com` | 0 | 0 |
+| `openrouter.ai` | 0 | 0 |
+
+The cloud-host addresses were resolved with `getent ahosts` at run time.
+
+**Result:** PASS. No cloud host was contacted although a cloud entry was in use and a Claude login was present. Ran once.
