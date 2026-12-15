@@ -219,6 +219,30 @@ bun <plugin dir>/scripts/check-tiers.ts [--config <opencode.jsonc>] [--models <f
   - the cloud `#variant`s, in one line, since they cannot be verified from the model list;
   - a fixed-model agent whose model is also an entry of some tiers, all of them named (the agent is not routed). `compaction`, `research`, `untrusted-web` and `untrusted-mail` are exempt.
 
+## Consumption and runway
+
+`scripts/consumption.ts` shows how fast each subscription window is being used and how long each tier lasts at that pace. It runs without OpenCode:
+
+```sh
+bun <plugin dir>/scripts/consumption.ts [--config <opencode.jsonc>] [--json]
+```
+
+- It reads the tier router's options from the config, as `check-tiers` does. It builds the same limit sources and local probes as the plugin, and reads each provider named in a tier once.
+- It is read-only, apart from what the sources already do: the plugin's own Codex login may be refreshed. With `cloud: false` in the config it contacts no cloud host and prints `cloud: off (config)`. Outside OpenCode the OpenRouter key comes from `OPENROUTER_API_KEY`.
+- **`PROVIDERS`**, one line per usage window:
+  - used %, reset time, and how much of the window has elapsed;
+  - the pace (used % ÷ elapsed %, so 1.0x means reaching exactly 100% at the reset);
+  - either `projected N% at reset`, or when 100% is reached and how long before the reset that is.
+  - Special cases: under 5% elapsed the pace is not meaningful yet; a window without a known length gets no pace.
+  - OpenRouter shows today's spend against the cap and the key's own credit. Local providers show `up` or `down`.
+- **`TIERS`:**
+  - the model the policy picks now, and when that entry crosses its ceiling at this pace (earliest over the provider's windows that apply to the model, per-model caps included) and whether that is before the reset;
+  - then what the tier uses next: another entry, its fallback, or `refuses`.
+  - A tier on local models has no limit. A tier on its fallback says why, and when the blocking window resets. Unknown usage is named, with the entries it makes unusable.
+- **`NOTES`:** the pace is an average so far, not a promise; the figures are the providers' own and count all devices; running sessions are not counted here (use `/router`).
+- `--json` prints the same facts as one object (providers with windows, tiers with `runwayMs`, `crossesAt`, `beforeReset`, `next`).
+- A failing source shows its short error on its line and the script still exits 0. It exits 1 only when the config or the tier router entry cannot be read. It never prints a token, key, account ID, email, URL or header.
+
 ## Skills
 
 - The plugin registers every `skills/<id>/SKILL.md` in its own directory with OpenCode at load time. The id is the directory name; the name and description come from the frontmatter.
