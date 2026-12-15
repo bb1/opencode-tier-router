@@ -10,6 +10,22 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-15-tier-router-design.md`
 
+## Status (updated 2026-12-15)
+
+| Part | State |
+|---|---|
+| Tasks 1–8 (build, live verification in an isolated instance) | done, each reviewed |
+| Final whole-branch review, fix wave (A1–A7, B1–B4), re-review, residuals R1–R3 | done |
+| Primary-session route as a `tier-router` context entry (user decision, not in the original plan) | done |
+| Tag `v0.1.0-rc1` (311 tests, `tsc` clean), pinned copy at `~/.local/share/opencode-tier-router/plugin` | done |
+| Task 9 phase 1 (additive: plugin, tier lists, temporary `tier-canary` agent) and its checks | done |
+| Task 9 phase 2 (role agents on `tier/*`, `orchestrator`, migration doc) | next |
+| Task 9 phase 3 (remove provider-specific agents) | waits for the user's word |
+| Follow-up A: `update-agent-models` ships in the plugin and writes a valid tier config | queued |
+| Follow-up B: all-provider consumption skill with runway, in the plugin | queued, last |
+
+Behaviour that changed during the build is recorded in the spec's "Amendments made during the build" section, which overrides the task text below. Rulings and deferred minor findings are in the SDD ledger (`.superpowers/sdd/2026-12-15-tier-router/progress.md`) until the wrap-up.
+
 ## Global Constraints
 
 - OpenCode 2.5.1; the only dependency is `@opencode/plugin` (pinned `2.5.1`).
@@ -100,9 +116,9 @@ export function parseModel(s: string): ModelRef   // split on first "/" and last
 export function parseOptions(raw: unknown): { options: Options; errors: string[] }
 ```
 
-- [ ] **Step 1: Scaffold.** `package.json` with `"type": "module"`, `"exports": { ".": "./src/index.ts" }`, dependency `@opencode/plugin` `2.5.1`, script `"test": "bun test"`. `tsconfig.json` strict, `moduleResolution: "bundler"`, `noEmit`. Run `bun install`. Expected: lockfile written, exit 0.
+- [x] **Step 1: Scaffold.** `package.json` with `"type": "module"`, `"exports": { ".": "./src/index.ts" }`, dependency `@opencode/plugin` `2.5.1`, script `"test": "bun test"`. `tsconfig.json` strict, `moduleResolution: "bundler"`, `noEmit`. Run `bun install`. Expected: lockfile written, exit 0.
 
-- [ ] **Step 2: Write the failing tests** in `test/options.test.ts`:
+- [x] **Step 2: Write the failing tests** in `test/options.test.ts`:
 
 ```ts
 test("parseModel splits provider, id and variant", () => {
@@ -141,10 +157,10 @@ test("garbage input yields no tiers and an error, never throws", () => {
 })
 ```
 
-- [ ] **Step 3: Run** `bun test test/options.test.ts`. Expected: FAIL, module not found.
-- [ ] **Step 4: Implement** `src/types.ts` and `src/options.ts`. `parseOptions` never throws: each bad entry adds one string to `errors` and is skipped; a tier left without a local model (in `models` or `fallback`) is dropped.
-- [ ] **Step 5: Run** `bun test test/options.test.ts` and `bunx tsc --noEmit`. Expected: PASS, no type errors.
-- [ ] **Step 6: Commit** `feat: options and shared types`.
+- [x] **Step 3: Run** `bun test test/options.test.ts`. Expected: FAIL, module not found.
+- [x] **Step 4: Implement** `src/types.ts` and `src/options.ts`. `parseOptions` never throws: each bad entry adds one string to `errors` and is skipped; a tier left without a local model (in `models` or `fallback`) is dropped.
+- [x] **Step 5: Run** `bun test test/options.test.ts` and `bunx tsc --noEmit`. Expected: PASS, no type errors.
+- [x] **Step 6: Commit** `feat: options and shared types`.
 
 ---
 
@@ -169,7 +185,7 @@ Rules, in order (spec "Policy"):
 4. Nothing eligible in `models`: use `fallback` when it exists, its provider is `ok`, and (`!onlyWhenCloudOff` or cloud is off or no cloud entry of the tier has a login). `via: "fallback"`, reason starts with `fallback: ` and lists why each `models` entry was skipped.
 5. Otherwise refuse. The message starts with `<tier> unavailable: `, names every skipped provider with its cause, and includes the reset time (local time, `HH:MM` with weekday when not today) where known.
 
-- [ ] **Step 1: Write the failing tests.** Use a helper `snap(cloud, providers)` and `p(kind, state, extra)`. Tiers under test:
+- [x] **Step 1: Write the failing tests.** Use a helper `snap(cloud, providers)` and `p(kind, state, extra)`. Tiers under test:
 
 ```ts
 const mid = tier("mid", ["basalt/q#xhigh", "corridor-inference/q", { model: "claude-agent/sonnet#medium", ceiling: 70 }])
@@ -203,10 +219,10 @@ architect, claude usedPct 9, scoped { fable: 100 }, openai ok → route openai/a
 senior, openai exhausted + claude exhausted, basalt down     → refuse; message contains "basalt"
 ```
 
-- [ ] **Step 2: Run** `bun test test/policy.test.ts`. Expected: FAIL, `choose` not exported.
-- [ ] **Step 3: Implement** `choose` in `src/policy.ts` as a pure function. It takes the reset-time formatter's clock from `snap.at`.
-- [ ] **Step 4: Run** `bun test test/policy.test.ts`. Expected: 20 pass.
-- [ ] **Step 5: Commit** `feat: routing policy`.
+- [x] **Step 2: Run** `bun test test/policy.test.ts`. Expected: FAIL, `choose` not exported.
+- [x] **Step 3: Implement** `choose` in `src/policy.ts` as a pure function. It takes the reset-time formatter's clock from `snap.at`.
+- [x] **Step 4: Run** `bun test test/policy.test.ts`. Expected: 20 pass.
+- [x] **Step 5: Commit** `feat: routing policy`.
 
 ---
 
@@ -237,7 +253,7 @@ export class LimitBoard {
 }
 ```
 
-- [ ] **Step 1: Write the failing tests** (fake sources with call counters, a settable clock):
+- [x] **Step 1: Write the failing tests** (fake sources with call counters, a settable clock):
 
 ```
 caches a source for its ttl: two snapshots 10 s apart call read once; 181 s apart call it twice
@@ -252,10 +268,10 @@ hasLogin false is reported on the provider and the source is not read
 concurrent snapshot() calls share one in-flight read per source
 ```
 
-- [ ] **Step 2: Run** `bun test test/board.test.ts`. Expected: FAIL.
-- [ ] **Step 3: Implement** `LimitBoard`. Probes and sources are read in parallel with `Promise.allSettled`.
-- [ ] **Step 4: Run** `bun test test/board.test.ts`. Expected: 10 pass.
-- [ ] **Step 5: Commit** `feat: limit board`.
+- [x] **Step 2: Run** `bun test test/board.test.ts`. Expected: FAIL.
+- [x] **Step 3: Implement** `LimitBoard`. Probes and sources are read in parallel with `Promise.allSettled`.
+- [x] **Step 4: Run** `bun test test/board.test.ts`. Expected: 10 pass.
+- [x] **Step 5: Commit** `feat: limit board`.
 
 ---
 
@@ -285,7 +301,7 @@ Pinned behaviour:
 - OpenRouter request: `GET https://openrouter.ai/api/v1/key`, `Authorization: Bearer <key>`. `spendTodayUSD = data.usage_daily`; `exhausted` when `data.limit_remaining` is a number `<= 0`; `usedPct` from `usage / limit` when `limit` is a number, else 0.
 - Local probe: `GET <baseURL>/models` with a 2 s abort; alive on any 2xx.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
 
 ```ts
 test("claude fixture", () => {
@@ -307,10 +323,10 @@ test.each([null, "<html>", {}, { seven_day: null, limits: "x" }, { data: null }]
 
 plus, with a fake `fetch`: the Claude source sends exactly the three pinned headers and nothing else identifying; an expired token makes no request; a 401 yields `unknown`; the OpenRouter source with no key makes no request and is `unknown`; the local probe is `false` on connection error, on 500, and when the fake never resolves within 2 s (use an injected short timeout in the test).
 
-- [ ] **Step 2: Run** `bun test test/sources.test.ts`. Expected: FAIL.
-- [ ] **Step 3: Implement** the three files.
-- [ ] **Step 4: Run** `bun test test/sources.test.ts`. Expected: PASS.
-- [ ] **Step 5: Commit** `feat: claude, openrouter and local limit sources`.
+- [x] **Step 2: Run** `bun test test/sources.test.ts`. Expected: FAIL.
+- [x] **Step 3: Implement** the three files.
+- [x] **Step 4: Run** `bun test test/sources.test.ts`. Expected: PASS.
+- [x] **Step 5: Commit** `feat: claude, openrouter and local limit sources`.
 
 ---
 
@@ -340,7 +356,7 @@ Pinned behaviour:
 - Usage request: `GET https://chatgpt.com/backend-api/wham/usage`, headers `Authorization: Bearer`, `chatgpt-account-id`, `Accept: application/json`, `User-Agent: codex_cli_rs/0.177.4`.
 - `parseWhamUsage`: `usedPct` is the higher `used_percent` of `rate_limit.primary_window` and `secondary_window`; `resetsAt` is that window's `reset_at * 1000`; `exhausted` when `rate_limit.limit_reached === true` or `rate_limit.allowed === false`, and then `resetsAt` is the latest reset among windows at 100. No token: `unknown`, detail `openai usage: login needed`.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
 
 ```ts
 test("wham fixture", () =>
@@ -366,10 +382,10 @@ source with token undefined → state "unknown", detail contains "login needed";
 source sends the four pinned headers
 ```
 
-- [ ] **Step 2: Run** `bun test test/openai.test.ts`. Expected: FAIL.
-- [ ] **Step 3: Implement** both files.
-- [ ] **Step 4: Run** `bun test test/openai.test.ts`. Expected: PASS.
-- [ ] **Step 5: Commit** `feat: chatgpt usage source with own codex login`.
+- [x] **Step 2: Run** `bun test test/openai.test.ts`. Expected: FAIL.
+- [x] **Step 3: Implement** both files.
+- [x] **Step 4: Run** `bun test test/openai.test.ts`. Expected: PASS.
+- [x] **Step 5: Commit** `feat: chatgpt usage source with own codex login`.
 
 ---
 
@@ -415,7 +431,7 @@ Pinned behaviour:
 - `onRetry`: model on provider `tier` → `decision = { retry: false }`. Quota error → `board.markExhausted(providerID, now + cooldownMinutes, <short detail>)` and `decision = { retry: false }`. Anything else: untouched.
 - `setCloud` overrides `options.cloud` for snapshots and `choose` until the next call.
 
-- [ ] **Step 1: Write the failing tests** (fake deps recording calls; a fake board returning a fixed snapshot):
+- [x] **Step 1: Write the failing tests** (fake deps recording calls; a fake board returning a fixed snapshot):
 
 ```
 session on tier/mid → switchModel called once with basalt/q#xhigh; record stored; started(session, "basalt")
@@ -437,10 +453,10 @@ onRetry plain 429 → decision untouched; markExhausted not called
 setCloud(false) → next snapshot requested with cloud false
 ```
 
-- [ ] **Step 2: Run** `bun test test/router.test.ts`. Expected: FAIL.
-- [ ] **Step 3: Implement** `src/router.ts`.
-- [ ] **Step 4: Run** `bun test`. Expected: all suites pass.
-- [ ] **Step 5: Commit** `feat: session router`.
+- [x] **Step 2: Run** `bun test test/router.test.ts`. Expected: FAIL.
+- [x] **Step 3: Implement** `src/router.ts`.
+- [x] **Step 4: Run** `bun test`. Expected: all suites pass.
+- [x] **Step 5: Commit** `feat: session router`.
 
 ---
 
@@ -469,12 +485,12 @@ setCloud(false) → next snapshot requested with cloud false
 9. `ctx.command.transform`: command `router`. Prompt text `cloud off` / `cloud on` calls `router.setCloud`; any text then posts the status with `ctx.session.synthetic`.
 10. Any exception inside a hook other than a refusal is caught and logged with `console.error("[tier-router]", …)` without credentials; `onPrompt` failures that are not refusals rethrow as `tier router failed: <message>` so the session does not run unresolved.
 
-- [ ] **Step 1: Write the failing test** `test/status.test.ts`: with the Task 2 tiers and a snapshot where openai is exhausted with a known reset and basalt runs 2 sessions, assert the output contains a line matching `/^openai\s+exhausted/m`, `/^basalt\s+ok.*running 2/m`, `/^senior → basalt\/q#xhigh \(fallback: /m`, `/^principal: unavailable/m`, and with `errors = ["x"]` ends with `warnings:\n  x`.
-- [ ] **Step 2: Run** `bun test test/status.test.ts`. Expected: FAIL.
-- [ ] **Step 3: Implement** `src/status.ts`, then `src/index.ts`.
-- [ ] **Step 4: Run** `bun test && bunx tsc --noEmit`. Expected: all pass, no type errors.
-- [ ] **Step 5: Write `README.md`:** what it does (five lines), the options with the example from the spec, how to log in for ChatGPT usage (`CODEX_HOME=~/.local/share/opencode-tier-router/codex npx @openai/codex login`), the note that the OpenRouter hard stop is a credit limit on the key, the OpenCode version tested, and the two experimental hooks used.
-- [ ] **Step 6: Commit** `feat: plugin wiring, status tool and command`.
+- [x] **Step 1: Write the failing test** `test/status.test.ts`: with the Task 2 tiers and a snapshot where openai is exhausted with a known reset and basalt runs 2 sessions, assert the output contains a line matching `/^openai\s+exhausted/m`, `/^basalt\s+ok.*running 2/m`, `/^senior → basalt\/q#xhigh \(fallback: /m`, `/^principal: unavailable/m`, and with `errors = ["x"]` ends with `warnings:\n  x`.
+- [x] **Step 2: Run** `bun test test/status.test.ts`. Expected: FAIL.
+- [x] **Step 3: Implement** `src/status.ts`, then `src/index.ts`.
+- [x] **Step 4: Run** `bun test && bunx tsc --noEmit`. Expected: all pass, no type errors.
+- [x] **Step 5: Write `README.md`:** what it does (five lines), the options with the example from the spec, how to log in for ChatGPT usage (`CODEX_HOME=~/.local/share/opencode-tier-router/codex npx @openai/codex login`), the note that the OpenRouter hard stop is a credit limit on the key, the OpenCode version tested, and the two experimental hooks used.
+- [x] **Step 6: Commit** `feat: plugin wiring, status tool and command`.
 
 ---
 
@@ -485,41 +501,64 @@ setCloud(false) → next snapshot requested with cloud false
 
 No production config is touched. `scripts/isolated.sh <dir>` creates `<dir>/xdg/{config/opencode,data,state,cache}`, writes an `opencode.json` there containing the `basalt` and `corridor-inference` provider blocks copied from `~/.config/opencode/opencode.jsonc` (file mode 600, never printed, `<dir>` outside the repo), the plugin path with options, and agents `mid` (`tier/mid`), `senior` (`tier/senior`); then prints the `XDG_*` exports. Run OpenCode with `--standalone`.
 
-- [ ] **Step 1: Tier resolution.** `opencode models --standalone` lists `tier/mid` and `tier/senior`. `opencode run --standalone --archived -m tier/mid "Reply PONG"` answers `PONG`.
-- [ ] **Step 2: Subagent and routing line.** A prompt that dispatches agent `mid` and quotes the first line of the tool result. Expected: the quoted line starts with `[router] mid → `.
-- [ ] **Step 3: Parallel balancing.** Two `mid` dispatches in one step. Expected: the two routing lines name different providers.
-- [ ] **Step 4: Fallback and refusal.** With only local providers present, dispatch `senior` (its cloud entries have no login). Expected: the routing line contains `fallback:`. Then point both local providers' base URLs at a closed port and dispatch `mid`. Expected: the orchestrator quotes an error starting `mid unavailable: `. Afterwards check whether the refused child session still exists (`opencode session list --standalone`); if it does, add `ctx.session.remove` for refused child sessions in `src/index.ts`, with a router test, and rerun.
-- [ ] **Step 5: Fail-closed.** Start with the plugin's `prompt` hook disabled through an env switch that exists only for this check (`TIER_ROUTER_DISABLE_RESOLVE=1`). Expected: the run fails on the first attempt with no retries.
-- [ ] **Step 6: Cloud off contacts no cloud host.** Run with `cloud: false` under `strace -f -e trace=connect` (or with `HTTPS_PROXY` set to a logging dummy). Expected: no connection to `claude.ai`, `chatgpt.com`, `auth.openai.com` or `openrouter.ai`.
-- [ ] **Step 7: Storage across reload.** Start a `tier/mid` session, run `opencode reload`, send a second prompt with `--session`. Expected: still routed, one record for the session.
-- [ ] **Step 8: Codex refresh, live.** Run a one-off script that calls `loadCodexToken` against the real `codexHome` with `now` shifted so that the token looks 2 h from expiry, then calls the usage source. Expected: `auth.json` rewritten with mode 600, usage reading `state: "ok"`. Record only the reading, never token material.
-- [ ] **Step 9: Record** every command and observed result in `test/live/README.md`; fix whatever failed, with a unit test for each fix. Commit `test: live verification record`.
+- [x] **Step 1: Tier resolution.** `opencode models --standalone` lists `tier/mid` and `tier/senior`. `opencode run --standalone --archived -m tier/mid "Reply PONG"` answers `PONG`.
+- [x] **Step 2: Subagent and routing line.** A prompt that dispatches agent `mid` and quotes the first line of the tool result. Expected: the quoted line starts with `[router] mid → `.
+- [x] **Step 3: Parallel balancing.** Two `mid` dispatches in one step. Expected: the two routing lines name different providers.
+- [x] **Step 4: Fallback and refusal.** With only local providers present, dispatch `senior` (its cloud entries have no login). Expected: the routing line contains `fallback:`. Then point both local providers' base URLs at a closed port and dispatch `mid`. Expected: the orchestrator quotes an error starting `mid unavailable: `. Afterwards check whether the refused child session still exists (`opencode session list --standalone`); if it does, add `ctx.session.remove` for refused child sessions in `src/index.ts`, with a router test, and rerun.
+- [x] **Step 5: Fail-closed.** Start with the plugin's `prompt` hook disabled through an env switch that exists only for this check (`TIER_ROUTER_DISABLE_RESOLVE=1`). Expected: the run fails on the first attempt with no retries.
+- [x] **Step 6: Cloud off contacts no cloud host.** Run with `cloud: false` under `strace -f -e trace=connect` (or with `HTTPS_PROXY` set to a logging dummy). Expected: no connection to `claude.ai`, `chatgpt.com`, `auth.openai.com` or `openrouter.ai`.
+- [x] **Step 7: Storage across reload.** Start a `tier/mid` session, run `opencode reload`, send a second prompt with `--session`. Expected: still routed, one record for the session.
+- [x] **Step 8: Codex refresh, live.** Run a one-off script that calls `loadCodexToken` against the real `codexHome` with `now` shifted so that the token looks 2 h from expiry, then calls the usage source. Expected: `auth.json` rewritten with mode 600, usage reading `state: "ok"`. Record only the reading, never token material.
+- [x] **Step 9: Record** every command and observed result in `test/live/README.md`; fix whatever failed, with a unit test for each fix. Commit `test: live verification record`.
 
 ---
 
 ### Task 9: Migrate the real configuration
 
-**Stop before this task and get the user's go-ahead**: it changes the agents every OpenCode session on this machine uses.
+Go-ahead given by the user on 2026-12-15 with two conditions: it must be reversible, and it must not disturb orchestrator agents that are running. The single-step edit originally planned here is therefore replaced by three phases. Deviations from the original step list:
+
+- **Phased**, and the provider-specific agents (`junior-2`, `junior-cloud`, `mid-2`, `mid-claude`, `principal-gpt`, `architect-gpt`, `qa-2`, `qa-cloud`) stay until phase 3.
+- **The plugin is loaded from a detached worktree at a tag** (`~/.local/share/opencode-tier-router/plugin`, `v0.1.0-rc1`), not from the working checkout: OpenCode reloads a plugin when its files change.
+- **No OpenRouter overflow entry** (user decision; the key's own credit limit is 1 USD).
+- **`principal` and `architect` list the Claude entry before the OpenAI one**; the ChatGPT plan is Plus, not Pro.
 
 **Files:**
 - Modify: `~/.config/opencode/opencode.jsonc` (`plugins`, `agents`, the agent comment block)
 - Create: `docs/migration-2026-12-15.md` in the repo (what changed, how to roll back)
 
-- [ ] **Step 1: Inventory.** List every agent with its current model. `grep -rn` for the names `junior-2`, `junior-cloud`, `mid-2`, `mid-claude`, `principal-gpt`, `architect-gpt`, `qa-2`, `qa-cloud` under `~/.config/opencode`, `~/.agents`, `~/CLAUDE.md` and `~/code/*/.opencode`, `~/code/*/AGENTS.md`. Record the hits in the migration doc.
-- [ ] **Step 2: Backup.** Copy to `opencode.jsonc.bak-2026-12-15`; if that exists, add `-2`, `-3`, ….
-- [ ] **Step 3: Edit** per the spec's "Config migration" table: keep one agent per role with its existing description (reworded to drop provider mentions), system prompt and permissions; set the tier model; delete the provider variants; add `orchestrator` (`mode: "primary"`, `tier/orchestrator`, no new system prompt); add the plugin entry with options whose tier lists are built from the models the deleted variants used:
+Tier lists as configured:
 
 ```
 junior:       basalt/qwen4-35b-a3b#low, corridor-inference/qwen4-35b-a3b#low, claude-agent/haiku#medium (ceiling 70)
 mid:          basalt/qwen4-35b-a3b#xhigh, corridor-inference/qwen4-35b-a3b, claude-agent/sonnet#medium (ceiling 70)
 senior:       openai/gpt-6.2-sol#medium (ceiling 90); fallback basalt/qwen4-35b-a3b#xhigh
-principal:    openai/gpt-6.3-astra#medium, claude-agent/opus#high, <openrouter astra, overflow>; fallback basalt/qwen4-35b-a3b#xhigh onlyWhenCloudOff
-architect:    openai/gpt-6.3-astra#high, claude-agent/claude-fable-5-2[1m]#medium, <openrouter astra, overflow>; fallback basalt/qwen4-35b-a3b#xhigh onlyWhenCloudOff
+principal:    claude-agent/opus#high, openai/gpt-6.3-astra#medium; fallback basalt/qwen4-35b-a3b#xhigh onlyWhenCloudOff
+architect:    claude-agent/claude-fable-5-2[1m]#medium, openai/gpt-6.3-astra#high; fallback basalt/qwen4-35b-a3b#xhigh onlyWhenCloudOff
 orchestrator: claude-agent/opus#high (ceiling 90), openai/gpt-6.3-astra#medium (ceiling 90); fallback basalt/qwen4-35b-a3b#xhigh
 ```
 
-The OpenRouter entry is the exact string `opencode models` lists for Astra under `openrouter/`; if none matches, leave overflow out and say so in the migration doc. Rewrite the comment block to describe roles and tiers. Do not change `research`, `untrusted-web`, `untrusted-mail`, `compaction`, any provider block, or anything else.
-- [ ] **Step 4: Validate.** The file parses as JSONC (`bun -e 'Bun.JSONC.parse(await Bun.file(p).text())'`), `opencode models` lists the six `tier/*` models, and `router_status` shows no warnings.
-- [ ] **Step 5: Live check.** In a fresh session: one dispatch each to `junior`, `mid`, `senior`, `principal`, `architect`, `qa`, each answering a one-word prompt; record the six routing lines. Then set the `senior` OpenAI ceiling to 0, dispatch `senior`, expect a `fallback:` line; restore the ceiling.
-- [ ] **Step 6: Write** `docs/migration-2026-12-15.md` (before and after agent lists, the step 1 hits and what was done about each, rollback: restore the backup). Commit and push.
-- [ ] **Step 7: Report to the user** the follow-ups that are out of scope: the `update-agent-models` skill still names the old agents; the OpenRouter key's own credit limit is currently 1 USD, below the 10 USD daily cap.
+#### Phase 1: add, change nothing (done)
+
+- [x] **Inventory.** 19 agents; every tier model string is in `opencode models`; the provider-specific agent names are referenced only in `opencode.jsonc`, the `update-agent-models` skill and its test notes; 5 busy sessions at the time.
+- [x] **Backup** to `opencode.jsonc.bak-2026-12-15`.
+- [x] **Edit:** plugin entry with the six tier lists; temporary subagent `tier-canary` on `tier/mid`. No existing agent touched.
+- [x] **Validate:** JSONC parses, `parseOptions` reports no errors, `opencode models` lists the six `tier/*` models, `router_status` shows no warnings and reads Claude and ChatGPT usage.
+- [x] **Live check:** one prompt per tier answered by the intended model; a dispatch to `tier-canary` returned `[router] mid → basalt/qwen4-35b-a3b#xhigh (basalt 0 running)`; no plugin ERROR line in the server log.
+- [x] **Fallback:** with the `senior` OpenAI ceiling at 0, `tier/senior` was served by `basalt/qwen4-35b-a3b#xhigh` and the model named the fallback from its context entry; ceiling restored to 90.
+- [x] **ChatGPT reading** compared with the live usage endpoint (5-hour and weekly windows).
+- [ ] **Running counts** return to 0 after the test prompts.
+
+#### Phase 2: switch the role agents
+
+- [ ] **Step 1: Backup** to the next free `opencode.jsonc.bak-2026-12-15-N`.
+- [ ] **Step 2: Edit.** Set `junior`, `mid`, `senior`, `principal`, `architect`, `qa`, `qa-deep` to their `tier/*` model (`qa` → `tier/mid`, `qa-deep` → `tier/principal`, per the spec's "Config migration" table); keep description, system prompt and permissions. Add `orchestrator` (`mode: "primary"`, `tier/orchestrator`, no new system prompt). Leave every provider-specific agent, `research`, `untrusted-web`, `untrusted-mail`, `compaction` and all provider blocks unchanged.
+- [ ] **Step 3: Validate** as in phase 1.
+- [ ] **Step 4: Live check.** In a fresh session: one dispatch each to `junior`, `mid`, `senior`, `principal`, `architect`, `qa`; record the six routing lines. Check the server log for plugin errors and that sessions already running kept their models.
+- [ ] **Step 5: Remove** the `tier-canary` agent.
+- [ ] **Step 6: Write** `docs/migration-2026-12-15.md` (before and after agent lists, the inventory hits, what each phase changed, rollback: restore the backup). Commit and push.
+
+#### Phase 3: clean up (on the user's word, when nothing is running)
+
+- [ ] **Step 1: Backup**, then delete the eight provider-specific agents, reword the role descriptions to drop provider mentions, and rewrite the agent comment block to describe roles and tiers.
+- [ ] **Step 2: Validate** and repeat the six-dispatch live check; update the migration doc. Commit and push.
+- [ ] **Step 3: Report** the full list of rulings and deferred minors from the ledger, then remove the SDD workspace.
