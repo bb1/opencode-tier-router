@@ -1,289 +1,318 @@
 # opencode-tier-router — design
 
-Date: 2026-12-15. Status: awaiting approval.
+Date: 2026-12-15. Status: awaiting approval. Revision 2 (tier models).
 
 ## Intent
 
 When the orchestrator holds a task and must decide whom to give it to, it
-should decide by **complexity only**. Which provider serves that tier is
+should decide by **complexity only**. Which provider serves that work is
 decided by the plugin, from live provider limits. Today the roster exposes 15
 agents with the provider baked into the name and no information about
-remaining budget, so the orchestrator picks by habit, burns a downgraded
-Claude subscription, and stalls when a provider runs dry.
+remaining budget, so the orchestrator picks by habit, burns limited
+subscriptions, and stalls when a provider runs dry.
+
+The system must run **100% locally**. Cloud is an add-on that raises quality
+when it is available.
 
 ## Goals
 
-- The orchestrator sees one agent per tier: `junior`, `mid`, `senior`,
-  `principal`, `architect`, `qa`, `qa-deep`.
-- Each dispatch to a tier is redirected to the concrete agent whose provider
-  can best afford it right now.
-- Cloud budget is reserved for the tiers that have no local substitute.
-- Top tiers are never silently downgraded. When nothing suitable is
-  available the dispatch is refused with the reason and the reset time.
-- Every routing decision is visible to the orchestrator in the dispatch
-  result.
-- Paid overflow (OpenRouter) keeps `principal` and `architect` available
-  under a hard daily spend cap.
+- Tiers are selectable models: `tier/junior`, `tier/mid`, `tier/senior`,
+  `tier/principal`, `tier/architect`, `tier/orchestrator`. Any agent, and any
+  session through the model picker, can use one.
+- One agent per role. Role (system prompt, permissions) and capacity (tier)
+  are separate.
+- Each session on a tier model is served by the real model that can best
+  afford it right now, chosen from live limits.
+- Cloud budget is reserved for the tiers that benefit most from it.
+- With no cloud at all, every tier still works on local models.
+- When cloud is configured but dry, top tiers are not silently downgraded.
+- Every routing decision is visible to the orchestrator.
+- Paid overflow (OpenRouter) keeps the top tiers available under a daily
+  spend cap.
 
 ## Non-goals
 
 - Judging task complexity. The orchestrator does that.
-- Choosing which model serves a tier. That stays with the
-  `update-agent-models` skill; this plugin routes among agents that exist.
-- Token accounting or attribution reports (existing skills cover those).
+- Choosing which models belong in a tier. That stays with the
+  `update-agent-models` skill; this plugin routes within the lists it is
+  given.
+- Token accounting or attribution reports.
 - A TUI or GUI part. Server part only.
-- Routing `research`, `untrusted-web`, `untrusted-mail`, `compaction`.
+- A proxy provider that forwards requests itself.
 
 ## Anti-goals (failure even if it works)
 
-- A principal, architect or qa-deep task quietly served by a local model.
-- Money spent on OpenRouter beyond the cap, or without a visible notice.
-- Blanking or refreshing the Claude login (the `claude` CLI fallback in the
-  consumption script has done this; the plugin never invokes the CLI and
-  never writes credential files).
+- A principal or architect task quietly served by a local model while cloud
+  is configured.
+- Money spent on OpenRouter without a visible notice.
+- Any cloud endpoint contacted when cloud is switched off.
+- Damaging another tool's login (the `claude` CLI fallback in the
+  consumption script has blanked credentials; the plugin never invokes that
+  CLI and never writes `~/.claude` or `~/.codex`).
 - Tokens or keys in logs, storage, tool results or the repo.
-- A plugin fault that blocks local tiers from running.
+- A plugin fault that leaves a request running on an expensive model, or
+  that blocks local work.
 
 ## Approaches considered
 
-- **A. Collapse the roster to tiers; plugin resolves the provider.**
-  Chosen. Simplest decision for the orchestrator, impossible to pick an
-  exhausted provider, keeps native subagent behaviour.
-- **B. Keep all agents, inject a live status board into context.** Rejected
-  as the main mechanism: it relies on the orchestrator reading and obeying
-  the board. Its visibility is kept, as the routing line on each result and
-  a status tool.
-- **C. A `dispatch` tool that also classifies complexity** with a local
-  model. Rejected: moves the tier judgement to the weakest model in the
-  swarm, and launching native subagents from a plugin tool is unproven.
+- **A. Hidden `<tier>-<provider>` agents, rewritten at dispatch.** The
+  first design. Works on paper, but needs about 17 agents, a rename, and
+  covers subagents only.
+- **B. Status board in the orchestrator's context.** Rejected as the main
+  mechanism: it relies on the orchestrator obeying it. Its visibility is
+  kept as the routing line and the status tool.
+- **C. A `dispatch` tool that also classifies complexity.** Rejected: moves
+  the tier judgement to the weakest model.
+- **D. Tier models resolved by switching the session's model.** Chosen. The
+  user's idea; proven by spike. One mechanism for primary sessions and
+  subagents, no rename, no hidden agents.
+- **E. A real proxy provider.** Rejected: it would re-implement every
+  provider's login and protocol.
 
 ## How it works
 
-### Naming rule (decided)
+### Tier models (proven by spike)
 
-`<tier>` is what the orchestrator calls. `<tier>-<provider>` is what runs.
-The plugin reads the tier from the agent ID and the provider from the
-agent's `model` field, so the suffix is for humans and cannot drift.
+The plugin registers a provider `tier` whose models are the tier names. The
+provider has no backend: its base URL points at a closed local port.
 
-| Tier (visible) | Concrete agents (hidden) |
-|---|---|
-| `junior` | `junior-basalt`, `junior-corridor`, `junior-claude` |
-| `mid` | `mid-basalt`, `mid-corridor`, `mid-claude` |
-| `senior` | `senior-gpt` |
-| `principal` | `principal-gpt`, `principal-claude`, `principal-openrouter` |
-| `architect` | `architect-gpt`, `architect-claude`, `architect-openrouter` |
-| `qa` | `qa-basalt`, `qa-corridor`, `qa-claude` |
-| `qa-deep` | `qa-deep-claude`, `qa-deep-gpt` |
+Every prompt admitted to any session passes the plugin's `prompt` hook. This
+includes the first prompt of a subagent's child session. The hook:
 
-Concrete agents live in `opencode.jsonc` with `hidden: true`. A tier is any
-prefix that has at least one concrete agent; longest prefix wins, so
-`qa-deep-claude` belongs to `qa-deep`, not `qa`.
+1. Reads the session. If its model is `tier/<name>`, the session becomes
+   tier-managed: the plugin records `{ tier, current }` for the session in
+   `ctx.storage`.
+2. For a tier-managed session, takes a limits snapshot and runs the policy.
+3. Calls `ctx.session.switchModel` to the chosen real model. The switch
+   applies to the prompt being admitted.
+4. If the policy refuses, throws. For a subagent this reaches the
+   orchestrator as the tool error text, verbatim.
 
-The visible tier agents are registered by the plugin (`ctx.agent.transform`),
-with descriptions that speak about complexity only. Each tier agent is
-fail-closed: all permissions denied, one step, and a system prompt that
-reports "routing did not happen". If the plugin is disabled the tiers
-disappear, which is loud; nothing falls back to an expensive inherited model.
+A tier-managed session is **sticky**: on later prompts it keeps its current
+real model while that model is still eligible, and moves only when it is
+not. If the user picks another real model by hand, the plugin sees a model
+it did not set and stops managing the session. Picking a `tier/*` model
+again resumes it.
 
-### Dispatch
+Fail-closed: if the plugin does not resolve a tier model, the request goes
+to the closed port and fails. A `retry` hook stops retries for provider
+`tier` so the failure is immediate and says "tier router did not resolve
+this session".
 
-A `tool.hook("execute.before")` on the `subagent` tool:
+### Config shape
 
-1. Follow-up to an existing child session (`sessionID` set): leave untouched.
-2. `agent` is a concrete or unrouted agent: leave untouched. This is the
-   manual override ("use mid-claude for this").
-3. `agent` is a tier: take a limits snapshot, run the policy, replace
-   `agent` with the chosen concrete agent.
-4. Policy refuses: fail the tool call with a message the orchestrator reads,
-   for example `senior unavailable: gpt exhausted (resets Thu 14:00), claude
-   weekly 100% (resets Mon 09:00). Split the task for mid, or ask the user.`
+```jsonc
+"agents": {
+  "orchestrator": { "mode": "primary",  "model": "tier/orchestrator" },
+  "junior":    { "mode": "subagent", "model": "tier/junior" },
+  "mid":       { "mode": "subagent", "model": "tier/mid" },
+  "senior":    { "mode": "subagent", "model": "tier/senior" },
+  "principal": { "mode": "subagent", "model": "tier/principal" },
+  "architect": { "mode": "subagent", "model": "tier/architect" },
+  "qa":        { "mode": "subagent", "model": "tier/mid" },
+  "qa-deep":   { "mode": "subagent", "model": "tier/principal" }
+},
+"plugins": [{
+  "package": "/home/bb1/code/opencode-tier-router",
+  "options": {
+    "cloud": true,
+    "overflow": { "provider": "openrouter", "dailyCapUSD": 10 },
+    "tiers": {
+      "mid": {
+        "models": [
+          "basalt/qwen4-35b-a3b#xhigh",
+          "corridor-inference/qwen4-35b-a3b",
+          { "model": "claude-agent/sonnet#medium", "ceiling": 70 }
+        ]
+      },
+      "principal": {
+        "degrade": false,
+        "models": [
+          "openai/gpt-6.3-astra#high",
+          "claude-agent/opus#high",
+          { "model": "openrouter/openai/gpt-6.3-astra", "overflow": true },
+          "basalt/qwen4-35b-a3b#xhigh"
+        ]
+      }
+    }
+  }
+}]
+```
 
-`execute.after` appends one routing line to the result, for example
-`[router] mid → mid-corridor (basalt busy: 2 running; claude weekly 81%, held
-for senior+)`. Overflow dispatches add the day's spend against the cap.
-
-### Limit sources
-
-Each source returns `{ state: ok | tight | exhausted | unknown, usedPct,
-resetsAt, detail }` per provider, cached in memory.
-
-| Provider | Source | Cache |
-|---|---|---|
-| claude | `GET claude.ai/api/oauth/usage` with the stored OAuth token, read-only. Uses 5-hour, weekly, and per-model weekly caps (the Fable cap applies only to agents on a Fable model). `usedPct` is the highest applicable window. | 3 min |
-| gpt (ChatGPT plan) | Required. See "ChatGPT usage source" below. | 3 min |
-| openrouter | `GET openrouter.ai/api/v1/key` for usage; the plugin stores the day's starting usage in `ctx.storage` and computes spend today. | 1 min |
-| basalt, corridor | `GET <baseURL>/models` with a 2 s timeout for liveness, plus the plugin's own count of running dispatches per provider. | 30 s |
-
-Reactive layer for every provider: a `retry` hook marks a provider
-`exhausted` when it returns a rate-limit or quota error, until the reset the
-error names or a 15-minute cooldown. This covers stale caches and providers
-with no usage source.
-
-The retry hook also changes behaviour (my call): on a quota error (an
-error code that names a usage limit, or a stated reset more than 5 minutes
-away) it vetoes the retry, so the child fails at once with a readable
-message and the orchestrator can dispatch the tier again. Short per-minute
-rate limits keep OpenCode's normal backoff.
-
-A source that fails yields `unknown`. Rule (my call): the configured order
-always wins, and `unknown` counts as 100% used. So an unknown provider is
-skipped by tiers whose ceiling is below 100% (the reserve stays protected)
-and is still used, in its configured position, by the top tiers.
-
-### ChatGPT usage source
-
-Verified on 2026-12-15:
-
-- OpenCode's OpenAI login is "Sign in with ChatGPT" token sharing (scope
-  `chatgpt.tokens.use.direct`, audience `api.openai.com/v1`).
-- That token cannot read usage: `GET chatgpt.com/backend-api/wham/usage`
-  returns 401 `no_matching_rule`, and responses carry no rate-limit headers.
-  An open request for this exists (openai/codex#54219).
-- Apps that share the plan have their own weekly cap, set by the user in
-  ChatGPT Settings → Usage → App limits. OpenCode can hit it while the plan
-  still has usage. The local log shows
-  `subscription_sharing_usage_limit_exceeded` on 2026-12-13 and 2026-12-15.
-- `wham/usage` does work with a Codex CLI login and returns plan windows
-  (used %, reset). Whether it includes the per-app cap is not known. The
-  Codex login on this machine expired in 2025.
-
-Decided: the user's app cap for OpenCode is 100% of the plan, so plan usage
-is the binding number and `wham/usage` with a Codex login is the source. No
-browser automation.
-
-Proven live on 2026-12-15 with a fresh Codex login:
-`GET https://chatgpt.com/backend-api/wham/usage`, headers
-`Authorization: Bearer <access_token>` and `chatgpt-account-id`, returns 200
-with:
-
-- `plan_type` (currently `plus`)
-- `rate_limit.limit_reached`, `rate_limit.allowed`
-- `rate_limit.primary_window` (5 hours) and `secondary_window` (7 days),
-  each with `used_percent`, `limit_window_seconds`, `reset_at` (epoch s)
-- `additional_rate_limits` (per-model limits; null today, must be handled)
-
-A redacted sample of the response is the test fixture.
-
-Login handling:
-
-- The plugin has its own Codex login at
-  `~/.local/share/opencode-tier-router/codex/auth.json` (mode 600), separate
-  from `~/.codex`, so nothing else shares its refresh token.
-- The access token lasts about 10 days. The plugin refreshes it with the
-  stored refresh token when it nears expiry and writes the file back
-  atomically. A failed refresh leaves the file untouched and reports
-  `gpt: unknown, login needed`; the fix is to run the login again
-  (`CODEX_HOME=<that dir> npx @openai/codex login`), documented in the
-  README.
-- If the app cap is ever lowered below 100%, this source over-reports
-  headroom; the reactive layer still catches the 429.
-
-Always on: the reactive layer, since a 429 is the only signal guaranteed to
-be true.
+- A tier is an ordered list of real models. An entry is a model string or an
+  object with `ceiling` (highest used % at which this tier may use that
+  provider; default 100) and `overflow` (paid entry, subject to the cap).
+- A provider is **local** if it has no limit source (basalt, corridor, LM
+  Studio). Every tier must contain at least one local entry; the plugin
+  reports a config error for a tier that has none.
+- Model strings and variants are validated against the model registry at
+  load. An unknown entry is dropped with a warning in status.
 
 ### Policy
 
-A pure function `choose(tier, snapshot, config)`. Per tier, an ordered list
-of providers, each with a ceiling on `usedPct` above which that tier may not
-use it.
+A pure function `choose(tier, snapshot, options, current?)`.
 
-| Tier | Order and ceilings (defaults) | If none eligible |
+1. Walk the tier's entries in order. An entry is eligible when its provider
+   is alive, not marked exhausted, and at or below the entry's ceiling;
+   overflow entries also need today's spend under the cap.
+2. Consecutive local entries are one group: the live one with the fewest
+   running sessions wins.
+3. `current`, if eligible, wins (stickiness).
+4. Local entries placed after cloud entries are the tier's **baseline**.
+   They are used when cloud is off or no cloud entry of the tier has a
+   login. When cloud is configured but every cloud entry is ineligible, a
+   tier with `degrade: true` uses the baseline with a "degraded" routing
+   line, and a tier with `degrade: false` refuses, with reasons and reset
+   times.
+5. Nothing eligible: refuse.
+
+Defaults (my calls, all options):
+
+| Tier | Order | Degrade when cloud is dry |
 |---|---|---|
-| junior, mid, qa | basalt and corridor (whichever has fewer running dispatches; dead endpoints skipped), then claude ≤ 70% | refuse (only when both local endpoints are down and Claude is held back) |
-| senior | gpt ≤ 90%, claude ≤ 90% if a `senior-claude` exists | refuse, with the hint to split for mid or ask the user |
-| principal, architect, qa-deep | gpt ≤ 100%, claude ≤ 100%, then openrouter while today's spend is under the cap | refuse, with reset times; goes to the user |
+| junior, mid | local group, then Claude ≤ 70% | n/a (local first) |
+| senior | GPT ≤ 90%, Claude ≤ 90%, local baseline | no: refuse, hint to split for mid |
+| principal, architect | GPT, Claude, OpenRouter overflow, local baseline | no: refuse, goes to the user |
+| orchestrator | Claude ≤ 90%, GPT ≤ 90%, local baseline | yes: the session must keep running |
 
-- Ceilings implement the reserve: cheap tiers stop taking cloud budget
-  first, so the last slice is kept for the top tiers.
-- `qa-deep` has no OpenRouter agent by default, so it waits for a reset.
-- Order, ceilings, the daily cap and the cooldown are plugin options.
-  Defaults are the table above; cap default is 10 USD per day (OpenRouter
-  bills in USD).
-- If the policy itself throws, local tiers fall back to the first live local
-  agent and cloud tiers are refused with the error. The fault is logged.
+Ceilings implement the reserve: cheaper tiers stop taking cloud budget
+first.
 
-### Status
+A provider whose limits cannot be read is `unknown` and counts as 100% used:
+skipped by entries with a ceiling below 100, used in order by the rest.
 
-A `router_status` tool and a `/router` command print the current snapshot:
-per provider state, used %, reset time, running dispatches, overflow spend
-today, and for each tier which agent would be chosen now and why.
+### Local-only operation
+
+`"cloud": false`, or no cloud login present, means: no cloud limit source is
+constructed, no cloud endpoint is contacted, and cloud entries are ignored.
+Every tier resolves within its local entries. A `/router cloud off|on`
+command flips the switch at run time.
+
+### Limit sources
+
+Each returns `{ state: ok | exhausted | unknown, usedPct, resetsAt, detail }`.
+
+| Provider | Source | Cache |
+|---|---|---|
+| claude | `GET claude.ai/api/oauth/usage` with the stored OAuth token, read-only. 5-hour, weekly, and per-model weekly caps (the Fable cap applies only to entries on a Fable model). `usedPct` is the highest applicable window. | 3 min |
+| openai | `GET chatgpt.com/backend-api/wham/usage` with the plugin's own Codex login. 5-hour and weekly windows. See below. | 3 min |
+| openrouter | `GET openrouter.ai/api/v1/key`; the day's starting usage is kept in `ctx.storage` to compute spend today. | 1 min |
+| local | `GET <baseURL>/models`, 2 s timeout, for liveness. Running sessions counted by the plugin (incremented at switch, decremented by the `experimental.idle` hook). | 30 s |
+
+Reactive layer for every provider, through the `retry` hook: a quota error
+(an error code naming a usage limit, or a stated reset more than 5 minutes
+away) marks the provider exhausted until the stated reset or a 15-minute
+cooldown, and vetoes the retry so the session fails at once with a readable
+message. Short rate limits keep OpenCode's normal backoff.
+
+### ChatGPT usage source (proven live)
+
+- OpenCode's OpenAI login is "Sign in with ChatGPT" token sharing. That
+  token cannot read usage (401 on `wham/usage`, no rate-limit headers;
+  openai/codex#54219).
+- The user's app share for OpenCode is 100% of the plan, so plan usage is
+  the binding number.
+- With a Codex login, `wham/usage` returns `plan_type`,
+  `rate_limit.limit_reached`, and `primary_window` (5 h) and
+  `secondary_window` (7 d), each with `used_percent` and `reset_at`.
+  `additional_rate_limits` may be null. A redacted sample is in
+  `test/fixtures/wham-usage-plus.json`.
+- The plugin's Codex login lives at
+  `~/.local/share/opencode-tier-router/codex/auth.json` (mode 600), separate
+  from `~/.codex`. The access token lasts about 10 days; the plugin
+  refreshes it near expiry and writes the file back atomically. A failed
+  refresh leaves the file untouched and reports `openai: unknown, login
+  needed`. Re-login: `CODEX_HOME=<that dir> npx @openai/codex login`.
+- If the app share is lowered below 100%, this source over-reports
+  headroom; the reactive layer still catches the 429.
+
+### Paid overflow
+
+Only entries marked `overflow` spend money. The cap is checked when a
+session is switched to an overflow entry, so sessions already running may
+finish above it (my call, not yet confirmed by the user). The real hard
+stop is a credit limit set on the OpenRouter key itself; the README says so.
+Each overflow routing line shows today's spend against the cap.
+
+### Visibility
+
+- Routing line: an `execute.after` hook on the `subagent` tool prepends one
+  text item to the result's `content`, for example
+  `[router] mid → corridor-inference/qwen4-35b-a3b (basalt busy: 2 running)`.
+- `router_status` tool and `/router` command: per provider state, used %,
+  reset time, running sessions, overflow spend today; per tier, which model
+  would be chosen now and why; config warnings.
 
 ## Config migration (part of this build)
 
-Backup first (`opencode.jsonc.bak-2026-12-15`, with a numeric suffix if one
-exists), validate JSONC after, smoke-test one dispatch per provider.
+Backup first (`opencode.jsonc.bak-2026-12-15`, numeric suffix if it
+exists), validate JSONC after, then one live dispatch per tier.
 
 | Now | Becomes |
 |---|---|
-| `junior`, `junior-2`, `junior-cloud` | `junior-basalt`, `junior-corridor`, `junior-claude` |
-| `mid`, `mid-2`, `mid-claude` | `mid-basalt`, `mid-corridor`, `mid-claude` |
-| `senior` | `senior-gpt` |
-| `principal`, `principal-gpt` | `principal-claude`, `principal-gpt` |
-| `architect`, `architect-gpt` | `architect-claude`, `architect-gpt` |
-| `qa`, `qa-2`, `qa-cloud` | `qa-basalt`, `qa-corridor`, `qa-claude` |
-| `qa-deep` | `qa-deep-claude` |
+| `junior`, `junior-2`, `junior-cloud` | `junior` on `tier/junior` |
+| `mid`, `mid-2`, `mid-claude` | `mid` on `tier/mid` |
+| `senior` | `senior` on `tier/senior` |
+| `principal`, `principal-gpt` | `principal` on `tier/principal` |
+| `architect`, `architect-gpt` | `architect` on `tier/architect` |
+| `qa`, `qa-2`, `qa-cloud` | `qa` on `tier/mid` |
+| `qa-deep` | `qa-deep` on `tier/principal` |
+| (new) | `orchestrator`, primary, on `tier/orchestrator` |
 
-- Models are unchanged by the rename.
-- New agents (my call, each to be confirmed against `opencode models`
-  before use): `qa-deep-gpt` on `openai/gpt-6.3-astra#high`;
-  `principal-openrouter` and `architect-openrouter` on
-  `openrouter/openai/gpt-6.3-astra` at high effort if that string and
-  variant exist, otherwise the nearest listed Astra entry.
-- Descriptions that name old agents ("use mid-2 instead") are rewritten to
-  name tiers. The stale comment block is rewritten to the new scheme.
-- The `update-agent-models` skill names the old agents. Updating it is a
-  separate follow-up, because a skill edit needs its own re-test.
-- Other places that name agents (`~/CLAUDE.md` names `untrusted-mail`, which
-  is unchanged; any project-level instructions) are searched and listed
-  before the rename is applied.
+- The models the removed variants used become the entries of the tier
+  lists, unchanged. No model is added except the OpenRouter overflow entries
+  for principal and architect, to be confirmed against `opencode models`.
+- `research`, `untrusted-web`, `untrusted-mail`, `compaction` keep their
+  fixed local models.
+- Descriptions that name removed agents are rewritten. The stale comment
+  block is rewritten. Other files that name removed agents are searched and
+  listed before the change.
+- The `update-agent-models` skill must learn that tier lists live in the
+  plugin options. That is a separate follow-up with its own re-test.
 
-## To prove first (spike, before the plan's main tasks)
+## Spike results (2026-12-15, OpenCode 2.5.1, isolated instance)
 
-Each has a fallback, so a negative result changes the build, not the goal.
+| Check | Result |
+|---|---|
+| Placeholder provider registers; `tier/*` listed by `opencode models` | pass |
+| Primary session started on `tier/mid`; `switchModel` in the `prompt` hook serves that same prompt from the real model | pass |
+| Subagent whose agent model is `tier/mid`: the child's first prompt passes the hook and is switched before its first request | pass |
+| Two parallel dispatches resolve independently (one basalt, one corridor) | pass |
+| Throwing in the child's `prompt` hook reaches the orchestrator as the exact error text | pass |
+| Text prepended to the subagent result's `content` is read by the orchestrator | pass |
+| Unresolved tier model fails (connection refused), after retries | pass; retries to be vetoed |
+| `experimental.idle` fires per session with `sessionID` | pass |
 
-1. `execute.before` can replace `agent` on the `subagent` tool, and a
-   `hidden` agent can be launched that way. Fallback: no hook rewrite; the
-   plugin sets each visible tier agent's model through `ctx.agent.transform`
-   and reloads when the choice changes (loses per-call balancing between
-   basalt and corridor).
-2. Failing the tool call from `execute.before` reaches the orchestrator as a
-   readable error. Fallback: route to a fail-closed agent that returns the
-   refusal text.
-3. (Done, see "ChatGPT usage source".) Remaining: the token refresh call
-   works as the Codex CLI does it. Fallback: no refresh; status asks for a
-   new login every 10 days.
-4. Child-session completion is observable through `ctx.event.subscribe`, for
-   the running-dispatch count. Fallback: count dispatches in the last N
-   minutes.
+Not yet proven: the Codex token refresh call; whether a refused child
+session lingers and needs `ctx.session.remove`; `ctx.storage` behaviour
+across plugin reloads.
 
 ## Constraints
 
 - OpenCode 2.5.1, server plugin, Promise API, TypeScript, one dependency
-  (`@opencode/plugin`).
-- Model resolution hooks cannot cross providers; provider choice must happen
-  by choosing the agent.
-- Loaded from the local checkout through `plugins` in the global config,
-  with options. Config edits apply live.
-- Credentials are read at call time from where they already live; nothing is
-  copied.
+  (`@opencode/plugin`). Two hooks used are marked experimental
+  (`experimental.idle`, and the retry veto relies on `retry`); the README
+  names the OpenCode version tested.
+- Loaded from the local checkout through `plugins` in the global config.
+- Credentials are read at call time from where they already live. The only
+  credential the plugin owns is its Codex login.
 - Repo: `github.com/bb1/opencode-tier-router`, private.
 
 ## Left to the builder
 
-- File layout, type names, test fixtures.
-- Exact wording of tier descriptions, refusal messages and routing lines,
-  within the examples above.
-- How the pace of use within a window is shown in status (plain percentages
-  are enough for routing).
+- File layout, type names, fixtures.
+- Wording of tier model names in the picker, refusal messages and routing
+  lines, within the examples above.
+- Storage key layout and cleanup of records for finished sessions.
 
 ## Testing
 
-- Policy: unit tests over snapshots, one per row of the policy table plus
-  the refusal and fault paths.
-- Sources: unit tests against recorded response fixtures, including failure
-  and missing-field cases. No live calls in tests.
-- Roster parsing: longest-prefix tier matching, agents with no model,
-  unknown providers.
-- Live: after migration, one real dispatch per tier, and one forced
-  exhaustion (ceiling set to 0 through options) to see the reroute and the
-  refusal.
+- Policy: unit tests over snapshots: each default tier, stickiness, local
+  group balancing, baseline with cloud off, degrade on and off, unknown
+  providers, overflow cap, refusal text.
+- Sources: unit tests against recorded fixtures, including failures and
+  missing fields. No live calls in tests.
+- Options: validation errors (tier without a local entry, unknown model).
+- Live, after migration: one dispatch per tier; a forced exhaustion
+  (ceiling 0) showing reroute and refusal; a run with `cloud: false` in
+  which no cloud host is contacted.
