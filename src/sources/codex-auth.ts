@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { open, readFile, rename, unlink } from "node:fs/promises"
-import { bounded, discard, TIMEOUT } from "./bounded.ts"
+import { bounded, discard, errorName, TIMEOUT } from "./bounded.ts"
 
 type Fetch = typeof fetch
 
@@ -18,11 +18,16 @@ const MERGED_FIELDS = ["access_token", "refresh_token", "id_token"] as const
 /**
  * The plugin's own Codex login from `<dir>/auth.json`. With more than 24 h of
  * validity left the token is returned as is; otherwise it is refreshed and the
- * file rewritten atomically with mode 600. A failed or timed-out refresh writes
- * nothing and yields the old token while it is still valid, else undefined.
+ * file rewritten atomically with mode 600 (retried once; a second failure goes
+ * to `onSaveFailed`). A failed or timed-out refresh writes nothing; it, and a
+ * 200 answer without an access token, yield the old token while it is still
+ * valid, else undefined.
  * A missing or unreadable file yields undefined. Never throws, never logs.
  */
-export async function loadCodexToken(deps: { dir: string; fetch: Fetch; now: () => number; fs: CodexFs; timeoutMs?: number }): Promise<CodexToken | undefined> {
+export async function loadCodexToken(deps: {
+  dir: string; fetch: Fetch; now: () => number; fs: CodexFs; timeoutMs?: number
+  onSaveFailed?: (errorClassName: string) => void
+}): Promise<CodexToken | undefined> {
   const now = deps.now()
   const path = `${deps.dir}/auth.json`
 
@@ -49,13 +54,32 @@ export async function loadCodexToken(deps: { dir: string; fetch: Fetch; now: () 
   const merged: Record<string, unknown> = { ...tokens }
   for (const field of MERGED_FIELDS) if (isText(answer[field])) merged[field] = answer[field]
   const next = { ...file, tokens: merged, last_refresh: new Date(now).toISOString() }
-  const refreshed: CodexToken = { accessToken: merged.access_token as string, accountId: current.accountId }
-  try {
-    await deps.fs.writeAtomic(path, `${JSON.stringify(next, null, 2)}\n`, FILE_MODE)
-  } catch {
-    // The new token is still good for this call; the next call refreshes again.
+  // Saved even without a new access token: the answer may carry a rotated refresh_token.
+  await save(deps.fs, path, `${JSON.stringify(next, null, 2)}\n`, deps.onSaveFailed)
+  return isText(answer.access_token) ? { accessToken: answer.access_token, accountId: current.accountId } : fallback
+}
+
+/**
+ * Writes the refreshed login, retrying once. If the server rotated the refresh
+ * token, a lost write leaves the file holding a consumed one and every later
+ * refresh fails, so a second failure is reported through `onSaveFailed` with
+ * the error's class name only. Never throws.
+ */
+async function save(fs: CodexFs, path: string, data: string, onSaveFailed?: (errorClassName: string) => void): Promise<void> {
+  let failure: unknown
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await fs.writeAtomic(path, data, FILE_MODE)
+      return
+    } catch (err) {
+      failure = err
+    }
   }
-  return refreshed
+  try {
+    onSaveFailed?.(errorName(failure))
+  } catch {
+    // A failing reporter must not lose the new token.
+  }
 }
 
 /** The token endpoint's JSON answer on HTTP 200, else undefined (error status, timeout, network error, bad body). Never throws. */

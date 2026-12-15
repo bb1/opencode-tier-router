@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { loadCodexToken, type CodexToken } from "../src/sources/codex-auth.ts"
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { loadCodexToken, nodeCodexFs, type CodexToken } from "../src/sources/codex-auth.ts"
 import { openaiSource, parseWhamUsage } from "../src/sources/openai.ts"
 
 const fixture = (name: string): unknown => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"))
@@ -180,6 +183,111 @@ test("refresh timeout counts as a failed refresh: old token, nothing written", a
   expect(calls[0].init?.signal).toBeInstanceOf(AbortSignal)
   expect(writes).toHaveLength(0)
 })
+
+// ---- saving after a refresh --------------------------------------------------
+
+/** A fake fs whose first `failures` writes reject with an error naming `MARKER`. */
+function flakyFs(accessToken: string, failures: number) {
+  const attempts: Write[] = []
+  return {
+    attempts,
+    fs: {
+      read: fakeFs({ [AUTH_PATH]: JSON.stringify(authFile(accessToken)) }).fs.read,
+      async writeAtomic(path: string, data: string, mode: number) {
+        attempts.push({ path, data, mode })
+        if (attempts.length <= failures) throw new Error(`EACCES: cannot write ${MARKER}`)
+      },
+    },
+  }
+}
+const MARKER = "SECRET-marker-in-error"
+
+test("save fails once, then succeeds: one refresh, two write attempts, new token, no report", async () => {
+  const fresh = jwt(NOW + 240 * HOUR, "new")
+  const f = fakeFetch(async () => json({ access_token: fresh, refresh_token: NEW_REFRESH }))
+  const { fs, attempts } = flakyFs(jwt(NOW + 2 * HOUR), 1)
+  const reports: string[] = []
+  const got = await loadCodexToken({ dir: DIR, fetch: f.fetch, now: () => NOW, fs, onSaveFailed: (name) => reports.push(name) })
+  expect(got).toEqual({ accessToken: fresh, accountId: ACCOUNT_ID })
+  expect(f.calls).toHaveLength(1)
+  expect(attempts).toHaveLength(2)
+  expect(attempts[1].mode).toBe(0o600)
+  expect(JSON.parse(attempts[1].data).tokens.refresh_token).toBe(NEW_REFRESH)
+  expect(reports).toHaveLength(0)
+})
+
+test("save always fails: new token returned, failure reported once by class name only", async () => {
+  const fresh = jwt(NOW + 240 * HOUR, "new")
+  const f = fakeFetch(async () => json({ access_token: fresh, refresh_token: NEW_REFRESH }))
+  const { fs, attempts } = flakyFs(jwt(NOW + 2 * HOUR), Infinity)
+  const reports: string[] = []
+  const got = await loadCodexToken({ dir: DIR, fetch: f.fetch, now: () => NOW, fs, onSaveFailed: (name) => reports.push(name) })
+  expect(got).toEqual({ accessToken: fresh, accountId: ACCOUNT_ID })
+  expect(attempts).toHaveLength(2)
+  expect(reports).toHaveLength(1)
+  expect(typeof reports[0]).toBe("string")
+  expect(reports[0]).not.toContain(MARKER)
+  expect(reports[0]).not.toContain("SECRET")
+})
+
+test("save always fails without onSaveFailed: nothing throws", async () => {
+  const fresh = jwt(NOW + 240 * HOUR, "new")
+  const f = fakeFetch(async () => json({ access_token: fresh }))
+  const { fs } = flakyFs(jwt(NOW + 2 * HOUR), Infinity)
+  expect(await loadCodexToken({ dir: DIR, fetch: f.fetch, now: () => NOW, fs })).toEqual({ accessToken: fresh, accountId: ACCOUNT_ID })
+})
+
+test("200 without access_token, old token valid for 2 h: old token returned, rotated refresh_token saved", async () => {
+  const access = jwt(NOW + 2 * HOUR)
+  const { load, writes } = setup(access, async () => json({ refresh_token: NEW_REFRESH }))
+  expect(await load()).toEqual({ accessToken: access, accountId: ACCOUNT_ID })
+  expect(writes).toHaveLength(1)
+  expect(JSON.parse(writes[0].data).tokens).toMatchObject({ access_token: access, refresh_token: NEW_REFRESH })
+})
+
+test("200 without access_token, old token expired: undefined, rotated refresh_token saved", async () => {
+  const { load, writes } = setup(jwt(NOW - HOUR), async () => json({ refresh_token: NEW_REFRESH }))
+  expect(await load()).toBeUndefined()
+  expect(writes).toHaveLength(1)
+  expect(JSON.parse(writes[0].data).tokens.refresh_token).toBe(NEW_REFRESH)
+})
+
+// ---- nodeCodexFs (real filesystem, fresh temp directory only) ---------------
+
+async function withTempDir(run: (dir: string) => Promise<void>) {
+  const dir = await mkdtemp(join(tmpdir(), "tier-router-test-"))
+  try {
+    await run(dir)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+test("nodeCodexFs.writeAtomic creates the file with mode 0o600 and the given content", () =>
+  withTempDir(async (dir) => {
+    const p = join(dir, "auth.json")
+    await nodeCodexFs.writeAtomic(p, "first\n", 0o600)
+    expect((await stat(p)).mode & 0o777).toBe(0o600)
+    expect(await readFile(p, "utf8")).toBe("first\n")
+  }))
+
+test("nodeCodexFs.writeAtomic replaces an existing file and leaves no temp file", () =>
+  withTempDir(async (dir) => {
+    const p = join(dir, "auth.json")
+    await writeFile(p, "old content that is longer\n", { mode: 0o644 })
+    await nodeCodexFs.writeAtomic(p, "new\n", 0o600)
+    expect(await readFile(p, "utf8")).toBe("new\n")
+    expect((await stat(p)).mode & 0o777).toBe(0o600)
+    expect(await readdir(dir)).toEqual(["auth.json"])
+  }))
+
+test("nodeCodexFs.read returns what was written; a missing file rejects", () =>
+  withTempDir(async (dir) => {
+    const p = join(dir, "auth.json")
+    await nodeCodexFs.writeAtomic(p, '{"tokens":{}}', 0o600)
+    expect(await nodeCodexFs.read(p)).toBe('{"tokens":{}}')
+    await expect(nodeCodexFs.read(join(dir, "missing.json"))).rejects.toThrow()
+  }))
 
 // ---- openaiSource ----------------------------------------------------------
 
