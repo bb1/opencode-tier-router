@@ -336,3 +336,33 @@ test("A3: the mark's detail names the model that hit the limit, and status shows
   const opts = parseOptions({ tiers: { senior: { models: ["openai/sol#medium"], fallback: "basalt/q" } } }).options
   expect(formatStatus(await b.snapshot(true), opts, [])).toMatch(/^openai\s+exhausted.*\(quota error \(429\) on openai\/sol#medium\)$/m)
 })
+
+// ---- final review A6: a snapshot reads only the providers asked for ----
+
+test("A6: snapshot(cloud, only) reads and lists only the providers in `only`; without it, every provider", async () => {
+  const claude = new FakeSource("claude-agent", 180 * SEC)
+  const openai = new FakeSource("openai", 180 * SEC)
+  const basalt = new FakeProbe("basalt", true)
+  const corridor = new FakeProbe("corridor-inference", true)
+  const { b, loginCalls } = board({ sources: [claude, openai], probes: [basalt, corridor] })
+  const some = await b.snapshot(true, new Set(["openai", "basalt"]))
+  expect(Object.keys(some.providers)).toEqual(["basalt", "openai"])
+  expect([claude.calls, openai.calls, basalt.calls, corridor.calls, loginCalls]).toEqual([0, 1, 1, 0, ["openai"]])
+  const all = await b.snapshot(true)
+  expect(Object.keys(all.providers)).toEqual(["basalt", "corridor-inference", "claude-agent", "openai"])
+  expect([claude.calls, corridor.calls]).toEqual([1, 1])
+})
+
+test("A6: an unknown reading returned by a source is cached for 30 s, not the full ttl", async () => {
+  const openai = new FakeSource("openai", 180 * SEC, { state: "unknown", detail: "HTTP 503" })
+  const { b, clock } = board({ sources: [openai] })
+  expect((await b.snapshot(true)).providers["openai"]!.state).toBe("unknown")
+  clock.advance(29 * SEC)
+  await b.snapshot(true)
+  expect(openai.calls).toBe(1)
+  openai.answer({ state: "ok", usedPct: 12, detail: "5h 12%" })
+  clock.advance(1 * SEC)
+  const st = (await b.snapshot(true)).providers["openai"]!
+  expect(openai.calls).toBe(2)
+  expect(st.state).toBe("ok")
+})

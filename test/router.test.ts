@@ -761,3 +761,54 @@ test("A3: a cooldown longer than 7 days is capped too", () => {
   router.onRetry(retryEvent("openai/sol#medium", { status: 429, message: SHARING }))
   expect(calls.marked.map(([p, u]) => [p, u])).toEqual([["openai", NOW + 7 * 24 * 3_600_000]])
 })
+
+// ---- final review A6: routing reads only the providers of the tier being routed ----
+
+class CountingSource {
+  calls = 0
+  constructor(readonly providerID: string, readonly ttlMs = 180_000) {}
+  async read() { this.calls++; return { state: "ok" as const, usedPct: 10, detail: "10%" } }
+}
+
+function countingBoard() {
+  const sources = { claude: new CountingSource("claude-agent"), openai: new CountingSource("openai") }
+  const probed: string[] = []
+  const logins: string[] = []
+  const board = new LimitBoard({
+    sources: [sources.claude, sources.openai],
+    probes: ["basalt", "corridor-inference"].map((providerID) => ({ providerID, alive: async () => (probed.push(providerID), true) })),
+    hasLogin: async (p) => (logins.push(p), true),
+    now: () => NOW,
+  })
+  const models = new Map<string, ModelRef>()
+  const kv = new Map<string, unknown>()
+  const deps: RouterDeps = {
+    async getSession(id) { return { id, model: models.get(id) ?? m(`tier/${id}`) } },
+    async switchModel(id, model) { models.set(id, model) },
+    async removeSession() {},
+    async hasHistory() { return false },
+    registry: { async refresh() {}, missing: () => false },
+    store: { async get(k) { return kv.get(k) }, async set(k, v) { kv.set(k, v) }, async remove(k) { kv.delete(k) } },
+    board,
+    now: () => NOW,
+  }
+  return { sources, probed, logins, deps, models }
+}
+
+test("A6: routing a tier with only local entries reads no cloud source", async () => {
+  const { sources, probed, logins, deps, models } = countingBoard()
+  const router = createRouter(() => makeOptions({ junior: { models: ["basalt/q", "corridor-inference/q"] }, senior: SENIOR }), deps)
+  await router.onPrompt("junior")
+  expect(models.get("junior")).toEqual(m("basalt/q"))
+  expect([sources.claude.calls, sources.openai.calls, logins]).toEqual([0, 0, []])
+  expect(probed.sort()).toEqual(["basalt", "corridor-inference"])
+})
+
+test("A6: routing senior reads only senior's providers (its entries and its fallback)", async () => {
+  const { sources, probed, logins, deps, models } = countingBoard()
+  const router = createRouter(() => makeOptions({ mid: MID, senior: SENIOR }), deps)
+  await router.onPrompt("senior")
+  expect(models.get("senior")).toEqual(m("openai/sol#medium"))
+  expect([sources.claude.calls, sources.openai.calls, logins]).toEqual([0, 1, ["openai"]])
+  expect(probed).toEqual(["basalt"])
+})

@@ -51,23 +51,27 @@ export class LimitBoard {
     this.active = deps.active ?? (() => true)
   }
 
-  /** With `cloud` false, cloud providers are left out and nothing about them is called. */
-  async snapshot(cloud: boolean): Promise<Snapshot> {
+  /**
+   * With `cloud` false, cloud providers are left out and nothing about them is called.
+   * With `only`, so is every provider not in it: a caller asks for what it needs.
+   */
+  async snapshot(cloud: boolean, only?: ReadonlySet<string>): Promise<Snapshot> {
     const at = this.now()
     for (const [id, mark] of this.marks) if (at >= mark.untilMs) this.marks.delete(id)
 
     const ids: string[] = []
     const kinds: boolean[] = [] // local?
     const pending: Promise<Omit<ProviderState, "running">>[] = []
+    const wanted = (providerID: string) => this.active(providerID) && (only === undefined || only.has(providerID))
     for (const probe of this.probes) {
-      if (!this.active(probe.providerID)) continue
+      if (!wanted(probe.providerID)) continue
       ids.push(probe.providerID)
       kinds.push(true)
       pending.push(this.localState(probe, at))
     }
     if (cloud) {
       for (const source of this.sources) {
-        if (!this.active(source.providerID)) continue
+        if (!wanted(source.providerID)) continue
         ids.push(source.providerID)
         kinds.push(false)
         pending.push(this.cloudState(source, at))
@@ -150,7 +154,8 @@ export class LimitBoard {
     const reading = fresh ? cell.value! : await this.refresh<SourceReading>(cell, at, async () => {
       try {
         const reading = await source.read(at)
-        return [reading, isStaleExhausted(reading, at) ? Math.min(source.ttlMs, ERROR_RETRY_MS) : source.ttlMs]
+        const retrySoon = reading.state === "unknown" || isStaleExhausted(reading, at)
+        return [reading, retrySoon ? Math.min(source.ttlMs, ERROR_RETRY_MS) : source.ttlMs]
       } catch (err) {
         return [{ state: "unknown", detail: describeError(err) }, ERROR_RETRY_MS]
       }

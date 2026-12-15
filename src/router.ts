@@ -1,6 +1,6 @@
 import type { LimitBoard } from "./board.ts"
 import { choose } from "./policy.ts"
-import { formatModel, TIER_PROVIDER, type ModelRef, type Options } from "./types.ts"
+import { formatModel, TIER_PROVIDER, type ModelRef, type Options, type Tier } from "./types.ts"
 
 export type SessionView = { id: string; parentID?: string; model: ModelRef }
 export type RouterDeps = {
@@ -167,10 +167,11 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     }
 
     const on = cloudOverride ?? options.cloud
-    // Running counts as of now, and `started` with no await in between: sessions routed at the
-    // same time see each other and spread over a local group.
-    const snap = deps.board.recount(await deps.board.snapshot(on))
-    const decision = choose(options.tiers[tierName]!, snap, { ...options, cloud: on }, current)
+    const tier = options.tiers[tierName]!
+    // Only the providers this tier names are read. Running counts as of now, and `started` with no
+    // await in between: sessions routed at the same time see each other and spread over a local group.
+    const snap = deps.board.recount(await deps.board.snapshot(on, providersOf(tier)))
+    const decision = choose(tier, snap, { ...options, cloud: on }, current)
     if (decision.kind === "refuse") throw new RouterRefusal(decision.message)
     deps.board.started(sessionID, decision.model.providerID)
 
@@ -251,6 +252,13 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
 }
 
 const noop = () => {}
+
+/** The providers a tier names, in its entries and its fallback. */
+function providersOf(tier: Tier): Set<string> {
+  const ids = new Set(tier.models.map((e) => e.model.providerID))
+  if (tier.fallback) ids.add(tier.fallback.model.providerID)
+  return ids
+}
 
 const notInRegistry = (tier: string) => `${tier} unavailable: its models are not in the model registry right now`
 

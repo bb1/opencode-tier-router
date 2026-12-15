@@ -456,3 +456,18 @@ test("F4: until one registry check succeeds, no tier is available and no cloud s
   expect(content).toContain("model registry not read yet (Error: registry down); no tier is available until it is")
   expect(f.calls.switchModel).toEqual([])
 })
+
+// ---- final review A6 ----
+
+test("A6: a prompt on a local-only tier reads no cloud source; status reads all of them", async () => {
+  const f = await load(
+    { s1: { id: "s1", model: { providerID: "tier", id: "mid" } } },
+    { options: { ...CLOUDY, cloud: true }, loggedIn: true, models: ["basalt/q", "openai/sol", "openrouter/x"] },
+  )
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  expect(f.calls.switchModel).toEqual([{ sessionID: "s1", model: { providerID: "basalt", id: "q" } }])
+  expect(fetched()).toEqual(["http://basalt.test/v1/models"])
+  const { content } = await f.added.tool.execute({}, {})
+  expect(fetched().some((u) => u.startsWith("https://openrouter.ai/"))).toBe(true)
+  expect(content).toMatch(/^openrouter /m)
+})
