@@ -151,6 +151,10 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       options = getOptions()
       if (deps.registry.missing(tierName)) throw new RouterRefusal(notInRegistry(tierName))
       if (!Object.hasOwn(options.tiers, tierName)) throw new RouterRefusal(`unknown tier "${tierName}"`)
+      // A client may send the tier model with every prompt: the session's own record keeps it sticky.
+      // An unreadable record only costs stickiness for this prompt.
+      const record: unknown = await deps.store.get(key).catch(() => undefined)
+      if (isSessionRecord(record) && record.tier === tierName && record.via === "models") current = record.current
     } else {
       const record = await deps.store.get(key)
       if (!isSessionRecord(record)) return

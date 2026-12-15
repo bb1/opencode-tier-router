@@ -858,3 +858,30 @@ test("A7: a failing or odd stored value at load keeps the configured value; a fa
   await b.router.load()
   expect(b.router.cloud()).toBe(true)
 })
+
+// ---- final review B3: a session re-sent on tier/* stays on its model ----
+
+test("B3: two prompts both arriving on tier/mid, running counts skewed to the other endpoint → the same model both times", async () => {
+  const { router, deps, calls, env } = setup("tier/mid")
+  deps.getSession = async (id) => ({ id, model: m("tier/mid") }) // the client sends the tier model every time
+  await router.onPrompt(S)
+  env.providers = { ...allUp(), basalt: p("local", "ok", { running: 3 }) } // corridor now looks better
+  await router.onPrompt(S)
+  expect(calls.switchModel).toEqual([m("basalt/q#xhigh"), m("basalt/q#xhigh")])
+  expect(router.takeRoutingLine(S)).toBe("[router] mid → basalt/q#xhigh (sticky)")
+})
+
+test("B3: a record for another tier, or on the fallback, is not sticky for a tier/* arrival", async () => {
+  const other = setup("tier/mid", { record: { tier: "senior", current: m("corridor-inference/q"), via: "models" } })
+  other.env.providers = { ...allUp(), basalt: p("local", "ok", { running: 3 }) }
+  await other.router.onPrompt(S)
+  expect(other.calls.switchModel).toEqual([m("corridor-inference/q")])
+  expect(other.router.takeRoutingLine(S)).toBe("[router] mid → corridor-inference/q (corridor-inference 0 running)")
+})
+
+test("B3: a failing record read on a tier/* arrival routes afresh", async () => {
+  const { router, deps, calls } = setup("tier/mid")
+  deps.store.get = async () => { throw new Error("store down") }
+  await router.onPrompt(S)
+  expect(calls.switchModel).toEqual([m("basalt/q#xhigh")])
+})
