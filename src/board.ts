@@ -103,7 +103,7 @@ export class LimitBoard {
       }
     })
     if (!probed.alive) return { kind: "local", state: "down", hasLogin: true, detail: probed.detail }
-    return this.withMark(probe.providerID, { kind: "local", state: "ok", hasLogin: true, detail: probed.detail })
+    return this.withMark(probe.providerID, at, { kind: "local", state: "ok", hasLogin: true, detail: probed.detail })
   }
 
   private async cloudState(source: LimitSource, at: number): Promise<Omit<ProviderState, "running">> {
@@ -118,7 +118,8 @@ export class LimitBoard {
     const cell = this.cell(this.readings, source.providerID)
     const reading = isFresh(cell, at) ? cell.value! : await this.refresh<SourceReading>(cell, at, async () => {
       try {
-        return [await source.read(at), source.ttlMs]
+        const reading = await source.read(at)
+        return [reading, isStaleExhausted(reading, at) ? Math.min(source.ttlMs, ERROR_RETRY_MS) : source.ttlMs]
       } catch (err) {
         return [{ state: "unknown", detail: describeError(err) }, ERROR_RETRY_MS]
       }
@@ -128,13 +129,13 @@ export class LimitBoard {
     if (reading.scoped !== undefined) st.scoped = reading.scoped
     if (reading.resetsAt !== undefined) st.resetsAt = reading.resetsAt
     if (reading.spendTodayUSD !== undefined) st.spendTodayUSD = reading.spendTodayUSD
-    return this.withMark(source.providerID, st)
+    return this.withMark(source.providerID, at, st)
   }
 
-  /** An active mark overrides state, reset time and detail; usage figures stay. */
-  private withMark(providerID: string, st: Omit<ProviderState, "running">): Omit<ProviderState, "running"> {
+  /** A mark active at `at` (`at < untilMs`) overrides state, reset time and detail; usage figures stay. */
+  private withMark(providerID: string, at: number, st: Omit<ProviderState, "running">): Omit<ProviderState, "running"> {
     const mark = this.marks.get(providerID)
-    if (mark === undefined) return st
+    if (mark === undefined || !(at < mark.untilMs)) return st
     return { ...st, state: "exhausted", resetsAt: mark.untilMs, detail: mark.detail }
   }
 
@@ -162,16 +163,22 @@ export class LimitBoard {
   }
 }
 
+/** An "exhausted" reading whose reset time is not after `at`. */
+function isStaleExhausted(r: SourceReading, at: number): boolean {
+  return r.state === "exhausted" && r.resetsAt !== undefined && r.resetsAt <= at
+}
+
 /**
  * A cached reading is used until its ttl runs out, except an "exhausted"
  * reading whose reset has passed since it was read: that is re-read at once.
- * A reading that was already past its reset when read keeps its ttl, so a
- * source that reports a stale reset is not read on every snapshot.
+ * A reading that was already past its reset when read is cached only for
+ * min(ttl, 30 s) (set when it is stored), so a source that lags after a reset
+ * is retried soon but not read on every snapshot.
  */
 function isFresh(cell: Cell<SourceReading>, at: number): boolean {
   const r = cell.value
   if (r === undefined || at >= cell.expiresAt) return false
-  if (r.state === "exhausted" && r.resetsAt !== undefined && r.resetsAt <= at && r.resetsAt > cell.readAt) return false
+  if (isStaleExhausted(r, at) && r.resetsAt! > cell.readAt) return false
   return true
 }
 

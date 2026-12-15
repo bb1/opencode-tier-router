@@ -204,3 +204,35 @@ test("concurrent snapshot() calls share one in-flight read per source", async ()
   expect(basalt.calls).toBe(1)
   for (const s of snaps) expect(s.providers["claude-agent"]!.usedPct).toBe(20)
 })
+
+test('an "exhausted" reading already past its resetsAt when read is re-read after 30 s, not after its ttl', async () => {
+  const claude = new FakeSource("claude-agent", 180 * SEC, { state: "exhausted", usedPct: 100, resetsAt: T0 - 5 * SEC, detail: "5h 100%" })
+  const { b, clock } = board({ sources: [claude] })
+  expect((await b.snapshot(true)).providers["claude-agent"]!.state).toBe("exhausted")
+  expect(claude.calls).toBe(1)
+  clock.advance(10 * SEC)
+  await b.snapshot(true)
+  expect(claude.calls).toBe(1) // not read on every snapshot
+  claude.answer({ state: "ok", usedPct: 0, resetsAt: T0 + 5 * 3_600 * SEC, detail: "5h 0%" })
+  clock.advance(21 * SEC) // 31 s after the first read, well inside the 180 s ttl
+  const st = (await b.snapshot(true)).providers["claude-agent"]!
+  expect(claude.calls).toBe(2)
+  expect(st.state).toBe("ok")
+  expect(st.usedPct).toBe(0)
+})
+
+test("a mark whose untilMs is not after the snapshot time is not applied", async () => {
+  const claude = new FakeSource("claude-agent", 180 * SEC, { state: "ok", usedPct: 30, detail: "5h 30%" })
+  let release!: () => void
+  const gate = new Promise<void>((r) => { release = r })
+  claude.next = async () => { await gate; return { state: "ok", usedPct: 30, detail: "5h 30%" } }
+  const { b } = board({ sources: [claude] })
+  const pending = b.snapshot(true) // at = T0; lapsed marks were pruned before this mark exists
+  await new Promise((r) => setImmediate(r))
+  b.markExhausted("claude-agent", T0, "usage limit reached") // untilMs === snapshot time
+  release()
+  const st = (await pending).providers["claude-agent"]!
+  expect(st.state).toBe("ok")
+  expect(st.resetsAt).toBeUndefined()
+  expect(st.detail).toBe("5h 30%")
+})
