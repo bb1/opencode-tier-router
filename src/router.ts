@@ -44,6 +44,12 @@ export class RouterFault extends Error {
   }
 }
 
+/**
+ * A prompt the router routed: its routing line, whether the session is a primary one (no parent)
+ * and whether the route was sticky (same model, nothing to announce).
+ */
+export type Routed = { line: string; primary: boolean; sticky: boolean }
+
 /** What the router stores per tier-managed session under `session/<id>`. */
 type SessionRecord = { tier: string; current: ModelRef; via: "models" | "fallback" }
 
@@ -113,12 +119,12 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
    * any other failure once the session is known to be on a tier model; anything
    * else (including a failing `getSession`) propagates unchanged.
    */
-  async function route(sessionID: string, messageID?: string): Promise<void> {
+  async function route(sessionID: string, messageID?: string): Promise<Routed | undefined> {
     lines.delete(sessionID) // a refused or failed attempt must not leave an earlier turn's line behind
     const session = await deps.getSession(sessionID)
     const onTier = session.model.providerID === TIER_PROVIDER
     try {
-      await routeSession(sessionID, session)
+      return await routeSession(sessionID, session)
     } catch (err) {
       if (err instanceof RouterRefusal) {
         if (onTier && session.parentID !== undefined) await removeIfFresh(sessionID, messageID)
@@ -145,7 +151,8 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     }
   }
 
-  async function routeSession(sessionID: string, session: SessionView): Promise<void> {
+  /** Undefined when the session is not (or no longer) routed by the router. */
+  async function routeSession(sessionID: string, session: SessionView): Promise<Routed | undefined> {
     const key = keyOf(sessionID)
 
     let tierName: string
@@ -212,13 +219,18 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       throw err
     }
     managed.add(sessionID)
-    remember(sessionID, `[router] ${tierName} → ${formatModel(decision.model)} (${decision.reason})`)
+    const line = `[router] ${tierName} → ${formatModel(decision.model)} (${decision.reason})`
+    remember(sessionID, line)
+    return { line, primary: session.parentID === undefined, sticky: decision.reason === "sticky" }
   }
 
   return {
-    /** Serialised per session: a prompt starts only after the previous one for the same session settled. */
-    /** `messageID` is the prompt being admitted; it is never counted as the session's history. */
-    onPrompt(sessionID: string, messageID?: string): Promise<void> {
+    /**
+     * Serialised per session: a prompt starts only after the previous one for the same session settled.
+     * `messageID` is the prompt being admitted; it is never counted as the session's history.
+     * Resolves with what was routed, or undefined for a session the router leaves alone.
+     */
+    onPrompt(sessionID: string, messageID?: string): Promise<Routed | undefined> {
       const run = (chains.get(sessionID) ?? Promise.resolve()).then(() => route(sessionID, messageID))
       const tail = run.then(noop, noop)
       chains.set(sessionID, tail)

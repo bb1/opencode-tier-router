@@ -930,3 +930,19 @@ test("A4: a fresh route whose switch fails is not counted", async () => {
   await expect(router.onPrompt(S)).rejects.toBeInstanceOf(RouterFault)
   expect(router.managedCount()).toBe(0)
 })
+
+// ---- final review A5: onPrompt reports what was routed ----
+
+test("A5: onPrompt resolves with the line, whether the session is primary and whether the route was sticky", async () => {
+  const { router, deps } = setup("tier/mid")
+  expect(await router.onPrompt(S)).toEqual({ line: "[router] mid → basalt/q#xhigh (basalt 0 running)", primary: true, sticky: false })
+  expect(await router.onPrompt(S)).toEqual({ line: "[router] mid → basalt/q#xhigh (sticky)", primary: true, sticky: true })
+  const real = deps.getSession
+  deps.getSession = async (id) => ({ ...(await real(id)), parentID: "parent" })
+  expect(await router.onPrompt("child")).toMatchObject({ primary: false, sticky: false })
+})
+
+test("A5: a session the router does not manage resolves with undefined", async () => {
+  const { router } = setup("openai/sol#medium")
+  expect(await router.onPrompt(S)).toBeUndefined()
+})

@@ -8,7 +8,7 @@ import { join } from "node:path"
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import { describeError, LimitBoard, type LimitSource, type LocalProbe } from "./board.ts"
 import { parseOptions } from "./options.ts"
-import { createRouter, RouterFault, RouterRefusal, type RetryEvent, type RouterDeps } from "./router.ts"
+import { createRouter, RouterFault, RouterRefusal, type RetryEvent, type Routed, type RouterDeps } from "./router.ts"
 import { claudeHasLogin, claudeSource } from "./sources/claude.ts"
 import { loadCodexToken, nodeCodexFs } from "./sources/codex-auth.ts"
 import { bounded, TIMEOUT } from "./sources/bounded.ts"
@@ -181,9 +181,22 @@ export default Plugin.define({
     }
 
     // 6. Session hooks.
+    // A primary session has no subagent result to carry its routing line, so a route that is not
+    // sticky (first route, new model, fallback, overflow, return) is posted as a queued synthetic
+    // message. It must not start a turn of its own (`resume: false`), and a failure never blocks the prompt.
+    const announce = async (sessionID: string, routed: Routed | undefined): Promise<void> => {
+      if (routed === undefined || !routed.primary) return
+      router.takeRoutingLine(sessionID) // no subagent result will take it
+      if (routed.sticky) return
+      try {
+        await ctx.session.synthetic({ sessionID, text: routed.line, resume: false })
+      } catch (err) {
+        console.error(LOG, "routing line failed:", describeError(err))
+      }
+    }
     await ctx.session.hook("prompt", async (event) => {
       try {
-        await router.onPrompt(event.sessionID, event.messageID)
+        await announce(event.sessionID, await router.onPrompt(event.sessionID, event.messageID))
       } catch (err) {
         if (err instanceof RouterRefusal) throw err
         // A tier session must not run unresolved; any other session goes on as it is.

@@ -227,3 +227,11 @@ test("A2: senior-style (plain fallback), every cloud entry dropped → fallback 
     expect(d.kind === "route" && d.reason).toBe("fallback: openai/sol#medium not in the model registry, claude-agent/opus#high not in the model registry")
   }
 })
+
+// ---- final review A5: the overflow routing line shows today's spend against the cap ----
+
+test("A5: an overflow route's reason is `overflow: $<spend today> of $<cap> today`", () => {
+  const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "exhausted"), openrouter: p("cloud", "ok", { usedPct: 0, spendTodayUSD: 3 }), basalt: p("local", "ok") })
+  const d = expectRoute(choose(principal, s, opts), "openrouter/openai/astra")
+  expect(d.kind === "route" && d.reason).toBe("overflow: $3.00 of $10 today")
+})

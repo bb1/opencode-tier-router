@@ -113,7 +113,7 @@ function judge(entry: Entry, snap: Snapshot, opts: Options): Verdict {
     const spend = st.spendTodayUSD
     if (spend === undefined) return skip("spend today unknown, overflow needs it")
     if (!(spend < cap)) return skip(Number.isNaN(spend) ? "spend today unreadable" : `daily overflow cap $${cap} reached`)
-    note = `${providerID} overflow, $${spend.toFixed(2)} of $${cap} today`
+    note = `overflow: $${spend.toFixed(2)} of $${cap} today`
   }
   return pass(note)
 }
