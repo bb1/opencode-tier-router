@@ -933,13 +933,34 @@ test("A4: a fresh route whose switch fails is not counted", async () => {
 
 // ---- final review A5: onPrompt reports what was routed ----
 
-test("A5: onPrompt resolves with the line, whether the session is primary and whether the route was sticky", async () => {
+test("A5: onPrompt resolves with what was routed: line, primary, sticky, tier, model, via, reason", async () => {
   const { router, deps } = setup("tier/mid")
-  expect(await router.onPrompt(S)).toEqual({ line: "[router] mid → basalt/q#xhigh (basalt 0 running)", primary: true, sticky: false })
-  expect(await router.onPrompt(S)).toEqual({ line: "[router] mid → basalt/q#xhigh (sticky)", primary: true, sticky: true })
+  expect(await router.onPrompt(S)).toEqual({
+    kind: "routed", line: "[router] mid → basalt/q#xhigh (basalt 0 running)", primary: true, sticky: false,
+    tier: "mid", model: m("basalt/q#xhigh"), via: "models", reason: "basalt 0 running",
+  })
+  expect(await router.onPrompt(S)).toMatchObject({ kind: "routed", line: "[router] mid → basalt/q#xhigh (sticky)", primary: true, sticky: true })
   const real = deps.getSession
   deps.getSession = async (id) => ({ ...(await real(id)), parentID: "parent" })
-  expect(await router.onPrompt("child")).toMatchObject({ primary: false, sticky: false })
+  expect(await router.onPrompt("child")).toMatchObject({ kind: "routed", primary: false, sticky: false })
+})
+
+test("CE: a fallback route resolves with fallbackWhy; an overflow route with spend and cap", async () => {
+  const fb = setup("tier/senior")
+  fb.env.providers = { ...allUp(), openai: p("cloud", "exhausted") }
+  expect(await fb.router.onPrompt(S)).toMatchObject({ kind: "routed", via: "fallback", fallbackWhy: "openai exhausted", sticky: false })
+
+  const ov = setup("tier/principal", { options: makeOptions({ principal: { models: ["openai/sol", "openrouter/x"], fallback: "basalt/q" } }) })
+  ov.env.providers = { ...allUp(), openai: p("cloud", "exhausted"), openrouter: p("cloud", "ok", { usedPct: 0, spendTodayUSD: 1 }) }
+  expect(await ov.router.onPrompt(S)).toMatchObject({ kind: "routed", via: "models", overflow: { spendUSD: 1, capUSD: 10 }, sticky: false })
+})
+
+test("CE: a release resolves with kind released, whether the session is primary, and why", async () => {
+  const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
+  const hand = setup("corridor-inference/q", { record })
+  expect(await hand.router.onPrompt(S)).toEqual({ kind: "released", primary: true, reason: "model changed by hand" })
+  const gone = setup("basalt/q#xhigh", { record: { ...record, tier: "gone" } })
+  expect(await gone.router.onPrompt(S)).toEqual({ kind: "released", primary: true, reason: 'tier "gone" is no longer configured' })
 })
 
 test("A5: a session the router does not manage resolves with undefined", async () => {

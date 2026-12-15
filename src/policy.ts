@@ -6,14 +6,15 @@ import {
   type Entry,
   type ModelRef,
   type Options,
+  type OverflowSpend,
   type ProviderState,
   type Snapshot,
   type Tier,
 } from "./types.ts"
 
-type Verdict = { ok: true; note: string } | { ok: false; cause: string }
+type Verdict = { ok: true; note: string; overflow?: OverflowSpend } | { ok: false; cause: string }
 
-const pass = (note: string): Verdict => ({ ok: true, note })
+const pass = (note: string, overflow?: OverflowSpend): Verdict => (overflow ? { ok: true, note, overflow } : { ok: true, note })
 const skip = (cause: string): Verdict => ({ ok: false, cause })
 
 /**
@@ -31,19 +32,22 @@ const skip = (cause: string): Verdict => ({ ok: false, cause })
  */
 export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: ModelRef): Decision {
   const verdicts = tier.models.map((entry) => judge(entry, snap, opts))
-  const route = (i: number, reason: string): Decision => ({ kind: "route", model: tier.models[i].model, via: "models", reason })
+  const route = (i: number, sticky = false): Decision => {
+    const v = verdicts[i]
+    const d: Decision = { kind: "route", model: tier.models[i].model, via: "models", reason: sticky ? "sticky" : v.ok ? v.note : "", sticky }
+    return v.ok && v.overflow ? { ...d, overflow: v.overflow } : d
+  }
 
   if (current) {
     const i = tier.models.findIndex((e) => sameModel(e.model, current))
-    if (i >= 0 && verdicts[i].ok && !tier.models[i].overflow) return route(i, "sticky")
+    if (i >= 0 && verdicts[i].ok && !tier.models[i].overflow) return route(i, true)
   }
 
   const local = (i: number) => !isCloud(tier.models[i].model.providerID)
   const running = (i: number) => snap.providers[tier.models[i].model.providerID]?.running ?? 0
   for (let i = 0; i < tier.models.length; ) {
     if (!local(i)) {
-      const v = verdicts[i]
-      if (v.ok) return route(i, v.note)
+      if (verdicts[i].ok) return route(i)
       i++
       continue
     }
@@ -52,10 +56,7 @@ export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: Mode
     for (; j < tier.models.length && local(j); j++) {
       if (verdicts[j].ok && (best < 0 || running(j) < running(best))) best = j
     }
-    if (best >= 0) {
-      const v = verdicts[best]
-      return route(best, v.ok ? v.note : "")
-    }
+    if (best >= 0) return route(best)
     i = j
   }
 
@@ -66,7 +67,7 @@ export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: Mode
   const fallbackBlocked = fallbackCause(tier, snap)
   if (tier.fallback && fallbackBlocked === undefined) {
     const why = skips.length > 0 ? skips.join(", ") : "no models"
-    return { kind: "route", model: tier.fallback.model, via: "fallback", reason: `fallback: ${why}` }
+    return { kind: "route", model: tier.fallback.model, via: "fallback", reason: `fallback: ${why}`, sticky: false, fallbackWhy: why }
   }
   const causes = fallbackBlocked === undefined ? skips : [...skips, fallbackBlocked]
   const message = `${tier.name} unavailable: ${causes.length > 0 ? causes.join(", ") : "no models"}`
@@ -128,7 +129,7 @@ function judge(entry: Entry, snap: Snapshot, opts: Options): Verdict {
     const spend = st.spendTodayUSD
     if (spend === undefined) return skip("spend today unknown, overflow needs it")
     if (!(spend < cap)) return skip(Number.isNaN(spend) ? "spend today unreadable" : `daily overflow cap $${cap} reached`)
-    note = `overflow: $${spend.toFixed(2)} of $${cap} today`
+    return pass(`overflow: $${spend.toFixed(2)} of $${cap} today`, { spendUSD: spend, capUSD: cap })
   }
   return pass(note)
 }

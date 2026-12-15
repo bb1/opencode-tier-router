@@ -262,3 +262,31 @@ test("R2: other refusals carry no remedy", () => {
   const d = expectRefuse(choose(mid, snap(false, { basalt: p("local", "down"), "corridor-inference": p("local", "down") }), opts))
   for (const msg of [a, b, c, d]) expect(msg).not.toContain("/router cloud off")
 })
+
+// ---- context entry: the decision carries typed facts, not only text ----
+
+test("CE: a sticky route has sticky: true; any other route sticky: false", () => {
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: 10 }), "claude-agent": p("cloud", "ok", { usedPct: 10 }), basalt: p("local", "ok") })
+  const sticky = expectRoute(choose(senior, s, opts, m("claude-agent/opus#high")), "claude-agent/opus#high")
+  expect(sticky.kind === "route" && sticky.sticky).toBe(true)
+  const fresh = expectRoute(choose(senior, s, opts), "openai/sol#medium")
+  expect(fresh.kind === "route" && fresh.sticky).toBe(false)
+})
+
+test("CE: a fallback route carries fallbackWhy, the reason without its `fallback: ` prefix", () => {
+  const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "unknown", { hasLogin: false }), basalt: p("local", "ok") })
+  const d = expectRoute(choose(senior, s, opts), "basalt/q#xhigh", "fallback")
+  if (d.kind !== "route") return
+  expect(d.reason).toBe(`fallback: ${d.fallbackWhy}`)
+  expect(d.fallbackWhy).toBe("openai exhausted, claude-agent no login")
+  expect(d.sticky).toBe(false)
+  expect(d.overflow).toBeUndefined()
+})
+
+test("CE: an overflow route carries today's spend and the cap as numbers", () => {
+  const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "exhausted"), openrouter: p("cloud", "ok", { usedPct: 0, spendTodayUSD: 3.2 }), basalt: p("local", "ok") })
+  const d = expectRoute(choose(principal, s, opts), "openrouter/openai/astra")
+  if (d.kind !== "route") return
+  expect(d.overflow).toEqual({ spendUSD: 3.2, capUSD: 10 })
+  expect(d.fallbackWhy).toBeUndefined()
+})

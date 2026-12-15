@@ -25,8 +25,15 @@ export type ProviderState = {
   detail: string
 }
 export type Snapshot = { at: number; cloud: boolean; providers: Record<string, ProviderState> }
+/** Today's overflow spend and the daily cap, in USD. */
+export type OverflowSpend = { spendUSD: number; capUSD: number }
+/**
+ * `reason` is the text for the routing line. The typed facts behind it: `sticky` (the current model
+ * was kept), `fallbackWhy` (only on a fallback: `reason` without its `fallback: ` prefix) and
+ * `overflow` (only on a paid overflow entry).
+ */
 export type Decision =
-  | { kind: "route"; model: ModelRef; via: "models" | "fallback"; reason: string }
+  | { kind: "route"; model: ModelRef; via: "models" | "fallback"; reason: string; sticky: boolean; fallbackWhy?: string; overflow?: OverflowSpend }
   | { kind: "refuse"; message: string }
 
 /** The placeholder provider whose model ids are tier names. */

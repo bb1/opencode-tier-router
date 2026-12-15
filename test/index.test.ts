@@ -12,7 +12,7 @@ function fakeContext(opts: {
   const hooks: Record<string, Hook> = {}
   const added: { provider?: any; tool?: any; command?: any } = {}
   const storage = new Map<string, unknown>()
-  const calls = { switchModel: [] as unknown[], synthetic: [] as any[], prompt: [] as any[], sessionGet: 0, providerGet: [] as string[], removed: [] as string[], context: [] as string[], modelList: 0 }
+  const calls = { switchModel: [] as unknown[], synthetic: [] as any[], prompt: [] as any[], sessionGet: 0, providerGet: [] as string[], removed: [] as string[], context: [] as string[], modelList: 0, entries: [] as any[] }
   const contexts: Record<string, { id: string; type: string }[]> = {} // sessionID → stored messages
   const reg = { dispose: async () => {} }
   const ctx = {
@@ -53,6 +53,13 @@ function fakeContext(opts: {
       prompt: async (input: any) => void calls.prompt.push(input),
       remove: async ({ sessionID }: { sessionID: string }) => void calls.removed.push(sessionID),
       context: async ({ sessionID }: { sessionID: string }) => (calls.context.push(sessionID), contexts[sessionID] ?? []),
+      instructions: {
+        entry: {
+          put: async (input: any) => void calls.entries.push({ op: "put", ...input }),
+          remove: async (input: any) => void calls.entries.push({ op: "remove", ...input }),
+          list: async () => [],
+        },
+      },
       hook: async (name: string, cb: Hook) => ((hooks[`session.${name}`] = cb), reg),
     },
     tool: {
@@ -542,3 +549,75 @@ test("A5: a child session is not logged (its line goes on the subagent result)",
   expect(logged).toEqual([])
   expect(calls.synthetic).toEqual([])
 })
+
+// ---- a primary session's route is given to the model as a context entry ----
+
+const ENTRY_MID = 'This session uses tier "mid", currently served by basalt/q#xhigh.'
+
+test("CE: a primary session's first route puts the tier-router entry; a sticky prompt does not rewrite it; the log line stays", async () => {
+  const { hooks, calls } = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } })
+  await hooks["session.prompt"]!({ sessionID: "s1" })
+  expect(calls.entries).toEqual([{ op: "put", sessionID: "s1", key: "tier-router", value: ENTRY_MID }])
+  expect(logged).toEqual([["[tier-router] session s1: [router] mid → basalt/q#xhigh (basalt 0 running)"]])
+  await hooks["session.prompt"]!({ sessionID: "s1" })
+  expect(calls.entries).toHaveLength(1)
+})
+
+test("CE: a primary session on its fallback gets the fallback text on each prompt", async () => {
+  const { hooks, calls } = await load({ s1: { id: "s1", model: { providerID: "tier", id: "senior" } } })
+  await hooks["session.prompt"]!({ sessionID: "s1" })
+  await hooks["session.prompt"]!({ sessionID: "s1" })
+  const value =
+    'This session uses tier "senior", currently served by the local fallback basalt/q because openai cloud off. ' +
+    "Answers may be weaker than usual for this tier; say so when it matters."
+  expect(calls.entries).toEqual([
+    { op: "put", sessionID: "s1", key: "tier-router", value },
+    { op: "put", sessionID: "s1", key: "tier-router", value },
+  ])
+})
+
+test("CE: a child session gets no entry", async () => {
+  const { hooks, calls } = await load({ child: { id: "child", parentID: "p", model: { providerID: "tier", id: "mid" } } })
+  await hooks["session.prompt"]!({ sessionID: "child" })
+  expect(calls.entries).toEqual([])
+})
+
+test("CE: releasing a primary session (model picked by hand) removes the entry; a released child gets no call", async () => {
+  const sessions: Record<string, Session> = {
+    s1: { id: "s1", model: { providerID: "tier", id: "mid" } },
+    child: { id: "child", parentID: "p", model: { providerID: "tier", id: "mid" } },
+  }
+  const { hooks, calls } = await load(sessions)
+  await hooks["session.prompt"]!({ sessionID: "s1" })
+  await hooks["session.prompt"]!({ sessionID: "child" })
+  sessions.s1!.model = { providerID: "openai", id: "sol" }
+  sessions.child!.model = { providerID: "openai", id: "sol" }
+  await hooks["session.prompt"]!({ sessionID: "s1" })
+  await hooks["session.prompt"]!({ sessionID: "child" })
+  expect(calls.entries.map((e: any) => [e.op, e.sessionID])).toEqual([["put", "s1"], ["remove", "s1"]])
+  expect(calls.entries[1]).toEqual({ op: "remove", sessionID: "s1", key: "tier-router" })
+})
+
+test("CE: a failing put or remove is logged and never fails the prompt", async () => {
+  const sessions: Record<string, Session> = { s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }
+  const f = await load(sessions)
+  f.ctx.session.instructions.entry.put = async () => { throw new Error("put refused at https://h.test/x") }
+  f.ctx.session.instructions.entry.remove = async () => { throw new Error("remove refused") }
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  expect(f.calls.switchModel).toHaveLength(1)
+  sessions.s1!.model = { providerID: "openai", id: "sol" }
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  expect(logged.filter(([a]) => a === "[tier-router]")).toEqual([
+    ["[tier-router]", "context entry failed:", "Error: put refused at <url>"],
+    ["[tier-router]", "context entry failed:", "Error: remove refused"],
+  ])
+})
+
+test("CE: a put that never answers does not hold the prompt past 2 s", async () => {
+  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } })
+  f.ctx.session.instructions.entry.put = () => new Promise(() => {})
+  const t0 = Date.now()
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  expect(Date.now() - t0).toBeLessThan(3_000)
+  expect(logged).toContainEqual(["[tier-router]", "context entry failed:", "no answer within 2 s"])
+}, 10_000)

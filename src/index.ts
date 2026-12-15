@@ -8,7 +8,7 @@ import { join } from "node:path"
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import { describeError, LimitBoard, type LimitSource, type LocalProbe } from "./board.ts"
 import { parseOptions } from "./options.ts"
-import { createRouter, RouterFault, RouterRefusal, type RetryEvent, type Routed, type RouterDeps } from "./router.ts"
+import { createRouter, RouterFault, RouterRefusal, type PromptOutcome, type RetryEvent, type RouterDeps } from "./router.ts"
 import { claudeHasLogin, claudeSource } from "./sources/claude.ts"
 import { loadCodexToken, nodeCodexFs } from "./sources/codex-auth.ts"
 import { bounded, TIMEOUT } from "./sources/bounded.ts"
@@ -17,12 +17,13 @@ import { openaiSource } from "./sources/openai.ts"
 import { openRouterSource } from "./sources/openrouter.ts"
 import { formatStatus } from "./status.ts"
 import { isCloud, TIER_PROVIDER, type ModelRef, type Options } from "./types.ts"
-import { childSessionID, cloudSwitch, providersIn, validateTiers, withRoutingLine } from "./wiring.ts"
+import { childSessionID, cloudSwitch, CONTEXT_ENTRY_KEY, contextEntry, providersIn, validateTiers, withRoutingLine } from "./wiring.ts"
 
 /** A closed local port: a tier model the router did not resolve fails at once instead of reaching anything. */
 const CLOSED_BASE_URL = "http://127.0.0.1:9/v1"
 const LOG = "[tier-router]"
 const REGISTRY_TIMEOUT_MS = 5_000
+const ENTRY_TIMEOUT_MS = 2_000
 const STATUS_ASK = "Show me this tier router status exactly as it is, in a code block, with no commentary and no tool calls:\n\n"
 
 const readText = (p: string) => readFile(p, "utf8")
@@ -188,18 +189,33 @@ export default Plugin.define({
     }
 
     // 6. Session hooks.
-    // A primary session has no subagent result to carry its routing line, so a route that is not
-    // sticky (first route, new model, fallback, overflow, return) is logged. Live on 2.5.1 a synthetic
-    // message posted here reaches the model but is shown by neither the TUI nor mini, and showing it
-    // would cost a model turn; so nothing is posted into the session.
-    const announce = (sessionID: string, routed: Routed | undefined): void => {
-      if (routed === undefined || !routed.primary) return
+    // A primary session has no subagent result to carry its routing line. A route that is not sticky
+    // (first route, new model, fallback, overflow, return) is logged, and the model is told through the
+    // session's `tier-router` instruction entry, which a release removes. (Live on 2.5.1 a synthetic
+    // message reached the model but no client showed it.) A failing or silent entry call is logged
+    // and never holds or fails the prompt.
+    const entry = async (call: () => Promise<void>): Promise<void> => {
+      try {
+        const done = await bounded(ENTRY_TIMEOUT_MS, call)
+        if (done === TIMEOUT) console.error(LOG, "context entry failed:", `no answer within ${ENTRY_TIMEOUT_MS / 1000} s`)
+      } catch (err) {
+        console.error(LOG, "context entry failed:", describeError(err))
+      }
+    }
+    const announce = async (sessionID: string, outcome: PromptOutcome | undefined): Promise<void> => {
+      if (outcome === undefined || !outcome.primary) return
+      if (outcome.kind === "released") {
+        await entry(() => ctx.session.instructions.entry.remove({ sessionID, key: CONTEXT_ENTRY_KEY }))
+        return
+      }
       router.takeRoutingLine(sessionID) // no subagent result will take it
-      if (!routed.sticky) console.error(`${LOG} session ${sessionID}: ${routed.line}`)
+      if (outcome.sticky) return
+      console.error(`${LOG} session ${sessionID}: ${outcome.line}`)
+      await entry(() => ctx.session.instructions.entry.put({ sessionID, key: CONTEXT_ENTRY_KEY, value: contextEntry(outcome) }))
     }
     await ctx.session.hook("prompt", async (event) => {
       try {
-        announce(event.sessionID, await router.onPrompt(event.sessionID, event.messageID))
+        await announce(event.sessionID, await router.onPrompt(event.sessionID, event.messageID))
       } catch (err) {
         if (err instanceof RouterRefusal) throw err
         // A tier session must not run unresolved; any other session goes on as it is.

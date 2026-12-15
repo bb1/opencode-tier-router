@@ -2,7 +2,7 @@
  * Small pieces of the OpenCode wiring that need no OpenCode to run, kept here
  * so `index.ts` stays adaptation only and these stay unit-tested.
  */
-import { formatModel, isCloud, TIER_PROVIDER, type Entry, type ModelRef, type Tier } from "./types.ts"
+import { formatModel, isCloud, TIER_PROVIDER, type Entry, type ModelRef, type OverflowSpend, type Tier } from "./types.ts"
 
 /**
  * Keeps entries and fallbacks whose provider and model id are in the registry
@@ -83,4 +83,28 @@ export function childSessionID(output: unknown): string | undefined {
 export function cloudSwitch(text: string): boolean | undefined {
   const m = /^cloud\s+(on|off)$/i.exec(text.trim())
   return m ? m[1]!.toLowerCase() === "on" : undefined
+}
+
+/** Key of the session instruction entry that tells a primary session's model its route. */
+export const CONTEXT_ENTRY_KEY = "tier-router"
+
+/** The facts of a route that a primary session's model is told. */
+export type RouteFacts = { tier: string; model: ModelRef; via: "models" | "fallback"; fallbackWhy?: string; overflow?: OverflowSpend }
+
+/**
+ * The text of the `tier-router` context entry: one or two sentences naming the tier and the model
+ * serving it; on a fallback, why and that answers may be weaker; on paid overflow, today's spend.
+ */
+export function contextEntry(r: RouteFacts): string {
+  const head = `This session uses tier "${r.tier}", currently served by`
+  const model = formatModel(r.model)
+  if (r.via === "fallback") {
+    return `${head} the local fallback ${model} because ${r.fallbackWhy ?? "no model in the tier is available"}. ` +
+      "Answers may be weaker than usual for this tier; say so when it matters."
+  }
+  if (r.overflow) {
+    return `${head} the paid overflow model ${model} ($${r.overflow.spendUSD.toFixed(2)} of $${r.overflow.capUSD} spent today). ` +
+      "Mention the cost if the user asks for long or repeated work."
+  }
+  return `${head} ${model}.`
 }

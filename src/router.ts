@@ -1,6 +1,6 @@
 import { describeError, type LimitBoard } from "./board.ts"
 import { choose } from "./policy.ts"
-import { formatModel, TIER_PROVIDER, type ModelRef, type Options, type Tier } from "./types.ts"
+import { formatModel, TIER_PROVIDER, type ModelRef, type Options, type OverflowSpend, type Tier } from "./types.ts"
 
 export type SessionView = { id: string; parentID?: string; model: ModelRef }
 export type RouterDeps = {
@@ -45,10 +45,18 @@ export class RouterFault extends Error {
 }
 
 /**
- * A prompt the router routed: its routing line, whether the session is a primary one (no parent)
- * and whether the route was sticky (same model, nothing to announce).
+ * A prompt the router routed: its routing line, whether the session is a primary one (no parent),
+ * whether the route was sticky (same model, nothing to announce), and the typed facts of the route.
  */
-export type Routed = { line: string; primary: boolean; sticky: boolean }
+export type Routed = {
+  kind: "routed"; line: string; primary: boolean; sticky: boolean
+  tier: string; model: ModelRef; via: "models" | "fallback"; reason: string
+  fallbackWhy?: string; overflow?: OverflowSpend
+}
+/** The router stopped managing the session on this prompt (model picked by hand, tier removed). */
+export type Released = { kind: "released"; primary: boolean; reason: string }
+/** What a prompt came to; undefined for a session the router leaves alone. */
+export type PromptOutcome = Routed | Released
 
 /** What the router stores per tier-managed session under `session/<id>`. */
 type SessionRecord = { tier: string; current: ModelRef; via: "models" | "fallback" }
@@ -109,9 +117,10 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
   }
 
   /** The router stops managing a session: one log line with the recorded and the reported model. */
-  function released(sessionID: string, reason: string, record: SessionRecord, session: SessionView): void {
+  function released(sessionID: string, reason: string, record: SessionRecord, session: SessionView): Released {
     managed.delete(sessionID)
     deps.log(`${LOG} released session ${sessionID}: ${reason} (recorded ${formatModel(record.current)}, session on ${formatModel(session.model)})`)
+    return { kind: "released", primary: session.parentID === undefined, reason }
   }
 
   /**
@@ -119,7 +128,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
    * any other failure once the session is known to be on a tier model; anything
    * else (including a failing `getSession`) propagates unchanged.
    */
-  async function route(sessionID: string, messageID?: string): Promise<Routed | undefined> {
+  async function route(sessionID: string, messageID?: string): Promise<PromptOutcome | undefined> {
     lines.delete(sessionID) // a refused or failed attempt must not leave an earlier turn's line behind
     const session = await deps.getSession(sessionID)
     const onTier = session.model.providerID === TIER_PROVIDER
@@ -152,7 +161,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
   }
 
   /** Undefined when the session is not (or no longer) routed by the router. */
-  async function routeSession(sessionID: string, session: SessionView): Promise<Routed | undefined> {
+  async function routeSession(sessionID: string, session: SessionView): Promise<PromptOutcome | undefined> {
     const key = keyOf(sessionID)
 
     let tierName: string
@@ -174,8 +183,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       if (!isSessionRecord(record)) return
       if (!sameSessionModel(session.model, record.current)) {
         await deps.store.remove(key) // the user picked a model by hand
-        released(sessionID, "model changed by hand", record, session)
-        return
+        return released(sessionID, "model changed by hand", record, session)
       }
       await deps.registry.refresh()
       options = getOptions()
@@ -183,8 +191,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       if (deps.registry.missing(record.tier)) return
       if (!Object.hasOwn(options.tiers, record.tier)) {
         await deps.store.remove(key) // tier gone from the config: release the session where it is
-        released(sessionID, `tier "${record.tier}" is no longer configured`, record, session)
-        return
+        return released(sessionID, `tier "${record.tier}" is no longer configured`, record, session)
       }
       tierName = record.tier
       current = record.via === "models" ? record.current : undefined
@@ -221,7 +228,13 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     managed.add(sessionID)
     const line = `[router] ${tierName} → ${formatModel(decision.model)} (${decision.reason})`
     remember(sessionID, line)
-    return { line, primary: session.parentID === undefined, sticky: decision.reason === "sticky" }
+    const routed: Routed = {
+      kind: "routed", line, primary: session.parentID === undefined, sticky: decision.sticky,
+      tier: tierName, model: decision.model, via: decision.via, reason: decision.reason,
+    }
+    if (decision.fallbackWhy !== undefined) routed.fallbackWhy = decision.fallbackWhy
+    if (decision.overflow !== undefined) routed.overflow = decision.overflow
+    return routed
   }
 
   return {
@@ -230,7 +243,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
      * `messageID` is the prompt being admitted; it is never counted as the session's history.
      * Resolves with what was routed, or undefined for a session the router leaves alone.
      */
-    onPrompt(sessionID: string, messageID?: string): Promise<Routed | undefined> {
+    onPrompt(sessionID: string, messageID?: string): Promise<PromptOutcome | undefined> {
       const run = (chains.get(sessionID) ?? Promise.resolve()).then(() => route(sessionID, messageID))
       const tail = run.then(noop, noop)
       chains.set(sessionID, tail)

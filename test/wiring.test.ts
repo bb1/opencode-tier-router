@@ -4,6 +4,7 @@ import type { ModelRef } from "../src/types.ts"
 import {
   childSessionID,
   cloudSwitch,
+  contextEntry,
   providersIn,
   validateTiers,
   withRoutingLine,
@@ -123,4 +124,27 @@ test("A2: entries missing from the registry are kept per tier as `dropped`; none
   expect(out.tiers.principal!.models.map((e) => e.model.id)).toEqual(["opus"])
   expect(out.tiers.principal!.dropped).toEqual([{ providerID: "openai", id: "astra", variant: "high" }])
   expect(out.tiers.mid!.dropped).toBeUndefined() // a tier model is a config error, not a registry miss
+})
+
+// contextEntry: what a primary session's model is told about its route
+
+test("contextEntry, normal route", () => {
+  expect(contextEntry({ tier: "mid", model: { providerID: "basalt", id: "q", variant: "low" }, via: "models" }))
+    .toBe('This session uses tier "mid", currently served by basalt/q#low.')
+})
+
+test("contextEntry, fallback route", () => {
+  expect(contextEntry({ tier: "senior", model: { providerID: "basalt", id: "q" }, via: "fallback", fallbackWhy: "openai exhausted until 14:10" }))
+    .toBe(
+      'This session uses tier "senior", currently served by the local fallback basalt/q because openai exhausted until 14:10. ' +
+        "Answers may be weaker than usual for this tier; say so when it matters.",
+    )
+})
+
+test("contextEntry, overflow route", () => {
+  expect(contextEntry({ tier: "principal", model: { providerID: "openrouter", id: "openai/astra" }, via: "models", overflow: { spendUSD: 3.2, capUSD: 10 } }))
+    .toBe(
+      'This session uses tier "principal", currently served by the paid overflow model openrouter/openai/astra ($3.20 of $10 spent today). ' +
+        "Mention the cost if the user asks for long or repeated work.",
+    )
 })
