@@ -33,7 +33,7 @@ class FakeProbe implements LocalProbe {
   }
 }
 
-function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock } = {}) {
+function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number } = {}) {
   const clock = opts.clock ?? new Clock()
   const loginCalls: string[] = []
   const b = new LimitBoard({
@@ -41,6 +41,7 @@ function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (
     probes: opts.probes ?? [],
     hasLogin: async (p) => { loginCalls.push(p); return opts.login ? opts.login(p) : true },
     now: clock.now,
+    ...(opts.minMarkMs === undefined ? {} : { minMarkMs: opts.minMarkMs }),
   })
   return { b, clock, loginCalls }
 }
@@ -283,7 +284,7 @@ test("running counts are read at call time: recount() overlays the sessions star
 
 test("A3: a mark, then a reading taken after it with state ok → the mark ends and the reading shows", async () => {
   const claude = new FakeSource("claude-agent", 180 * SEC, { state: "ok", usedPct: 40, detail: "5h 40%" })
-  const { b, clock } = board({ sources: [claude] })
+  const { b, clock } = board({ sources: [claude], minMarkMs: 0 }) // no minimum lifetime (R1 has its own tests)
   await b.snapshot(true) // read at T0
   clock.advance(5 * SEC)
   b.markExhausted("claude-agent", T0 + 3_600 * SEC, "quota error (429) on claude-agent/opus#high")
@@ -365,4 +366,46 @@ test("A6: an unknown reading returned by a source is cached for 30 s, not the fu
   const st = (await b.snapshot(true)).providers["openai"]!
   expect(openai.calls).toBe(2)
   expect(st.state).toBe("ok")
+})
+
+// ---- re-review R1: a mark lives at least minMarkMs before an ok reading can end it ----
+
+const MIN = 60 * SEC
+
+test("R1: a 2 h mark is not ended by an ok reading 1 min after it, but is by one 16 min after it (default minimum 15 min)", async () => {
+  const openai = new FakeSource("openai", 180 * SEC, { state: "ok", usedPct: 20, detail: "5h 20%" })
+  const { b, clock } = board({ sources: [openai] })
+  b.markExhausted("openai", T0 + 120 * MIN, "quota error (429) on openai/sol#medium")
+  clock.advance(1 * MIN)
+  expect((await b.snapshot(true)).providers["openai"]!.state).toBe("exhausted") // an ok reading at T0 + 1 min
+  expect(openai.calls).toBe(1)
+  clock.advance(15 * MIN) // T0 + 16 min, the cached reading has expired
+  const st = (await b.snapshot(true)).providers["openai"]!
+  expect(openai.calls).toBe(2)
+  expect(st.state).toBe("ok")
+  expect(st.detail).toBe("5h 20%")
+})
+
+test("R1: the minimum comes from minMarkMs", async () => {
+  const openai = new FakeSource("openai", 180 * SEC, { state: "ok", usedPct: 20, detail: "5h 20%" })
+  const { b, clock } = board({ sources: [openai], minMarkMs: 5 * MIN })
+  b.markExhausted("openai", T0 + 120 * MIN, "quota error (429) on openai/sol#medium")
+  clock.advance(4 * MIN)
+  expect((await b.snapshot(true)).providers["openai"]!.state).toBe("exhausted")
+  clock.advance(4 * MIN) // T0 + 8 min: re-read, the mark has lived 5 min
+  expect((await b.snapshot(true)).providers["openai"]!.state).toBe("ok")
+})
+
+test("R1: a 5 min mark with an ok reading at T0 + 1 min stays until T0 + 5 min, then clears", async () => {
+  const openai = new FakeSource("openai", 180 * SEC, { state: "ok", usedPct: 20, detail: "5h 20%" })
+  const { b, clock } = board({ sources: [openai] })
+  b.markExhausted("openai", T0 + 5 * MIN, "quota error (429) on openai/sol#medium")
+  clock.advance(1 * MIN)
+  expect((await b.snapshot(true)).providers["openai"]!.state).toBe("exhausted")
+  clock.advance(3 * MIN + 59 * SEC) // T0 + 4:59
+  const before = (await b.snapshot(true)).providers["openai"]!
+  expect(before.state).toBe("exhausted")
+  expect(before.resetsAt).toBe(T0 + 5 * MIN)
+  clock.advance(1 * SEC) // T0 + 5 min
+  expect((await b.snapshot(true)).providers["openai"]!.state).toBe("ok")
 })

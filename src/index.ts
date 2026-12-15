@@ -140,7 +140,14 @@ export default Plugin.define({
       return false
     }
 
-    const board = new LimitBoard({ sources, probes, hasLogin, now: Date.now, active: (providerID) => inUse.has(providerID) })
+    const board = new LimitBoard({
+      sources,
+      probes,
+      hasLogin,
+      now: Date.now,
+      active: (providerID) => inUse.has(providerID),
+      minMarkMs: parsed.options.cooldownMinutes * 60_000,
+    })
     const store: RouterDeps["store"] = {
       get: (key) => ctx.storage.get(key),
       set: (key, value) => ctx.storage.set(key, value as Parameters<typeof ctx.storage.set>[1]),

@@ -12,6 +12,7 @@ export interface LimitSource { readonly providerID: string; readonly ttlMs: numb
 export interface LocalProbe { readonly providerID: string; alive(): Promise<boolean> }
 
 const PROBE_TTL_MS = 30_000
+const DEFAULT_MIN_MARK_MS = 15 * 60_000
 const ERROR_RETRY_MS = 30_000
 const MAX_ERROR_TEXT = 120
 
@@ -31,6 +32,7 @@ export class LimitBoard {
   private readonly hasLogin: (providerID: string) => Promise<boolean>
   private readonly now: () => number
   private readonly active: (providerID: string) => boolean
+  private readonly minMarkMs: number
   private readonly readings = new Map<string, Cell<SourceReading>>()
   private readonly probed = new Map<string, Cell<Probed>>()
   private readonly marks = new Map<string, Mark>()
@@ -39,16 +41,19 @@ export class LimitBoard {
   /**
    * `active` (default: every provider) is asked on each snapshot; a provider it
    * answers false for is left out and nothing about it is called.
+   * `minMarkMs` (default 15 min): how long a mark lives before an "ok" reading can end it.
    */
   constructor(deps: {
     sources: LimitSource[]; probes: LocalProbe[]; hasLogin: (providerID: string) => Promise<boolean>; now: () => number
     active?: (providerID: string) => boolean
+    minMarkMs?: number
   }) {
     this.sources = deps.sources
     this.probes = deps.probes
     this.hasLogin = deps.hasLogin
     this.now = deps.now
     this.active = deps.active ?? (() => true)
+    this.minMarkMs = deps.minMarkMs ?? DEFAULT_MIN_MARK_MS
   }
 
   /**
@@ -106,9 +111,10 @@ export class LimitBoard {
 
   /**
    * The provider reports "exhausted" with `resetsAt = untilMs` and this detail while `now() < untilMs`,
-   * or until a usage reading taken after the mark says "ok". A cached reading older than the mark is
-   * re-read no later than 30 s after the mark, so a provider that recovers is noticed. A later mark
-   * replaces an earlier one.
+   * or until a usage reading says "ok" that was taken once the mark had lived `minMarkMs`: a source
+   * that over-reports headroom must not end the mark at once and send the next session into the same
+   * limit. A cached reading older than the mark is re-read no later than 30 s after the mark. A later
+   * mark replaces an earlier one.
    */
   markExhausted(providerID: string, untilMs: number, detail: string): void {
     this.marks.set(providerID, { untilMs, detail, setAt: this.now() })
@@ -165,9 +171,11 @@ export class LimitBoard {
     if (reading.scoped !== undefined) st.scoped = reading.scoped
     if (reading.resetsAt !== undefined) st.resetsAt = reading.resetsAt
     if (reading.spendTodayUSD !== undefined) st.spendTodayUSD = reading.spendTodayUSD
-    // An "ok" reading taken after the mark was set ends it; the same mark, not a later one.
+    // An "ok" reading taken once the mark had lived `minMarkMs` ends it; the same mark, not a later one.
     const current = this.marks.get(source.providerID)
-    if (current !== undefined && reading.state === "ok" && cell.readAt > current.setAt) this.marks.delete(source.providerID)
+    if (current !== undefined && reading.state === "ok" && cell.readAt > current.setAt && cell.readAt - current.setAt >= this.minMarkMs) {
+      this.marks.delete(source.providerID)
+    }
     return this.withMark(source.providerID, at, st)
   }
 
