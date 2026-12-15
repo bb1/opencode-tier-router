@@ -182,21 +182,17 @@ export default Plugin.define({
 
     // 6. Session hooks.
     // A primary session has no subagent result to carry its routing line, so a route that is not
-    // sticky (first route, new model, fallback, overflow, return) is posted as a queued synthetic
-    // message. It must not start a turn of its own (`resume: false`), and a failure never blocks the prompt.
-    const announce = async (sessionID: string, routed: Routed | undefined): Promise<void> => {
+    // sticky (first route, new model, fallback, overflow, return) is logged. Live on 2.5.1 a synthetic
+    // message posted here reaches the model but is shown by neither the TUI nor mini, and showing it
+    // would cost a model turn; so nothing is posted into the session.
+    const announce = (sessionID: string, routed: Routed | undefined): void => {
       if (routed === undefined || !routed.primary) return
       router.takeRoutingLine(sessionID) // no subagent result will take it
-      if (routed.sticky) return
-      try {
-        await ctx.session.synthetic({ sessionID, text: routed.line, resume: false })
-      } catch (err) {
-        console.error(LOG, "routing line failed:", describeError(err))
-      }
+      if (!routed.sticky) console.error(`${LOG} session ${sessionID}: ${routed.line}`)
     }
     await ctx.session.hook("prompt", async (event) => {
       try {
-        await announce(event.sessionID, await router.onPrompt(event.sessionID, event.messageID))
+        announce(event.sessionID, await router.onPrompt(event.sessionID, event.messageID))
       } catch (err) {
         if (err instanceof RouterRefusal) throw err
         // A tier session must not run unresolved; any other session goes on as it is.

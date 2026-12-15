@@ -506,40 +506,39 @@ test("A4: status counts managed sessions; a hand-picked release is logged and un
   expect((await f.added.tool.execute({}, {})).content).toMatch(/^managed sessions: 1$/m)
   sessions.s1!.model = { providerID: "openai", id: "sol" }
   await f.hooks["session.prompt"]!({ sessionID: "s1" })
-  expect(logged).toEqual([["[tier-router] released session s1: model changed by hand (recorded basalt/q#xhigh, session on openai/sol)"]])
+  expect(logged.filter(([line]) => String(line).includes("released"))).toEqual([
+    ["[tier-router] released session s1: model changed by hand (recorded basalt/q#xhigh, session on openai/sol)"],
+  ])
   expect((await f.added.tool.execute({}, {})).content).toMatch(/^managed sessions: 0$/m)
 })
 
-// ---- final review A5: a primary session gets its routing line as a queued synthetic message ----
+// ---- final review A5: a primary session's route is logged ----
+// Live on 2.5.1, a synthetic message posted from the prompt hook is stored before the prompt and sent
+// to the model, but neither the TUI nor mini shows it; so the line is logged, and nothing is posted.
 
-test("A5: a primary session's first route posts one synthetic with the line; a sticky prompt posts none", async () => {
+test("A5: a primary session's first route logs one line and posts nothing; a sticky prompt logs none", async () => {
   const { hooks, calls } = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } })
   await hooks["session.prompt"]!({ sessionID: "s1" })
-  expect(calls.synthetic).toEqual([{ sessionID: "s1", text: "[router] mid → basalt/q#xhigh (basalt 0 running)", resume: false }])
+  expect(logged).toEqual([["[tier-router] session s1: [router] mid → basalt/q#xhigh (basalt 0 running)"]])
   await hooks["session.prompt"]!({ sessionID: "s1" })
-  expect(calls.synthetic).toHaveLength(1)
+  expect(logged).toHaveLength(1)
+  expect(calls.synthetic).toEqual([])
+  expect(calls.prompt).toEqual([])
 })
 
-test("A5: a primary session on its fallback is told on every prompt (a fallback is never silent)", async () => {
-  const { hooks, calls } = await load({ s1: { id: "s1", model: { providerID: "tier", id: "senior" } } })
+test("A5: a primary session on its fallback is logged on every prompt (a fallback is never silent)", async () => {
+  const { hooks } = await load({ s1: { id: "s1", model: { providerID: "tier", id: "senior" } } })
   await hooks["session.prompt"]!({ sessionID: "s1" })
   await hooks["session.prompt"]!({ sessionID: "s1" })
-  expect(calls.synthetic.map((c: any) => c.text)).toEqual([
-    "[router] senior → basalt/q (fallback: openai cloud off)",
-    "[router] senior → basalt/q (fallback: openai cloud off)",
+  expect(logged).toEqual([
+    ["[tier-router] session s1: [router] senior → basalt/q (fallback: openai cloud off)"],
+    ["[tier-router] session s1: [router] senior → basalt/q (fallback: openai cloud off)"],
   ])
 })
 
-test("A5: a child session gets no synthetic message (its line goes on the subagent result)", async () => {
+test("A5: a child session is not logged (its line goes on the subagent result)", async () => {
   const { hooks, calls } = await load({ child: { id: "child", parentID: "p", model: { providerID: "tier", id: "mid" } } })
   await hooks["session.prompt"]!({ sessionID: "child" })
+  expect(logged).toEqual([])
   expect(calls.synthetic).toEqual([])
-})
-
-test("A5: a synthetic that rejects is logged and the prompt continues", async () => {
-  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } })
-  f.ctx.session.synthetic = async () => { throw new Error("inbox full") }
-  await f.hooks["session.prompt"]!({ sessionID: "s1" })
-  expect(f.calls.switchModel).toHaveLength(1)
-  expect(logged).toEqual([["[tier-router]", "routing line failed:", "Error: inbox full"]])
 })
