@@ -30,16 +30,25 @@ export class LimitBoard {
   private readonly probes: LocalProbe[]
   private readonly hasLogin: (providerID: string) => Promise<boolean>
   private readonly now: () => number
+  private readonly active: (providerID: string) => boolean
   private readonly readings = new Map<string, Cell<SourceReading>>()
   private readonly probed = new Map<string, Cell<Probed>>()
   private readonly marks = new Map<string, Mark>()
   private readonly sessions = new Map<string, string>() // sessionID → providerID
 
-  constructor(deps: { sources: LimitSource[]; probes: LocalProbe[]; hasLogin: (providerID: string) => Promise<boolean>; now: () => number }) {
+  /**
+   * `active` (default: every provider) is asked on each snapshot; a provider it
+   * answers false for is left out and nothing about it is called.
+   */
+  constructor(deps: {
+    sources: LimitSource[]; probes: LocalProbe[]; hasLogin: (providerID: string) => Promise<boolean>; now: () => number
+    active?: (providerID: string) => boolean
+  }) {
     this.sources = deps.sources
     this.probes = deps.probes
     this.hasLogin = deps.hasLogin
     this.now = deps.now
+    this.active = deps.active ?? (() => true)
   }
 
   /** With `cloud` false, cloud providers are left out and nothing about them is called. */
@@ -48,14 +57,19 @@ export class LimitBoard {
     for (const [id, mark] of this.marks) if (at >= mark.untilMs) this.marks.delete(id)
 
     const ids: string[] = []
+    const kinds: boolean[] = [] // local?
     const pending: Promise<Omit<ProviderState, "running">>[] = []
     for (const probe of this.probes) {
+      if (!this.active(probe.providerID)) continue
       ids.push(probe.providerID)
+      kinds.push(true)
       pending.push(this.localState(probe, at))
     }
     if (cloud) {
       for (const source of this.sources) {
+        if (!this.active(source.providerID)) continue
         ids.push(source.providerID)
+        kinds.push(false)
         pending.push(this.cloudState(source, at))
       }
     }
@@ -67,7 +81,7 @@ export class LimitBoard {
     const providers: Record<string, ProviderState> = {}
     settled.forEach((result, i) => {
       const id = ids[i]
-      const local = i < this.probes.length
+      const local = kinds[i]
       const base: Omit<ProviderState, "running"> = result.status === "fulfilled"
         ? result.value
         : { kind: local ? "local" : "cloud", state: local ? "down" : "unknown", hasLogin: local, detail: describeError(result.reason) }

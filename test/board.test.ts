@@ -244,3 +244,26 @@ test("describeError gives the class name and the first line, with URLs and beare
   expect(describeError("a string")).toBe("non-Error thrown")
   expect(describeError(new Error("y".repeat(300))).length).toBeLessThanOrEqual(130)
 })
+
+// ---- Task 8 live findings ----
+
+test("providers for which `active` answers false are left out and nothing about them is called (live)", async () => {
+  const claude = new FakeSource("claude-agent", 180 * SEC)
+  const openai = new FakeSource("openai", 180 * SEC)
+  const basalt = new FakeProbe("basalt", true)
+  const corridor = new FakeProbe("corridor-inference", true)
+  const inUse = new Set(["openai", "basalt"])
+  const loginCalls: string[] = []
+  const b = new LimitBoard({
+    sources: [claude, openai],
+    probes: [basalt, corridor],
+    hasLogin: async (p) => (loginCalls.push(p), true),
+    now: new Clock().now,
+    active: (p) => inUse.has(p),
+  })
+  const snap = await b.snapshot(true)
+  expect(Object.keys(snap.providers)).toEqual(["basalt", "openai"])
+  expect([claude.calls, corridor.calls, loginCalls]).toEqual([0, 0, ["openai"]])
+  inUse.add("corridor-inference") // read on every snapshot, so a change applies at once
+  expect(Object.keys((await b.snapshot(true)).providers)).toEqual(["basalt", "corridor-inference", "openai"])
+})

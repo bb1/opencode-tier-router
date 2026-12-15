@@ -267,6 +267,39 @@ test("cloud: false → fetch only reaches local base URLs, though cloud logins e
   expect(f.calls.synthetic[0].text).toStartWith("cloud: off\n")
 })
 
+// ---- Task 8 live findings ----
+
+test("the registry is incomplete during setup: entries are checked when a prompt is routed, not at load (live)", async () => {
+  // Live on 2.5.1, model.list() in setup lists only OpenCode's built-in models; config providers appear later.
+  const models: string[] = []
+  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { models })
+  models.push("basalt/q", "openai/sol")
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  expect(f.calls.switchModel).toEqual([{ sessionID: "s1", model: { providerID: "basalt", id: "q", variant: "xhigh" } }])
+  const { content } = await f.added.tool.execute({}, {})
+  expect(content).toMatch(/^mid → basalt\/q#xhigh \(/m)
+  expect(content).toContain('warnings:\n  tier "mid": "basalt/typo" is not in the model registry; entry skipped')
+  expect(content).not.toContain("tier dropped")
+})
+
+test("registry warnings are replaced by each check, not accumulated (live)", async () => {
+  const models = ["basalt/q", "openai/sol"]
+  const f = await load({}, { models })
+  await f.added.tool.execute({}, {})
+  models.push("basalt/typo")
+  const { content } = await f.added.tool.execute({}, {})
+  expect(content).not.toContain("warnings:")
+})
+
+test("a cloud provider whose entries are all missing from the registry is neither read nor listed (live)", async () => {
+  // Live: claude-agent was configured but not in the isolated registry, yet its usage was read.
+  const f = await load({}, { options: { ...CLOUDY, cloud: true }, loggedIn: true, models: ["basalt/q", "openai/sol"] })
+  const { content } = await f.added.tool.execute({}, {})
+  expect(fetched().some((u) => u.startsWith("https://openrouter.ai/"))).toBe(false)
+  expect(content).not.toMatch(/^openrouter /m)
+  expect(content).toContain('"openrouter/x" is not in the model registry')
+})
+
 test("control: the same setup with cloud on does contact the cloud usage endpoint (F6)", async () => {
   const f = await load({}, { options: { ...CLOUDY, cloud: true }, loggedIn: true, models: ["basalt/q", "openai/sol", "openrouter/x"] })
   await f.added.tool.execute({}, {})

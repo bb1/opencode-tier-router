@@ -46,20 +46,30 @@ export default Plugin.define({
       })
     })
 
-    // 3. Entries the model registry does not know are dropped with a warning.
+    // 3. Entries the model registry does not know are dropped with a warning. During setup the
+    //    registry lists only OpenCode's built-in models (config providers come later), so the check
+    //    runs before each routed prompt and each status instead; it also heals after a late login.
     let options: Options = parsed.options
-    try {
-      const known = new Set((await ctx.model.list()).data.map((m) => `${m.providerID}/${m.id}`))
-      const checked = validateTiers(parsed.options.tiers, (m) => known.has(`${m.providerID}/${m.id}`))
-      options = { ...parsed.options, tiers: checked.tiers }
-      errors.push(...checked.errors)
-    } catch (err) {
-      console.error(LOG, "could not read the model registry:", describeError(err))
-      errors.push(`models not checked against the registry (${describeError(err)})`)
+    let registryErrors: string[] = []
+    let inUse = providersIn(parsed.options.tiers) // providers of the entries that passed the last check
+    const checkRegistry = async (): Promise<void> => {
+      try {
+        const known = new Set((await ctx.model.list()).data.map((m) => `${m.providerID}/${m.id}`))
+        const checked = validateTiers(parsed.options.tiers, (m) => known.has(`${m.providerID}/${m.id}`))
+        options = { ...parsed.options, tiers: checked.tiers }
+        inUse = providersIn(checked.tiers)
+        registryErrors = checked.errors
+      } catch (err) {
+        // The last successful check stays in force.
+        console.error(LOG, "could not read the model registry:", describeError(err))
+        registryErrors = [`models not checked against the registry (${describeError(err)})`]
+      }
     }
 
-    // 4. Limit sources for the cloud providers in use, a liveness probe per local provider.
-    const used = providersIn(options.tiers)
+    // 4. Limit sources for the cloud providers configured, a liveness probe per local provider.
+    //    The board reads only those still in use after the registry check.
+    const used = providersIn(parsed.options.tiers)
+    used.delete(TIER_PROVIDER)
     const credentialsPath = join(homedir(), ".claude", ".credentials.json")
     const openRouterKey = async (): Promise<string | undefined> => {
       const connection = await ctx.integration.connection.active("openrouter")
@@ -101,7 +111,7 @@ export default Plugin.define({
       return false
     }
 
-    const board = new LimitBoard({ sources, probes, hasLogin, now: Date.now })
+    const board = new LimitBoard({ sources, probes, hasLogin, now: Date.now, active: (providerID) => inUse.has(providerID) })
     const store: RouterDeps["store"] = {
       get: (key) => ctx.storage.get(key),
       set: (key, value) => ctx.storage.set(key, value as Parameters<typeof ctx.storage.set>[1]),
@@ -123,10 +133,14 @@ export default Plugin.define({
       now: Date.now,
     })
 
-    const statusText = async (): Promise<string> => formatStatus(await board.snapshot(router.cloud()), options, errors)
+    const statusText = async (): Promise<string> => {
+      await checkRegistry()
+      return formatStatus(await board.snapshot(router.cloud()), options, [...errors, ...registryErrors])
+    }
 
     // 6. Session hooks.
     await ctx.session.hook("prompt", async (event) => {
+      await checkRegistry() // never throws
       try {
         await router.onPrompt(event.sessionID)
       } catch (err) {
