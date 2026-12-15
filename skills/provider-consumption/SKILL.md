@@ -1,0 +1,65 @@
+---
+name: provider-consumption
+description: Use when the user asks how long their subscriptions or provider limits will last, how much of Claude, ChatGPT or OpenRouter is used across all providers, when a limit resets, whether the current pace hits a limit before the reset, which tier router tier runs dry first, or what a tier does when its provider is full. Triggers on "runway", "how long will my subscriptions last", "which tier runs dry", "consumption of all providers", "when does ChatGPT reset". Not for a per-model Claude token drill-down (that is claude-consumption).
+---
+
+# Provider Consumption
+
+## Overview
+
+One read-only script answers consumption and runway questions for every
+provider the tier router uses: used %, reset, pace and projection per limit
+window, and per tier when it leaves its current model and what it uses next.
+**Take every number from the script.** Do not call provider usage endpoints
+yourself and do not work out ceilings or crossing times by hand.
+
+## Quick reference
+
+```bash
+bun ../../scripts/consumption.ts            # from this skill's directory; a few seconds
+bun ../../scripts/consumption.ts --json     # the same facts for further processing
+bun ../../scripts/consumption.ts --config <opencode.jsonc>
+```
+
+Show the user the `PROVIDERS`, `TIERS` and `NOTES` sections, then answer their
+question in a sentence or two from those lines. In an OpenCode session, add
+`router_status` (or `/router`) when the question is about right now: it knows
+running sessions and the `/router cloud` switch; the script does not.
+
+## Reading the output
+
+| Text | Meaning |
+|---|---|
+| `N% used`, `resets …` | The provider's own figure for that window, all devices. |
+| `window E% elapsed` | How far the window is in time. |
+| `pace Px` | Used % ÷ elapsed %. Above 1 means the window fills before it resets. |
+| `projected N% at reset` | At this pace the window ends under its limit. |
+| `100% in ~T, D before the reset` | At this pace the limit is hit, with D left to wait. |
+| `just after reset, pace not meaningful yet` | Under 5% of the window elapsed. No projection, **even when the used % is already high** — say that plainly. |
+| `fable cap` and similar | A per-model cap. It blocks only entries of that model. |
+| Tier: `X now; leaves <provider> (<window>, ceiling C) in ~T …; then Y` | The tier's entry stops being usable when that window crosses the entry's ceiling; the window named is the earliest one to block it, per-model caps included. `Y` is what would be eligible **at this moment**, not a forecast of the other provider. |
+| Tier: `on fallback … ; back at <time>` | Already off its cloud entries; the time is the blocking window's reset. |
+| Tier: `local, no limit` | Served by local entries. |
+| `usage unknown` / a short error on a provider line | That source could not be read. Entries with a ceiling under 100 are unusable meanwhile. |
+| A provider has no line at all | No tier names it; the script reads only providers that tiers use. Say it is not part of the tiers. |
+| `openrouter … no key` | Outside OpenCode the script needs `OPENROUTER_API_KEY`. Report the line as it is. |
+
+## Answering "which tier runs dry first"
+
+A tier already `on fallback` is dry now and comes first. Order the rest by
+their `in ~T`. A tier that moves to another cloud
+entry keeps its quality; one that goes to `fallback` keeps answering at local
+quality, announced; one whose next step is `refuses` stops. Name which of the
+three applies. When two tiers lean on the same next provider, say so: the
+`then` entries are read as of now and do not add up.
+
+## Common mistakes
+
+| Mistake | Reality |
+|---|---|
+| Calling the Claude, ChatGPT or OpenRouter usage endpoint by hand | The script already reads them with the right logins and prints no identifiers. Hand calls put account data in the transcript. |
+| Working out when a tier crosses its ceiling by hand | The `TIERS` lines carry it, computed by the router's own policy. |
+| Presenting the projection as a promise | It is the window's average pace so far. One heavy day skews a weekly window; say "at this pace". |
+| Forecasting a window that is `just after reset` | There is no pace yet. Give the used % and the reset only. |
+| Filling in a line that shows an error or `unknown` | Report it as unreadable. |
+| Using this for Claude tokens per model | Use `claude-consumption`. |
