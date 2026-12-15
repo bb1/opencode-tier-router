@@ -25,6 +25,9 @@ const skip = (cause: string): Verdict => ({ ok: false, cause })
  *    the eligible entry with the fewest running sessions wins (earliest on ties);
  * 4. else the tier's local fallback, when its provider is ok and its condition holds;
  * 5. else refuse, naming every skipped provider with its cause and reset time.
+ * Entries the registry check dropped (`tier.dropped`) are named in the fallback reason and the
+ * refusal as `<model> not in the model registry`; a dropped cloud entry still makes the tier
+ * cloud-configured, so an `onlyWhenCloudOff` fallback is not used while cloud is on.
  */
 export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: ModelRef): Decision {
   const verdicts = tier.models.map((entry) => judge(entry, snap, opts))
@@ -58,6 +61,7 @@ export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: Mode
 
   const skips = [
     ...new Set(verdicts.flatMap((v, i) => (v.ok ? [] : [`${tier.models[i].model.providerID} ${v.cause}`]))),
+    ...(tier.dropped ?? []).map((model) => `${formatModel(model)} not in the model registry`),
   ]
   const fallbackBlocked = fallbackCause(tier, snap)
   if (tier.fallback && fallbackBlocked === undefined) {
@@ -151,7 +155,9 @@ function fallbackCause(tier: Tier, snap: Snapshot): string | undefined {
   const anyCloudLogin = tier.models.some(
     (e) => isCloud(e.model.providerID) && snap.providers[e.model.providerID]?.hasLogin === true,
   )
-  if (fb.onlyWhenCloudOff && snap.cloud && anyCloudLogin) return `${name} only when cloud is off`
+  // A cloud entry the registry does not list is still configured cloud: its login is never read.
+  const droppedCloud = (tier.dropped ?? []).some((model) => isCloud(model.providerID))
+  if (fb.onlyWhenCloudOff && snap.cloud && (anyCloudLogin || droppedCloud)) return `${name} only when cloud is off`
   return undefined
 }
 

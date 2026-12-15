@@ -1,7 +1,11 @@
 export type ModelRef = { providerID: string; id: string; variant?: string }
 export type Entry = { model: ModelRef; ceiling: number; overflow: boolean }
 export type Fallback = { model: ModelRef; onlyWhenCloudOff: boolean }
-export type Tier = { name: string; models: Entry[]; fallback?: Fallback }
+/**
+ * `dropped`: entries of `models` the model registry check left out because the registry does
+ * not list them. Set only by that check, and only when there are any.
+ */
+export type Tier = { name: string; models: Entry[]; fallback?: Fallback; dropped?: ModelRef[] }
 export type Options = {
   cloud: boolean
   overflow: { provider: string; dailyCapUSD: number }

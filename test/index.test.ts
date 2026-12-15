@@ -471,3 +471,16 @@ test("A6: a prompt on a local-only tier reads no cloud source; status reads all 
   expect(fetched().some((u) => u.startsWith("https://openrouter.ai/"))).toBe(true)
   expect(content).toMatch(/^openrouter /m)
 })
+
+// ---- final review A2 ----
+
+test("A2: a tier whose cloud entries are missing from the registry refuses while cloud is on instead of using its onlyWhenCloudOff fallback", async () => {
+  const f = await load(
+    { s1: { id: "s1", model: { providerID: "tier", id: "principal" } } },
+    { options: { ...CLOUDY, cloud: true }, loggedIn: true, models: ["basalt/q"] },
+  )
+  await expect(f.hooks["session.prompt"]!({ sessionID: "s1" })).rejects.toThrow(
+    "principal unavailable: openai/sol not in the model registry, openrouter/x not in the model registry, fallback basalt/q only when cloud is off",
+  )
+  expect(f.calls.switchModel).toEqual([])
+})

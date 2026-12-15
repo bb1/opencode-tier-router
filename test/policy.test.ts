@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { parseModel, parseOptions } from "../src/options.ts"
 import { choose, formatReset } from "../src/policy.ts"
-import type { ProviderState, Snapshot, Tier } from "../src/types.ts"
+import { isCloud, type ProviderState, type Snapshot, type Tier } from "../src/types.ts"
 
 const AT = Date.parse("2026-12-15T12:00:00Z")
 const HOUR = 3_600_000
@@ -188,4 +188,42 @@ test("formatReset: HH:MM on the same local day, else weekday and HH:MM (exported
   const at = new Date(2026, 11, 15, 12, 0).getTime() // local Tue 15 Dec 2026, 12:00
   expect(formatReset(new Date(2026, 11, 15, 14, 5).getTime(), at)).toBe("14:05")
   expect(formatReset(new Date(2026, 11, 16, 9, 30).getTime(), at)).toBe("Wed 09:30")
+})
+
+// ---- final review A2: cloud entries dropped by the registry check still count as cloud configured ----
+
+/** The tier as the registry check leaves it when none of its cloud entries is in the registry. */
+const droppedAll = (t: Tier): Tier => ({
+  ...t,
+  models: t.models.filter((e) => !isCloud(e.model.providerID)),
+  dropped: t.models.map((e) => e.model).filter((x) => isCloud(x.providerID)),
+})
+
+test("A2: principal-style, every cloud entry dropped, cloud on → refuse naming each dropped entry, not the onlyWhenCloudOff fallback", () => {
+  const msg = expectRefuse(choose(droppedAll(principal), snap(true, { basalt: p("local", "ok") }), opts))
+  expect(msg).toBe(
+    "principal unavailable: openai/astra#high not in the model registry, claude-agent/opus#high not in the model registry, " +
+      "openrouter/openai/astra not in the model registry, fallback basalt/q#xhigh only when cloud is off",
+  )
+})
+
+test("A2: principal-style, one cloud entry kept without login and one dropped, cloud on → refuse", () => {
+  const t: Tier = { ...principal, models: [principal.models[0]!], dropped: [m("claude-agent/opus#high")] }
+  const msg = expectRefuse(choose(t, snap(true, { openai: p("cloud", "unknown", { hasLogin: false }), basalt: p("local", "ok") }), opts))
+  expect(msg).toContain("claude-agent/opus#high not in the model registry")
+  expect(msg).toContain("only when cloud is off")
+})
+
+test("A2: principal-style, every cloud entry dropped, cloud off → fallback whose reason names the dropped entries", () => {
+  const d = expectRoute(choose(droppedAll(principal), snap(false, { basalt: p("local", "ok") }), opts), "basalt/q#xhigh", "fallback")
+  expect(d.kind === "route" && d.reason).toBe(
+    "fallback: openai/astra#high not in the model registry, claude-agent/opus#high not in the model registry, openrouter/openai/astra not in the model registry",
+  )
+})
+
+test("A2: senior-style (plain fallback), every cloud entry dropped → fallback naming them, cloud on and off", () => {
+  for (const cloud of [true, false]) {
+    const d = expectRoute(choose(droppedAll(senior), snap(cloud, { basalt: p("local", "ok") }), opts), "basalt/q#xhigh", "fallback")
+    expect(d.kind === "route" && d.reason).toBe("fallback: openai/sol#medium not in the model registry, claude-agent/opus#high not in the model registry")
+  }
 })

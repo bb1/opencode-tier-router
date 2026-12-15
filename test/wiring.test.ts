@@ -111,3 +111,16 @@ test("cloudSwitch reads `cloud on` / `cloud off`; anything else is no switch", (
   expect(cloudSwitch("status")).toBeUndefined()
   expect(cloudSwitch("cloud offline")).toBeUndefined()
 })
+
+// ---- final review A2: the registry check keeps what it dropped ----
+
+test("A2: entries missing from the registry are kept per tier as `dropped`; none dropped → no field", () => {
+  const tiers = tiersOf({
+    principal: { models: ["openai/astra#high", "claude-agent/opus#high"], fallback: { model: "basalt/q", onlyWhenCloudOff: true } },
+    mid: { models: ["basalt/q", "tier/senior"] },
+  })
+  const out = validateTiers(tiers, registry("basalt/q", "claude-agent/opus"))
+  expect(out.tiers.principal!.models.map((e) => e.model.id)).toEqual(["opus"])
+  expect(out.tiers.principal!.dropped).toEqual([{ providerID: "openai", id: "astra", variant: "high" }])
+  expect(out.tiers.mid!.dropped).toBeUndefined() // a tier model is a config error, not a registry miss
+})

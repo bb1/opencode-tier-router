@@ -7,8 +7,10 @@ import { formatModel, isCloud, TIER_PROVIDER, type Entry, type ModelRef, type Ti
 /**
  * Keeps entries and fallbacks whose provider and model id are in the registry
  * (`has`; the variant is not checked) and that are not tier models themselves.
- * Each one dropped adds a warning; a tier left without a local model, in
- * `models` or as `fallback`, is dropped too. The input is not modified.
+ * Each one dropped adds a warning; entries dropped because the registry does not
+ * list them are kept in the tier's `dropped`, so the policy can name them and
+ * still treat the tier as cloud-configured. A tier left without a local model,
+ * in `models` or as `fallback`, is dropped too. The input is not modified.
  */
 export function validateTiers(
   tiers: Record<string, Tier>,
@@ -22,10 +24,12 @@ export function validateTiers(
   for (const [name, tier] of Object.entries(tiers)) {
     const where = `tier "${name}"`
     const models: Entry[] = []
+    const dropped: ModelRef[] = []
     for (const entry of tier.models) {
       const why = problem(entry.model)
       if (why === undefined) models.push(entry)
       else errors.push(`${where}: "${formatModel(entry.model)}" ${why}; entry skipped`)
+      if (why !== undefined && entry.model.providerID !== TIER_PROVIDER) dropped.push(entry.model)
     }
     let fallback = tier.fallback
     if (fallback) {
@@ -39,7 +43,8 @@ export function validateTiers(
       errors.push(`${where}: has no local model left in "models" or "fallback"; tier dropped`)
       continue
     }
-    out[name] = fallback ? { ...tier, models, fallback } : { name: tier.name, models }
+    const kept: Tier = fallback ? { name: tier.name, models, fallback } : { name: tier.name, models }
+    out[name] = dropped.length > 0 ? { ...kept, dropped } : kept
   }
   return { tiers: out, errors }
 }
