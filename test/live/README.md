@@ -90,3 +90,18 @@ Totals: **18 PASS, 0 FAIL, 2 DEFERRED**. 4 defects were found and fixed.
 | `b31c47a` | Sessions routed at the same moment all picked the same local provider. | `test/router.test.ts` "two sessions routed at once spread over the local group"; `test/board.test.ts` "recount()" |
 | `f9f983c` | `/router` status was never shown: it was queued in the inbox for the next turn. It is now posted with `session.prompt`. | `test/index.test.ts` "/router posts the status through session.prompt …", "/router cloud on …", "/router cloud off …", "/router whose status cannot be built …", "/router: a failing session.prompt is logged …" |
 | `b455f6a` | A refused child session stayed in the session list. | `test/router.test.ts` "a subagent's child refused …" (and 3 more); `test/index.test.ts` "a refused child session is removed …" |
+
+## Reruns at `7825b47` (after the Task 8 review fixes)
+
+Code at commit `7825b47`, which contains `6592433` (refused child removed only when it has no history) and `7825b47` (bounded, lazy registry check that is never authoritative when short). `scripts/isolated.sh` ran from the working tree; its change is in the same commit as this record. The script resolves `<dir>` with `pwd -P` and refuses a path inside the repo before creating anything. The refusal was checked for a symlink into the repo, a deep path, a `..` after a missing component, and a relative path; nothing was created.
+
+Config: script defaults, so `cloud: false` and no cloud entries in any tier (`senior` has its basalt fallback only). No helper plugin.
+
+| Check | Command | Observed | Result |
+|---|---|---|---|
+| Step 2 | `RUN --format json ORCH 'Call the subagent tool once with agent "mid" … quote … the very first line of the tool result …'` | `[router] mid → basalt/qwen4-35b-a3b#low (basalt 0 running)`, quoted by the orchestrator. No `[tier-router]` log line. | PASS |
+| Step 3 | `RUN --format json ORCH 'In one single step, make two subagent tool calls in parallel …'` | Both calls came in one step (`tool-calls`). `ping1` → `basalt/qwen4-35b-a3b#low (basalt 0 running)`; `ping2` → `corridor-inference/qwen4-35b-a3b (corridor-inference 0 running)`. | PASS |
+| Refusal, fresh child | `isolated.sh $LIVE --closed-local`; `RUN --format json ORCH '… agent "mid" …'`; `opencode api --standalone GET /api/session` | The tool error is `mid unavailable: basalt down, corridor-inference down`, unchanged. The orchestrator session has 0 child sessions, so the fresh child was removed. | PASS |
+| Step 6 | `strace -f -qq -e trace=connect,sendto,sendmmsg,sendmsg -s 300 -o r6.strace opencode run --standalone … ORCH 'First call the router_status tool once. Then call the subagent tool once with agent "mid" …'` | Status `cloud: off`, both local providers ok, no warnings. 15 `connect()` calls: 7 loopback and 8 to the local provider endpoints. 0 to addresses of `claude.ai`, `chatgpt.com`, `auth.openai.com` or `openrouter.ai`; 0 DNS packets. | PASS |
+
+History check, observed live with a helper plugin before the fix, at `6592433`'s parent: when a fresh child's first prompt is admitted, `ctx.session.context` is `[]`; the admitted prompt is stored after the hook. A follow-up prompt to the same child sees `["model-switched","user","assistant","idle"]`.

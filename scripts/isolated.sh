@@ -30,7 +30,7 @@ set -euo pipefail
 usage() { echo "usage: $0 <dir> [--cloud-on] [--closed-local] [--cloud-entries] [--plugin <path>]" >&2; exit 2; }
 [ $# -ge 1 ] || usage
 dir=$1; shift
-repo=$(cd "$(dirname "$0")/.." && pwd)
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
 plugin=$repo
 cloud=false
 closed=false
@@ -47,10 +47,22 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# Resolve <dir> before anything is created: the existing part with pwd -P (symlinks
+# followed), the rest appended as is, and refuse it inside the repo.
+target=$dir
+case $target in /*) ;; *) target=$PWD/$target ;; esac
+rest=""
+while [ ! -d "$target" ]; do
+  rest=/$(basename "$target")$rest
+  target=$(dirname "$target")
+done
+case "$rest/" in */./*|*/../*) echo "refusing: <dir> has . or .. after its existing part" >&2; exit 1 ;; esac
+target=$(cd "$target" && pwd -P)$rest
+case "$target/" in "$repo/"*) echo "refusing: <dir> is inside the repo" >&2; exit 1 ;; esac
+dir=$target
+
 umask 077
 mkdir -p "$dir"
-dir=$(cd "$dir" && pwd)
-case "$dir/" in "$repo/"*) echo "refusing: <dir> is inside the repo" >&2; exit 1 ;; esac
 chmod 700 "$dir"
 mkdir -p "$dir/xdg/config/opencode" "$dir/xdg/data" "$dir/xdg/state" "$dir/xdg/cache"
 
