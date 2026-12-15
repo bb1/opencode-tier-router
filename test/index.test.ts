@@ -14,6 +14,14 @@ function fakeContext(opts: {
   const storage = new Map<string, unknown>()
   const calls = { switchModel: [] as unknown[], synthetic: [] as any[], prompt: [] as any[], sessionGet: 0, providerGet: [] as string[], removed: [] as string[], context: [] as string[], modelList: 0, entries: [] as any[] }
   const contexts: Record<string, { id: string; type: string }[]> = {} // sessionID → stored messages
+  const skills = new Map<string, any>() // the host's skill registry
+  const skillEditor = {
+    list: () => [...skills.values()],
+    get: (id: string) => skills.get(id),
+    add: (s: any) => void skills.set(s.id, s),
+    update: () => {},
+    remove: (id: string) => void skills.delete(id),
+  }
   const reg = { dispose: async () => {} }
   const ctx = {
     options: opts.options,
@@ -67,8 +75,9 @@ function fakeContext(opts: {
       transform: async (cb: (e: any) => void) => (cb({ add: (t: any) => (added.tool = t) }), reg),
     },
     command: { transform: async (cb: (e: any) => void) => (cb({ add: (c: any) => (added.command = c) }), reg) },
+    skill: { transform: async (cb: (e: any) => void) => (cb(skillEditor), reg) },
   }
-  return { ctx, hooks, added, storage, calls, contexts }
+  return { ctx, hooks, added, storage, calls, contexts, skills, skillEditor }
 }
 
 const OPTIONS = {
@@ -621,3 +630,33 @@ test("CE: a put that never answers does not hold the prompt past 2 s", async () 
   expect(Date.now() - t0).toBeLessThan(3_000)
   expect(logged).toContainEqual(["[tier-router]", "context entry failed:", "no answer within 2 s"])
 }, 10_000)
+
+// ---- C1: the plugin registers its bundled skills ----
+
+const SKILL_PATH = new URL("../skills/update-agent-models/SKILL.md", import.meta.url).pathname
+
+test("C1: the bundled placeholder skill is registered with its absolute SKILL.md path and its body as content", async () => {
+  const f = fakeContext({ options: OPTIONS, models: [], sessions: {}, baseURLs: {} })
+  await plugin.setup(f.ctx as any)
+  const skill = f.skills.get("update-agent-models")
+  expect(skill).toMatchObject({ id: "update-agent-models", name: "update-agent-models", description: "Placeholder; replaced before release.", path: SKILL_PATH })
+  expect(skill.content.trim().length).toBeGreaterThan(0)
+  expect(skill.content).not.toContain("---")
+  expect(logged).toEqual([])
+})
+
+test("C1: a skill with the same id registered elsewhere is replaced, with one info line naming it", async () => {
+  const f = fakeContext({ options: OPTIONS, models: [], sessions: {}, baseURLs: {} })
+  f.skills.set("update-agent-models", { id: "update-agent-models", name: "update-agent-models", path: "/elsewhere/SKILL.md", content: "old" })
+  await plugin.setup(f.ctx as any)
+  expect(f.skills.get("update-agent-models").path).toBe(SKILL_PATH)
+  expect(logged).toEqual([["[tier-router] skill \"update-agent-models\": the bundled version replaces the one registered elsewhere"]])
+})
+
+test("C1: a skill the host rejects is logged and skipped; setup still completes", async () => {
+  const f = fakeContext({ options: OPTIONS, models: [], sessions: {}, baseURLs: {} })
+  f.skillEditor.add = () => { throw new Error("schema mismatch") }
+  await plugin.setup(f.ctx as any)
+  expect(f.added.tool.name).toBe("router_status") // later setup steps ran
+  expect(logged).toEqual([["[tier-router]", "skill \"update-agent-models\" not registered:", "Error: schema mismatch"]])
+})

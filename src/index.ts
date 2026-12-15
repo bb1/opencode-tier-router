@@ -4,7 +4,8 @@
  */
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import { describeError, LimitBoard, type LimitSource, type LocalProbe } from "./board.ts"
 import { parseOptions } from "./options.ts"
@@ -15,6 +16,7 @@ import { bounded, TIMEOUT } from "./sources/bounded.ts"
 import { localProbe } from "./sources/local.ts"
 import { openaiSource } from "./sources/openai.ts"
 import { openRouterSource } from "./sources/openrouter.ts"
+import { nodeSkillFs, scanSkills } from "./skills.ts"
 import { formatStatus } from "./status.ts"
 import { isCloud, TIER_PROVIDER, type ModelRef, type Options } from "./types.ts"
 import { childSessionID, cloudSwitch, CONTEXT_ENTRY_KEY, contextEntry, providersIn, validateTiers, withRoutingLine } from "./wiring.ts"
@@ -27,6 +29,8 @@ const ENTRY_TIMEOUT_MS = 2_000
 const STATUS_ASK = "Show me this tier router status exactly as it is, in a code block, with no commentary and no tool calls:\n\n"
 
 const readText = (p: string) => readFile(p, "utf8")
+/** The plugin's own package directory (this file is `<dir>/src/index.ts`); its skills are in `<dir>/skills`. */
+const PLUGIN_DIR = dirname(dirname(fileURLToPath(import.meta.url)))
 
 export default Plugin.define({
   id: "tier-router",
@@ -296,6 +300,31 @@ export default Plugin.define({
         },
       })
     })
+    // 10. The bundled skills, `skills/<id>/SKILL.md`. The bundled version replaces a skill of the same id
+    //     that the editor holds when this runs (a built-in or another plugin's). Live on 2.5.1, skill
+    //     directories such as ~/.agents/skills are merged after every plugin transform (also after
+    //     `ctx.skill.reload()`) and win on the same id; the editor never sees them. Nothing here fails
+    //     setup: a throw escaping the editor callback would disable the whole plugin, so each skill is
+    //     added on its own.
+    try {
+      const bundled = await scanSkills(join(PLUGIN_DIR, "skills"), nodeSkillFs)
+      for (const e of bundled.errors) console.error(LOG, e)
+      await ctx.skill.transform((editor) => {
+        for (const skill of bundled.skills) {
+          try {
+            if (editor.get(skill.id) !== undefined) {
+              editor.remove(skill.id)
+              console.error(`${LOG} skill "${skill.id}": the bundled version replaces the one registered elsewhere`)
+            }
+            editor.add(skill as Parameters<typeof editor.add>[0])
+          } catch (err) {
+            console.error(LOG, `skill "${skill.id}" not registered:`, describeError(err))
+          }
+        }
+      })
+    } catch (err) {
+      console.error(LOG, "skills not registered:", describeError(err))
+    }
     // Registrations are disposed by OpenCode when the plugin unloads; nothing else to clean up.
   },
 })
