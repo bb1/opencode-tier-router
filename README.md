@@ -189,6 +189,40 @@ Every request that carries a token or key (Claude usage, ChatGPT usage, Codex to
   - If the status cannot be built, the prompt carries `tier router status failed: <short error>` instead.
 - **Typing `/router`.** Type it in the TUI or `opencode mini`. `opencode run "/router"` does not run commands in 2.5.1: it sends the text to the model as a plain prompt. To run a command from a script, use the session command endpoint, `POST /api/session/<id>/command` with `{"name":"router","text":"cloud off"}`.
 
+## Checking a tier configuration
+
+`scripts/check-tiers.ts` checks the tier router's configuration without changing anything:
+
+```sh
+bun <plugin dir>/scripts/check-tiers.ts [--config <opencode.jsonc>] [--models <file>]
+```
+
+- `--config` defaults to `~/.config/opencode/opencode.jsonc`.
+- `--models` is a file holding `opencode models` output, one `provider/model` per line. Without it, the script runs `opencode models` itself.
+- It finds the tier router's entry in `plugins` and parses its options exactly as the plugin does.
+- It prints `TIERS`, `AGENTS` (the agents on `tier/*` models), `ERRORS`, `WARNINGS` and `RESULT: valid` or `RESULT: invalid (<n> errors)`.
+- The exit code is 1 when there are errors. It never prints a provider block, a URL, a header, or any option value other than the tier lists.
+- **Errors:**
+  - every config error the plugin itself would report;
+  - a tier entry or fallback whose `provider/model` is not in the model list;
+  - a tier with no local model;
+  - an agent on a `tier/<name>` that is not configured;
+  - a `primary` agent on a tier with an overflow entry.
+- **Warnings:**
+  - a local `#variant` that the provider block does not declare for that model;
+  - each cloud `#variant`, which cannot be verified from the model list;
+  - a fixed-model agent whose model is also a tier entry (it is not routed). `compaction`, `research`, `untrusted-web` and `untrusted-mail` are exempt.
+
+## Skills
+
+- The plugin registers every `skills/<id>/SKILL.md` in its own directory with OpenCode at load time. The id is the directory name; the name and description come from the frontmatter.
+- The skill's path is the absolute `SKILL.md` path, so the skill's relative references and scripts resolve inside the plugin.
+- A missing `skills` directory, an unreadable file or bad frontmatter is logged and skipped; it never stops the plugin.
+- The bundled version replaces a skill of the same id that is already registered when the plugin loads (a built-in or another plugin's), and logs one line naming it.
+- **Skill directories such as `~/.agents/skills` are different.** OpenCode 2.5.1 merges them after every plugin, and a skill there wins over the bundled one with the same id. The plugin cannot see or replace it.
+  - Do not keep a separate copy of a bundled skill in such a directory.
+  - Other tools can use the bundled skill by symlinking its directory, for example `ln -s <plugin dir>/skills/update-agent-models ~/.agents/skills/update-agent-models`. Both registrations then hold the same file.
+
 ## Compatibility
 
 - Built and tested against OpenCode **2.5.1** (`@opencode/plugin` 2.5.1, Promise API, server part only).
