@@ -163,7 +163,7 @@ const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 const pad = (n: number) => String(n).padStart(2, "0")
 
 /** Local time: "HH:MM" on the same local day as `at`, else "Ddd HH:MM". */
-function formatReset(ms: number, at: number): string {
+export function formatReset(ms: number, at: number): string {
   const d = new Date(ms)
   const now = new Date(at)
   const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`

@@ -2,11 +2,7 @@
  * Small pieces of the OpenCode wiring that need no OpenCode to run, kept here
  * so `index.ts` stays adaptation only and these stay unit-tested.
  */
-import { formatModel, isCloud, type Entry, type ModelRef, type Tier } from "./types.ts"
-
-/** The provider whose model ids are tier names (also used by the router). */
-export const TIER_PROVIDER = "tier"
-const MAX_ERROR_TEXT = 120
+import { formatModel, isCloud, TIER_PROVIDER, type Entry, type ModelRef, type Tier } from "./types.ts"
 
 /**
  * Keeps entries and fallbacks whose provider and model id are in the registry
@@ -56,23 +52,6 @@ export function providersIn(tiers: Record<string, Tier>): Set<string> {
     if (tier.fallback) ids.add(tier.fallback.model.providerID)
   }
   return ids
-}
-
-/** The router's own rejections, which must reach the user unchanged: a policy refusal or an unknown tier. */
-export function isRefusal(message: string, tierNames: readonly string[]): boolean {
-  return message.startsWith('unknown tier "') || tierNames.some((t) => message.startsWith(`${t} unavailable: `))
-}
-
-/** Error class name and the first line of its message, with URLs and bearer tokens removed, for logs and errors. */
-export function shortError(err: unknown): string {
-  if (!(err instanceof Error)) return "non-Error thrown"
-  const name = err.constructor?.name || err.name || "Error"
-  const message = (err.message.split("\n")[0] ?? "")
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
-    .replace(/\bBearer\s+\S+/gi, "Bearer <redacted>")
-    .trim()
-  const short = message.length > MAX_ERROR_TEXT ? `${message.slice(0, MAX_ERROR_TEXT)}…` : message
-  return short === "" ? name : `${name}: ${short}`
 }
 
 type Text = { type: "text"; text: string }

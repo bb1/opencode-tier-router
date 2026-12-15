@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { parseModel, parseOptions } from "../src/options.ts"
-import { choose } from "../src/policy.ts"
+import { choose, formatReset } from "../src/policy.ts"
 import type { ProviderState, Snapshot, Tier } from "../src/types.ts"
 
 const AT = Date.parse("2026-12-15T12:00:00Z")
@@ -182,4 +182,10 @@ test("principal, current = openrouter/openai/astra, openai ok again, spend under
   const s = snap(true, { openai: p("cloud", "ok", { usedPct: 10 }), "claude-agent": p("cloud", "exhausted"), openrouter: p("cloud", "ok", { usedPct: 0, spendTodayUSD: 3 }), basalt: p("local", "ok") })
   const d = expectRoute(choose(principal, s, opts, m("openrouter/openai/astra")), "openai/astra#high")
   expect(d.kind === "route" && d.reason).not.toBe("sticky")
+})
+
+test("formatReset: HH:MM on the same local day, else weekday and HH:MM (exported for the status)", () => {
+  const at = new Date(2026, 11, 15, 12, 0).getTime() // local Tue 15 Dec 2026, 12:00
+  expect(formatReset(new Date(2026, 11, 15, 14, 5).getTime(), at)).toBe("14:05")
+  expect(formatReset(new Date(2026, 11, 16, 9, 30).getTime(), at)).toBe("Wed 09:30")
 })

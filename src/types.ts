@@ -25,6 +25,9 @@ export type Decision =
   | { kind: "route"; model: ModelRef; via: "models" | "fallback"; reason: string }
   | { kind: "refuse"; message: string }
 
+/** The placeholder provider whose model ids are tier names. */
+export const TIER_PROVIDER = "tier"
+
 /** Providers that have a limit source. Every other provider is local. */
 export const CLOUD_PROVIDERS = ["claude-agent", "openai", "openrouter"] as const
 

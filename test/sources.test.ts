@@ -261,7 +261,7 @@ test("openrouter source times out on a request that never answers", async () => 
 
 test("local probe GETs <baseURL>/models and is alive on 2xx", async () => {
   const f = fakeFetch(async () => json({ data: [] }))
-  const probe = localProbe({ fetch: f.fetch, providerID: "lmstudio", baseURL: "http://127.0.0.1:1234/v1" })
+  const probe = localProbe({ fetch: f.fetch, providerID: "lmstudio", baseURL: async () => "http://127.0.0.1:1234/v1" })
   expect(probe.providerID).toBe("lmstudio")
   expect(await probe.alive()).toBe(true)
   expect(f.calls.map((c) => c.url)).toEqual(["http://127.0.0.1:1234/v1/models"])
@@ -270,24 +270,50 @@ test("local probe GETs <baseURL>/models and is alive on 2xx", async () => {
 
 test("local probe tolerates a trailing slash on baseURL", async () => {
   const f = fakeFetch(async () => new Response(null, { status: 204 }))
-  expect(await localProbe({ fetch: f.fetch, providerID: "x", baseURL: "http://h:1/v1/" }).alive()).toBe(true)
+  expect(await localProbe({ fetch: f.fetch, providerID: "x", baseURL: async () => "http://h:1/v1/" }).alive()).toBe(true)
   expect(f.calls[0]!.url).toBe("http://h:1/v1/models")
 })
 
 test("local probe is false on connection error", async () => {
   const f = fakeFetch(async () => { throw new TypeError("Unable to connect. Is the computer able to access the url?") })
-  expect(await localProbe({ fetch: f.fetch, providerID: "x", baseURL: "http://h:1/v1" }).alive()).toBe(false)
+  expect(await localProbe({ fetch: f.fetch, providerID: "x", baseURL: async () => "http://h:1/v1" }).alive()).toBe(false)
 })
 
 test("local probe is false on 500", async () => {
   const f = fakeFetch(async () => new Response("boom", { status: 500 }))
-  expect(await localProbe({ fetch: f.fetch, providerID: "x", baseURL: "http://h:1/v1" }).alive()).toBe(false)
+  expect(await localProbe({ fetch: f.fetch, providerID: "x", baseURL: async () => "http://h:1/v1" }).alive()).toBe(false)
 })
 
 test("local probe is false when the endpoint never answers within the timeout", async () => {
   const f = hangingFetch()
   const started = performance.now()
-  expect(await localProbe({ fetch: f.fetch, providerID: "x", baseURL: "http://h:1/v1", timeoutMs: 20 }).alive()).toBe(false)
+  expect(await localProbe({ fetch: f.fetch, providerID: "x", baseURL: async () => "http://h:1/v1", timeoutMs: 20 }).alive()).toBe(false)
   expect(performance.now() - started).toBeLessThan(1_000)
   expect(f.state.aborted).toBe(true)
+})
+
+test("local probe resolves its base URL on every check, so a late base URL heals it (F4)", async () => {
+  const f = fakeFetch(async () => json({ data: [] }))
+  let url: string | undefined
+  const probe = localProbe({ fetch: f.fetch, providerID: "x", baseURL: async () => url })
+  expect(await probe.alive()).toBe(false) // not resolvable yet: not alive, nothing requested
+  expect(f.calls).toEqual([])
+  url = "http://h:1/v1"
+  expect(await probe.alive()).toBe(true)
+  expect(f.calls.map((c) => c.url)).toEqual(["http://h:1/v1/models"])
+})
+
+test("local probe is false when resolving the base URL rejects or gives an empty string (F4)", async () => {
+  const f = fakeFetch(async () => json({ data: [] }))
+  expect(await localProbe({ fetch: f.fetch, providerID: "x", baseURL: async () => { throw new Error("no provider") } }).alive()).toBe(false)
+  expect(await localProbe({ fetch: f.fetch, providerID: "x", baseURL: async () => "" }).alive()).toBe(false)
+  expect(f.calls).toEqual([])
+})
+
+test("local probe is false when resolving the base URL never settles within the timeout (F4)", async () => {
+  const f = fakeFetch(async () => json({ data: [] }))
+  const started = performance.now()
+  const probe = localProbe({ fetch: f.fetch, providerID: "x", baseURL: () => new Promise<string>(() => {}), timeoutMs: 20 })
+  expect(await probe.alive()).toBe(false)
+  expect(performance.now() - started).toBeLessThan(1_000)
 })

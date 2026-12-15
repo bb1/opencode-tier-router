@@ -6,22 +6,32 @@ import plugin from "../src/index.ts"
 type Hook = (event: any) => Promise<void> | void
 type Session = { id: string; parentID?: string; model?: { providerID: string; id: string; variant?: string } }
 
-function fakeContext(opts: { options: unknown; models: string[]; sessions: Record<string, Session>; baseURLs: Record<string, string> }) {
+function fakeContext(opts: {
+  options: unknown; models: string[]; sessions: Record<string, Session>; baseURLs: Record<string, string | undefined>; loggedIn?: boolean
+}) {
   const hooks: Record<string, Hook> = {}
   const added: { provider?: any; tool?: any; command?: any } = {}
   const storage = new Map<string, unknown>()
-  const calls = { switchModel: [] as unknown[], synthetic: [] as any[] }
+  const calls = { switchModel: [] as unknown[], synthetic: [] as any[], sessionGet: 0, providerGet: [] as string[] }
   const reg = { dispose: async () => {} }
   const ctx = {
     options: opts.options,
     provider: {
       transform: async (cb: (e: any) => void) => (cb({ add: (p: any) => (added.provider = p) }), reg),
-      get: async ({ providerID }: { providerID: string }) => ({ location: {}, data: { id: providerID, settings: { baseURL: opts.baseURLs[providerID] } } }),
+      get: async ({ providerID }: { providerID: string }) => {
+        calls.providerGet.push(providerID)
+        return { location: {}, data: { id: providerID, settings: { baseURL: opts.baseURLs[providerID] } } }
+      },
     },
     model: {
       list: async () => ({ location: {}, data: opts.models.map((s) => ({ providerID: s.split("/")[0], id: s.slice(s.indexOf("/") + 1) })) }),
     },
-    integration: { connection: { active: async () => undefined, resolve: async () => undefined } },
+    integration: {
+      connection: {
+        active: async (id: string) => (opts.loggedIn ? { integrationID: id } : undefined),
+        resolve: async () => (opts.loggedIn ? { type: "key", key: "test-key" } : undefined),
+      },
+    },
     storage: {
       get: async (k: string) => storage.get(k),
       set: async (k: string, v: unknown) => void storage.set(k, v),
@@ -29,6 +39,7 @@ function fakeContext(opts: { options: unknown; models: string[]; sessions: Recor
     },
     session: {
       get: async ({ sessionID }: { sessionID: string }) => {
+        calls.sessionGet++
         const s = opts.sessions[sessionID]
         if (!s) throw new Error(`session ${sessionID} not found`)
         return s
@@ -51,6 +62,7 @@ function fakeContext(opts: { options: unknown; models: string[]; sessions: Recor
 
 const OPTIONS = {
   cloud: false,
+  codexHome: "/nonexistent/tier-router-test/codex",
   tiers: {
     mid: { models: ["basalt/q#xhigh", "basalt/typo"] },
     senior: { models: ["openai/sol"], fallback: "basalt/q" },
@@ -73,11 +85,21 @@ afterEach(() => {
   console.error = realError
 })
 
-async function load(sessions: Record<string, Session>) {
-  const f = fakeContext({ options: OPTIONS, models: ["basalt/q", "openai/sol"], sessions, baseURLs: { basalt: "http://basalt.test/v1" } })
+async function load(
+  sessions: Record<string, Session>,
+  extra: { options?: unknown; baseURLs?: Record<string, string | undefined>; loggedIn?: boolean; models?: string[] } = {},
+) {
+  const f = fakeContext({
+    options: extra.options ?? OPTIONS,
+    models: extra.models ?? ["basalt/q", "openai/sol"],
+    sessions,
+    baseURLs: extra.baseURLs ?? { basalt: "http://basalt.test/v1" },
+    loggedIn: extra.loggedIn,
+  })
   await plugin.setup(f.ctx as any)
   return f
 }
+const fetched = () => (globalThis.fetch as unknown as ReturnType<typeof mock>).mock.calls.map((c) => String(c[0]))
 
 test("registers provider tier with one model per configured tier on a closed port", async () => {
   const { added } = await load({})
@@ -176,5 +198,77 @@ test("/router cloud on switches cloud and posts the status without starting a mo
   expect(calls.synthetic[0].sessionID).toBe("s1")
   expect(calls.synthetic[0].resume).toBe(false)
   expect(calls.synthetic[0].text).toStartWith("cloud switched on\n\n")
-  expect(calls.synthetic[0].text).toMatch(/^senior → openai\/sol|^senior → basalt\/q/m)
+  expect(calls.synthetic[0].text).toMatch(/^cloud: on$/m)
+  // openai has no login in this fake, so senior uses its fallback, and says why
+  expect(calls.synthetic[0].text).toMatch(/^senior → basalt\/q \(fallback: openai no login\)$/m)
+})
+
+// ---- Task 7 fix round ----
+
+test("tier session whose record cannot be written fails as `tier router failed: …`; no switch; one session read (I1)", async () => {
+  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } })
+  f.ctx.storage.set = async () => {
+    throw new Error("store full")
+  }
+  await expect(f.hooks["session.prompt"]!({ sessionID: "s1" })).rejects.toThrow(/^tier router failed: Error: store full$/)
+  expect(f.calls.switchModel).toEqual([])
+  expect(f.calls.sessionGet).toBe(1)
+  expect(logged).toEqual([["[tier-router]", "routing failed:", "Error: store full"]])
+})
+
+test("a refusal is rethrown as the very RouterRefusal, without a log line (I1)", async () => {
+  alive = false
+  const { hooks } = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } })
+  const err = await Promise.resolve(hooks["session.prompt"]!({ sessionID: "s1" })).then(() => undefined, (e: unknown) => e)
+  expect((err as Error).name).toBe("RouterRefusal")
+  expect(logged).toEqual([])
+})
+
+test("a local base URL missing at setup is read when the probe runs, so the provider heals (F4)", async () => {
+  const baseURLs: Record<string, string | undefined> = { basalt: undefined }
+  const { added, calls } = await load({}, { baseURLs })
+  expect(calls.providerGet).toEqual([]) // nothing resolved at setup
+  baseURLs.basalt = "http://basalt.test/v1"
+  const { content } = await added.tool.execute({}, {})
+  expect(content).toMatch(/^basalt\s+ok\s+running 0$/m)
+  expect(fetched()).toEqual(["http://basalt.test/v1/models"])
+})
+
+test("a local provider without a base URL is shown down (F4)", async () => {
+  const { added } = await load({}, { baseURLs: {} })
+  const { content } = await added.tool.execute({}, {})
+  expect(content).toMatch(/^basalt\s+down\s+running 0/m)
+  expect(fetched()).toEqual([])
+})
+
+const CLOUDY = {
+  cloud: false,
+  codexHome: "/nonexistent/tier-router-test/codex",
+  tiers: {
+    mid: { models: ["basalt/q"] },
+    principal: {
+      models: ["openai/sol", { model: "openrouter/x", overflow: true }],
+      fallback: { model: "basalt/q", onlyWhenCloudOff: true },
+    },
+  },
+}
+
+test("cloud: false → fetch only reaches local base URLs, though cloud logins exist (F6)", async () => {
+  const f = await load(
+    { s1: { id: "s1", model: { providerID: "tier", id: "principal" } } },
+    { options: CLOUDY, loggedIn: true, models: ["basalt/q", "openai/sol", "openrouter/x"] },
+  )
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  await f.added.tool.execute({}, {})
+  await f.added.command.execute({ sessionID: "s1", prompt: { text: "" }, delivery: "steer" })
+  expect(f.calls.switchModel).toEqual([{ sessionID: "s1", model: { providerID: "basalt", id: "q" } }])
+  expect(fetched().length).toBeGreaterThan(0)
+  expect(fetched().every((u) => u.startsWith("http://basalt.test/v1/"))).toBe(true)
+  expect(f.calls.synthetic[0].text).toStartWith("cloud: off\n")
+})
+
+test("control: the same setup with cloud on does contact the cloud usage endpoint (F6)", async () => {
+  const f = await load({}, { options: { ...CLOUDY, cloud: true }, loggedIn: true, models: ["basalt/q", "openai/sol", "openrouter/x"] })
+  await f.added.tool.execute({}, {})
+  expect(fetched().some((u) => u.startsWith("https://openrouter.ai/"))).toBe(true)
 })

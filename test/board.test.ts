@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { LimitBoard, type LimitSource, type LocalProbe, type SourceReading } from "../src/board.ts"
+import { describeError, LimitBoard, type LimitSource, type LocalProbe, type SourceReading } from "../src/board.ts"
 
 const T0 = Date.parse("2026-12-15T12:00:00Z")
 const SEC = 1_000
@@ -235,4 +235,12 @@ test("a mark whose untilMs is not after the snapshot time is not applied", async
   expect(st.state).toBe("ok")
   expect(st.resetsAt).toBeUndefined()
   expect(st.detail).toBe("5h 30%")
+})
+
+test("describeError gives the class name and the first line, with URLs and bearer tokens removed (exported for logs)", () => {
+  expect(describeError(new TypeError("fetch https://x.example/a?key=s3cret failed\nstack"))).toBe("TypeError: fetch <url> failed")
+  expect(describeError(new Error("Authorization: Bearer abc.def"))).toBe("Error: Authorization: Bearer <redacted>")
+  expect(describeError(new RangeError(""))).toBe("RangeError")
+  expect(describeError("a string")).toBe("non-Error thrown")
+  expect(describeError(new Error("y".repeat(300))).length).toBeLessThanOrEqual(130)
 })

@@ -4,9 +4,7 @@ import type { ModelRef } from "../src/types.ts"
 import {
   childSessionID,
   cloudSwitch,
-  isRefusal,
   providersIn,
-  shortError,
   validateTiers,
   withRoutingLine,
 } from "../src/wiring.ts"
@@ -76,27 +74,6 @@ test("providersIn lists each provider of entries and fallbacks once", () => {
     x: { models: ["lmstudio/m"], fallback: "lmstudio/n" },
   })
   expect([...providersIn(tiers)]).toEqual(["basalt", "corridor", "claude-agent", "openai", "lmstudio"])
-})
-
-// isRefusal
-
-test("refusals and unknown tiers are recognised; other errors are not", () => {
-  const names = ["mid", "principal"]
-  expect(isRefusal("principal unavailable: openai exhausted", names)).toBe(true)
-  expect(isRefusal('unknown tier "huge"', names)).toBe(true)
-  expect(isRefusal("senior unavailable: x", names)).toBe(false)
-  expect(isRefusal("connection refused", names)).toBe(false)
-  expect(isRefusal("", names)).toBe(false)
-})
-
-// shortError
-
-test("shortError gives the class name and the first line, with URLs and bearer tokens removed", () => {
-  expect(shortError(new TypeError("fetch https://x.example/a?key=s3cret failed\nstack"))).toBe("TypeError: fetch <url> failed")
-  expect(shortError(new Error("Authorization: Bearer abc.def"))).toBe("Error: Authorization: Bearer <redacted>")
-  expect(shortError(new RangeError(""))).toBe("RangeError")
-  expect(shortError("a string")).toBe("non-Error thrown")
-  expect(shortError(new Error("y".repeat(300))).length).toBeLessThanOrEqual(130)
 })
 
 // withRoutingLine

@@ -100,7 +100,7 @@ For each prompt in a tier-managed session:
 4. If nothing in `models` is eligible, the fallback is used when its condition holds. Its routing line names why, for example `fallback: openai exhausted until 14:10, claude-agent 100% used`.
 5. Otherwise the tier refuses, with the reasons and reset times.
 
-Reactive layer: a quota error (HTTP 429 naming a usage limit or quota) marks that provider exhausted for `cooldownMinutes`. It also vetoes the retry, so the session fails at once with a readable message. Short rate limits keep OpenCode's normal backoff.
+Reactive layer: a quota error vetoes the retry, so the session fails at once with a readable message. A quota error is an HTTP 429 naming a usage limit or quota, or any error whose stated wait before retrying is more than 5 minutes. It marks that provider exhausted for the stated wait, or for `cooldownMinutes` when none is given. Short rate limits keep OpenCode's normal backoff.
 
 ## Local-only operation
 
@@ -141,6 +141,7 @@ The Claude usage is read with the Claude Code login in `~/.claude/.credentials.j
 
 - **Routing line.** When a subagent finishes, the plugin puts one line in front of its result. The orchestrator reads that line, for example `[router] mid → corridor-inference/qwen4-35b-a3b (corridor-inference 0 running)`.
 - **`router_status` tool** and **`/router` command.** They show:
+  - whether cloud is on;
   - per provider: state, used %, reset time, running sessions and overflow spend today;
   - per tier: the model it would use now and why;
   - config warnings.

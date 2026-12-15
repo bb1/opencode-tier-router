@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { parseModel, parseOptions } from "../src/options.ts"
 import { choose } from "../src/policy.ts"
-import { createRouter, isQuotaError, type RetryEvent, type RouterDeps, type SessionView } from "../src/router.ts"
+import { createRouter, isQuotaError, RouterFault, RouterRefusal, type RetryEvent, type RouterDeps, type SessionView } from "../src/router.ts"
 import type { ModelRef, Options, ProviderState, Snapshot } from "../src/types.ts"
 
 const NOW = Date.parse("2026-12-15T12:00:00Z")
@@ -322,37 +322,167 @@ test("switchModel rejects → onPrompt rejects with that error; no record; not s
   }
   const first = router.onPrompt(S)
   const second = router.onPrompt(S) // queued behind the failing one
-  await expect(first).rejects.toBe(boom)
+  const err = await first.then(() => undefined, (e: unknown) => e)
+  expect(err).toBeInstanceOf(RouterFault)
+  expect((err as RouterFault).cause).toBe(boom)
   await second
   expect(calls.switchModel).toEqual([m("basalt/q#xhigh")]) // only the second prompt's switch
   expect(calls.started).toEqual([[S, "basalt"]])
   expect(running("basalt")).toBe(1)
   expect(kv.get(KEY)).toEqual({ tier: "mid", current: m("basalt/q#xhigh"), via: "models" })
-  expect(calls.set).toHaveLength(1)
 })
 
-test("switchModel rejects → nothing written, nothing started (I2a)", async () => {
-  const { router, deps, kv, calls } = setup("tier/mid")
-  const boom = new Error("switch failed")
-  deps.switchModel = async () => { throw boom }
-  await expect(router.onPrompt(S)).rejects.toBe(boom)
-  expect(kv.has(KEY)).toBe(false)
-  expect(calls.set).toEqual([])
-  expect(calls.started).toEqual([])
-  expect(router.takeRoutingLine(S)).toBeUndefined()
-})
-
-test("getSession and store.set rejections propagate by identity (I2b)", async () => {
+test("getSession rejection propagates by identity, not as a RouterFault: tier-ness is unknown (I2b)", async () => {
   const a = setup("tier/mid")
   const e1 = new Error("no session")
   a.deps.getSession = async () => { throw e1 }
   await expect(a.router.onPrompt(S)).rejects.toBe(e1)
+})
+
+// ---- Task 7 fix round: typed errors, record before switch (I1) ----
+
+const rejection = (p: Promise<unknown>) => p.then(() => { throw new Error("expected a rejection") }, (e: unknown) => e)
+
+test("tier session, store.set rejects → RouterFault with that cause; switchModel not called; next prompt routes (I1)", async () => {
+  const { router, deps, kv, calls } = setup("tier/mid")
+  const full = new Error("store full")
+  const realSet = deps.store.set
+  let failNext = true
+  deps.store.set = async (k, v) => {
+    if (!failNext) return realSet(k, v)
+    failNext = false
+    throw full
+  }
+  const err = await rejection(router.onPrompt(S))
+  expect(err).toBeInstanceOf(RouterFault)
+  expect((err as RouterFault).cause).toBe(full)
+  expect(calls.switchModel).toEqual([])
+  expect(calls.started).toEqual([])
+
+  await router.onPrompt(S) // the session is still on tier/mid, so it is routed again
+  expect(calls.switchModel).toEqual([m("basalt/q#xhigh")])
+  expect(kv.get(KEY)).toEqual({ tier: "mid", current: m("basalt/q#xhigh"), via: "models" })
+  expect(calls.started).toEqual([[S, "basalt"]])
+})
+
+test("tier session, switchModel rejects → RouterFault with that cause; no record afterwards; not started (I1)", async () => {
+  const { router, deps, kv, calls } = setup("tier/mid")
+  const boom = new Error("switch failed")
+  deps.switchModel = async () => { throw boom }
+  const err = await rejection(router.onPrompt(S))
+  expect(err).toBeInstanceOf(RouterFault)
+  expect((err as RouterFault).cause).toBe(boom)
+  expect(calls.set).toHaveLength(1) // the record was written first …
+  expect(kv.has(KEY)).toBe(false) // … and removed again
+  expect(calls.started).toEqual([])
+  expect(router.takeRoutingLine(S)).toBeUndefined()
+})
+
+test("tier session, switchModel and the rollback both reject → RouterFault with the switch error as cause (I1)", async () => {
+  const { router, deps } = setup("tier/mid")
+  const boom = new Error("switch failed")
+  deps.switchModel = async () => { throw boom }
+  deps.store.remove = async () => { throw new Error("remove failed") }
+  const err = await rejection(router.onPrompt(S))
+  expect(err).toBeInstanceOf(RouterFault)
+  expect((err as RouterFault).cause).toBe(boom)
+})
+
+test("recorded session on a real model, store.set rejects → the raw error, not a RouterFault (I1)", async () => {
+  const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
+  const { router, deps, calls } = setup("basalt/q#xhigh", { record })
+  const full = new Error("store full")
+  deps.store.set = async () => { throw full }
+  await expect(router.onPrompt(S)).rejects.toBe(full)
+  expect(calls.switchModel).toEqual([])
+  expect(calls.started).toEqual([])
+})
+
+test("recorded session on a real model, switchModel rejects → raw error; the previous record is restored (I1)", async () => {
+  const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
+  const { router, deps, kv, calls, env } = setup("basalt/q#xhigh", { record })
+  env.providers = { ...allUp(), basalt: p("local", "down") } // forces a move to corridor
+  const boom = new Error("switch failed")
+  deps.switchModel = async () => { throw boom }
+  await expect(router.onPrompt(S)).rejects.toBe(boom)
+  expect(kv.get(KEY)).toEqual(record)
+  expect(calls.started).toEqual([])
+})
+
+test("policy refusal and unknown tier are RouterRefusal with the message unchanged (I1)", async () => {
+  const a = setup("tier/nope")
+  const e1 = await rejection(a.router.onPrompt(S))
+  expect(e1).toBeInstanceOf(RouterRefusal)
+  expect((e1 as Error).message).toBe('unknown tier "nope"')
 
   const b = setup("tier/mid")
-  const e2 = new Error("store full")
-  b.deps.store.set = async () => { throw e2 }
-  await expect(b.router.onPrompt(S)).rejects.toBe(e2)
-  expect(b.calls.started).toEqual([])
+  b.env.providers = { basalt: p("local", "down"), "corridor-inference": p("local", "down") }
+  b.router.setCloud(false)
+  const e2 = await rejection(b.router.onPrompt(S))
+  expect(e2).toBeInstanceOf(RouterRefusal)
+  expect((e2 as Error).message).toStartWith("mid unavailable: ")
+})
+
+test("a refusal of a recorded session on a real model is a RouterRefusal too (I1)", async () => {
+  const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
+  const { router, env } = setup("basalt/q#xhigh", { record })
+  env.providers = { basalt: p("local", "down"), "corridor-inference": p("local", "down") }
+  router.setCloud(false)
+  expect(await rejection(router.onPrompt(S))).toBeInstanceOf(RouterRefusal)
+})
+
+test("tier session, snapshot rejects → RouterFault; recorded session on a real model → raw (I1)", async () => {
+  const a = setup("tier/mid")
+  const down = new Error("board down")
+  a.deps.board.snapshot = async () => { throw down }
+  const e1 = await rejection(a.router.onPrompt(S))
+  expect(e1).toBeInstanceOf(RouterFault)
+  expect((e1 as RouterFault).cause).toBe(down)
+
+  const b = setup("basalt/q#xhigh", { record: { tier: "mid", current: m("basalt/q#xhigh"), via: "models" } })
+  b.deps.board.snapshot = async () => { throw down }
+  await expect(b.router.onPrompt(S)).rejects.toBe(down)
+})
+
+// ---- Task 7 fix round: retryAfterMs (F2) ----
+
+test("429 with retryAfterMs 1 h and a plain message → quota; marked until now + 1 h (F2)", () => {
+  const { router, calls } = setup("tier/mid")
+  const e = retryEvent("openai/sol#medium", { status: 429, message: "Too many requests", retryAfterMs: 3_600_000 })
+  expect(isQuotaError(e.error)).toBe(true)
+  router.onRetry(e)
+  expect(e.decision).toEqual({ retry: false })
+  expect(calls.marked.map(([p, u]) => [p, u])).toEqual([["openai", NOW + 3_600_000]])
+})
+
+test("429 with retryAfterMs 20 s and a plain message → not quota; untouched (F2)", () => {
+  const { router, calls } = setup("tier/mid")
+  const e = retryEvent("openai/sol#medium", { status: 429, message: "Too many requests", retryAfterMs: 20_000 })
+  expect(isQuotaError(e.error)).toBe(false)
+  router.onRetry(e)
+  expect(e.decision).toEqual({ retry: true, delay: 2000 })
+  expect(calls.marked).toEqual([])
+})
+
+const SHARING = "subscription_sharing_usage_limit_exceeded: The ChatGPT user has reached their Subscription Sharing usage limit."
+
+test("the subscription-sharing message without retryAfterMs → marked until now + 15 min (F2)", () => {
+  const { router, calls } = setup("tier/mid")
+  router.onRetry(retryEvent("openai/sol#medium", { status: 429, message: SHARING }))
+  expect(calls.marked.map(([p, u]) => [p, u])).toEqual([["openai", NOW + 15 * 60_000]])
+})
+
+test("the subscription-sharing message with retryAfterMs 2 h → marked until now + 2 h (F2)", () => {
+  const { router, calls } = setup("tier/mid")
+  router.onRetry(retryEvent("openai/sol#medium", { status: 429, message: SHARING, retryAfterMs: 7_200_000 }))
+  expect(calls.marked.map(([p, u]) => [p, u])).toEqual([["openai", NOW + 7_200_000]])
+})
+
+test("retryAfterMs NaN is ignored: not a quota error alone, and the cooldown applies to a quota message (F2)", () => {
+  expect(isQuotaError({ status: 429, message: "Too many requests", retryAfterMs: NaN })).toBe(false)
+  const { router, calls } = setup("tier/mid")
+  router.onRetry(retryEvent("openai/sol#medium", { status: 429, message: SHARING, retryAfterMs: NaN }))
+  expect(calls.marked.map(([p, u]) => [p, u])).toEqual([["openai", NOW + 15 * 60_000]])
 })
 
 test("257 routed sessions → the first session's routing line is gone, the last is present (I2c)", async () => {

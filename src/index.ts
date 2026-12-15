@@ -6,26 +6,17 @@ import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { Model, Plugin, Provider } from "@opencode/plugin"
-import { LimitBoard, type LimitSource, type LocalProbe } from "./board.ts"
+import { describeError, LimitBoard, type LimitSource, type LocalProbe } from "./board.ts"
 import { parseOptions } from "./options.ts"
-import { createRouter, type RetryEvent, type RouterDeps } from "./router.ts"
+import { createRouter, RouterFault, RouterRefusal, type RetryEvent, type RouterDeps } from "./router.ts"
 import { claudeHasLogin, claudeSource } from "./sources/claude.ts"
 import { loadCodexToken, nodeCodexFs } from "./sources/codex-auth.ts"
 import { localProbe } from "./sources/local.ts"
 import { openaiSource } from "./sources/openai.ts"
 import { openRouterSource } from "./sources/openrouter.ts"
 import { formatStatus } from "./status.ts"
-import { isCloud, type ModelRef, type Options } from "./types.ts"
-import {
-  childSessionID,
-  cloudSwitch,
-  isRefusal,
-  providersIn,
-  shortError,
-  TIER_PROVIDER,
-  validateTiers,
-  withRoutingLine,
-} from "./wiring.ts"
+import { isCloud, TIER_PROVIDER, type ModelRef, type Options } from "./types.ts"
+import { childSessionID, cloudSwitch, providersIn, validateTiers, withRoutingLine } from "./wiring.ts"
 
 /** A closed local port: a tier model the router did not resolve fails at once instead of reaching anything. */
 const CLOSED_BASE_URL = "http://127.0.0.1:9/v1"
@@ -63,8 +54,8 @@ export default Plugin.define({
       options = { ...parsed.options, tiers: checked.tiers }
       errors.push(...checked.errors)
     } catch (err) {
-      console.error(LOG, "could not read the model registry:", shortError(err))
-      errors.push(`models not checked against the registry (${shortError(err)})`)
+      console.error(LOG, "could not read the model registry:", describeError(err))
+      errors.push(`models not checked against the registry (${describeError(err)})`)
     }
 
     // 4. Limit sources for the cloud providers in use, a liveness probe per local provider.
@@ -92,21 +83,14 @@ export default Plugin.define({
       openRouterSource({ fetch, key: openRouterKey }),
     ]
     const sources = all.filter((s) => used.has(s.providerID))
-    const probes = await Promise.all([...used].filter((id) => !isCloud(id)).map((id) => probeFor(id)))
-
-    async function probeFor(providerID: string): Promise<LocalProbe> {
-      let baseURL: unknown
-      try {
-        baseURL = (await ctx.provider.get({ providerID })).data.settings?.baseURL
-      } catch (err) {
-        console.error(LOG, `could not read provider ${providerID}:`, shortError(err))
-      }
-      if (typeof baseURL === "string" && baseURL !== "") return localProbe({ fetch, providerID, baseURL })
-      return {
-        providerID,
-        alive: () => Promise.reject(new Error("no settings.baseURL for this provider")),
-      }
+    // The base URL is read at every check, so a provider configured or started later heals without a reload.
+    const baseURLOf = (providerID: string) => async (): Promise<string | undefined> => {
+      const url: unknown = (await ctx.provider.get({ providerID })).data.settings?.baseURL
+      return typeof url === "string" ? url : undefined
     }
+    const probes: LocalProbe[] = [...used]
+      .filter((id) => !isCloud(id))
+      .map((providerID) => localProbe({ fetch, providerID, baseURL: baseURLOf(providerID) }))
 
     // 5. Whether a cloud provider has a login at all.
     const hasLogin = async (providerID: string): Promise<boolean> => {
@@ -141,24 +125,17 @@ export default Plugin.define({
 
     const statusText = async (): Promise<string> => formatStatus(await board.snapshot(router.cloud()), options, errors)
 
-    const onTier = async (sessionID: string): Promise<boolean> => {
-      try {
-        return (await ctx.session.get({ sessionID })).model?.providerID === TIER_PROVIDER
-      } catch {
-        return false
-      }
-    }
-
     // 6. Session hooks.
     await ctx.session.hook("prompt", async (event) => {
       try {
         await router.onPrompt(event.sessionID)
       } catch (err) {
-        if (err instanceof Error && isRefusal(err.message, Object.keys(options.tiers))) throw err
-        const short = shortError(err)
-        console.error(LOG, "routing failed:", short)
+        if (err instanceof RouterRefusal) throw err
         // A tier session must not run unresolved; any other session goes on as it is.
-        if (await onTier(event.sessionID)) throw new Error(`tier router failed: ${short}`)
+        const fault = err instanceof RouterFault
+        const short = describeError(fault ? err.cause : err)
+        console.error(LOG, "routing failed:", short)
+        if (fault) throw new Error(`tier router failed: ${short}`)
       }
     })
     await ctx.session.hook("experimental.idle", (event) => router.onIdle(event.sessionID))
@@ -168,7 +145,7 @@ export default Plugin.define({
         router.onRetry(e)
         if (event.decision.retry && !e.decision.retry) event.decision = { retry: false }
       } catch (err) {
-        console.error(LOG, "retry hook failed:", shortError(err))
+        console.error(LOG, "retry hook failed:", describeError(err))
       }
     })
 
@@ -183,7 +160,7 @@ export default Plugin.define({
         const content = withRoutingLine(event.result.content, line)
         if (content !== undefined) event.result = { ...event.result, content }
       } catch (err) {
-        console.error(LOG, "routing line failed:", shortError(err))
+        console.error(LOG, "routing line failed:", describeError(err))
       }
     })
 
@@ -199,8 +176,8 @@ export default Plugin.define({
           try {
             return { content: await statusText() }
           } catch (err) {
-            console.error(LOG, "status failed:", shortError(err))
-            return { content: `router status failed: ${shortError(err)}` }
+            console.error(LOG, "status failed:", describeError(err))
+            return { content: `router status failed: ${describeError(err)}` }
           }
         },
       })
@@ -219,7 +196,7 @@ export default Plugin.define({
             // resume: false only shows the status; a model turn here would bypass the prompt hook.
             await ctx.session.synthetic({ sessionID, text: head + (await statusText()), description: "tier router status", resume: false })
           } catch (err) {
-            console.error(LOG, "/router failed:", shortError(err))
+            console.error(LOG, "/router failed:", describeError(err))
           }
         },
       })

@@ -1,6 +1,6 @@
 import type { LimitBoard } from "./board.ts"
 import { choose } from "./policy.ts"
-import { formatModel, type ModelRef, type Options } from "./types.ts"
+import { formatModel, TIER_PROVIDER, type ModelRef, type Options } from "./types.ts"
 
 export type SessionView = { id: string; parentID?: string; model: ModelRef }
 export type RouterDeps = {
@@ -10,13 +10,28 @@ export type RouterDeps = {
   board: Pick<LimitBoard, "snapshot" | "markExhausted" | "started" | "finished">
   now: () => number
 }
-export type RetryEvent = { model: ModelRef; error: { type?: string; message?: string; status?: number }; decision: { retry: boolean; delay?: number } }
+export type RetryEvent = { model: ModelRef; error: { type?: string; message?: string; status?: number; retryAfterMs?: number }; decision: { retry: boolean; delay?: number } }
+
+/** The router's own answer, to be shown as is: a policy refusal or `unknown tier "<x>"`. */
+export class RouterRefusal extends Error {
+  override name = "RouterRefusal"
+}
+
+/**
+ * Any other failure while routing a session whose model was on provider `tier`
+ * when the prompt arrived. Such a session must not run unresolved. The original
+ * error is the `cause`.
+ */
+export class RouterFault extends Error {
+  override name = "RouterFault"
+  constructor(cause: unknown) {
+    super("routing a tier session failed", { cause })
+  }
+}
 
 /** What the router stores per tier-managed session under `session/<id>`. */
 type SessionRecord = { tier: string; current: ModelRef; via: "models" | "fallback" }
 
-/** The placeholder provider whose model ids are tier names. */
-const TIER_PROVIDER = "tier"
 /** `rate_limit_exceeded` is a short rate limit, so it is excluded. */
 const QUOTA = /usage[ _]limit|quota|(?<!rate_)limit_exceeded|insufficient_quota/i
 /** Routing lines not taken (primary sessions have no subagent tool result) are dropped oldest first past this. */
@@ -31,10 +46,21 @@ const variantOf = (m: ModelRef): string | undefined => (m.variant === "default" 
 const sameSessionModel = (a: ModelRef, b: ModelRef): boolean =>
   a.providerID === b.providerID && a.id === b.id && variantOf(a) === variantOf(b)
 
-/** A 429 whose type or message names a usage limit or quota; short rate limits are not. */
+/** A stated wait longer than this makes a retry error a quota error. */
+const QUOTA_RETRY_AFTER_MS = 5 * 60_000
+
+/** A finite number greater than 0, else undefined. */
+const positiveMs = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined)
+
+/**
+ * A quota error: a 429 whose type or message names a usage limit or quota
+ * (short rate limits are not), or any error stating a wait (`retryAfterMs`)
+ * longer than 5 minutes.
+ */
 export function isQuotaError(e: RetryEvent["error"]): boolean {
-  if (typeof e !== "object" || e === null || e.status !== 429) return false
-  return QUOTA.test(`${e.type ?? ""} ${e.message ?? ""}`)
+  if (typeof e !== "object" || e === null) return false
+  if ((positiveMs(e.retryAfterMs) ?? 0) > QUOTA_RETRY_AFTER_MS) return true
+  return e.status === 429 && QUOTA.test(`${e.type ?? ""} ${e.message ?? ""}`)
 }
 
 /**
@@ -54,17 +80,33 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     if (lines.size > MAX_LINES) lines.delete(lines.keys().next().value!)
   }
 
+  /**
+   * Errors: `RouterRefusal` for a refusal or an unknown tier; `RouterFault` for
+   * any other failure once the session is known to be on a tier model; anything
+   * else (including a failing `getSession`) propagates unchanged.
+   */
   async function route(sessionID: string): Promise<void> {
     lines.delete(sessionID) // a refused or failed attempt must not leave an earlier turn's line behind
-    const options = getOptions()
     const session = await deps.getSession(sessionID)
+    const onTier = session.model.providerID === TIER_PROVIDER
+    try {
+      await routeSession(sessionID, session)
+    } catch (err) {
+      if (err instanceof RouterRefusal || !onTier) throw err
+      throw new RouterFault(err)
+    }
+  }
+
+  async function routeSession(sessionID: string, session: SessionView): Promise<void> {
+    const options = getOptions()
     const key = keyOf(sessionID)
 
     let tierName: string
     let current: ModelRef | undefined
+    let previous: SessionRecord | undefined // the record to restore if the switch fails
     if (session.model.providerID === TIER_PROVIDER) {
       tierName = session.model.id
-      if (!Object.hasOwn(options.tiers, tierName)) throw new Error(`unknown tier "${tierName}"`)
+      if (!Object.hasOwn(options.tiers, tierName)) throw new RouterRefusal(`unknown tier "${tierName}"`)
     } else {
       const record = await deps.store.get(key)
       if (!isSessionRecord(record)) return
@@ -78,16 +120,26 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       }
       tierName = record.tier
       current = record.via === "models" ? record.current : undefined
+      previous = record
     }
 
     const on = cloudOverride ?? options.cloud
     const snap = await deps.board.snapshot(on)
     const decision = choose(options.tiers[tierName]!, snap, { ...options, cloud: on }, current)
-    if (decision.kind === "refuse") throw new Error(decision.message)
+    if (decision.kind === "refuse") throw new RouterRefusal(decision.message)
 
-    if (!sameSessionModel(decision.model, session.model)) await deps.switchModel(sessionID, decision.model)
+    // The record first: if it cannot be written, the session is still on its tier model and is routed again.
     const next: SessionRecord = { tier: tierName, current: decision.model, via: decision.via }
     await deps.store.set(key, next)
+    if (!sameSessionModel(decision.model, session.model)) {
+      try {
+        await deps.switchModel(sessionID, decision.model)
+      } catch (err) {
+        // Best effort: put back what was there; a failing rollback must not hide the switch error.
+        await (previous ? deps.store.set(key, previous) : deps.store.remove(key)).catch(noop)
+        throw err
+      }
+    }
     deps.board.started(sessionID, decision.model.providerID)
     remember(sessionID, `[router] ${tierName} → ${formatModel(decision.model)} (${decision.reason})`)
   }
@@ -112,7 +164,11 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       }
     },
 
-    /** Vetoes retries of an unresolved tier model and of quota errors; the latter also marks the provider exhausted. */
+    /**
+     * Vetoes retries of an unresolved tier model and of quota errors. A quota
+     * error also marks the provider exhausted for the stated `retryAfterMs`, or
+     * else for `cooldownMinutes`.
+     */
     onRetry(e: RetryEvent): void {
       try {
         if (e.model.providerID === TIER_PROVIDER) {
@@ -121,8 +177,9 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
         }
         if (!isQuotaError(e.error)) return
         veto(e.decision) // first, so a failure below cannot leave the retry enabled
-        const until = deps.now() + getOptions().cooldownMinutes * 60_000
-        deps.board.markExhausted(e.model.providerID, until, `quota error (429) on ${formatModel(e.model)}`)
+        const wait = positiveMs(e.error.retryAfterMs) ?? getOptions().cooldownMinutes * 60_000
+        const status = e.error.status === undefined ? "" : ` (${e.error.status})`
+        deps.board.markExhausted(e.model.providerID, deps.now() + wait, `quota error${status} on ${formatModel(e.model)}`)
       } catch {
         // never throws
       }

@@ -57,7 +57,7 @@ test("a blank line, then one line per tier: the model chosen now and why, or una
   expect(out).toMatch(/^principal: unavailable/m)
   expect(out).toMatch(/^mid → corridor-inference\/q \(/m)
   const [providers, tiers] = out.split("\n\n")
-  expect(providers.split("\n")).toHaveLength(5)
+  expect(providers.split("\n")).toHaveLength(6) // the cloud line, then 5 providers
   expect(tiers.split("\n")).toEqual([
     expect.stringMatching(/^mid /),
     expect.stringMatching(/^senior /),
@@ -78,4 +78,15 @@ test("a refused tier keeps its reasons without repeating the tier name", () => {
   const line = formatStatus(snap, options, []).split("\n").find((l) => l.startsWith("principal:"))!
   expect(line).toMatch(/^principal: unavailable \(.*openai exhausted.*\)$/)
   expect(line).not.toContain("principal unavailable")
+})
+
+test("the first line says whether cloud is on (F5)", () => {
+  expect(formatStatus(snap, options, []).split("\n")[0]).toBe("cloud: on")
+})
+
+test("with cloud off the first line says so and the local providers follow (F5)", () => {
+  const local: Snapshot = { at: AT, cloud: false, providers: { basalt: snap.providers.basalt!, "corridor-inference": snap.providers["corridor-inference"]! } }
+  const lines = formatStatus(local, options, []).split("\n")
+  expect(lines[0]).toBe("cloud: off")
+  expect(lines[1]).toMatch(/^basalt\s+ok/)
 })

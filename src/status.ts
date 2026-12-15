@@ -1,9 +1,10 @@
-import { choose } from "./policy.ts"
+import { choose, formatReset } from "./policy.ts"
 import { formatModel, type Options, type ProviderState, type Snapshot } from "./types.ts"
 
 /**
- * The router's status as plain text, in this order: one line per provider in
- * snapshot order (`name  state  used%  resets <time>  running N  spend $x of $cap today`,
+ * The router's status as plain text, in this order: `cloud: on` or `cloud: off`;
+ * one line per provider in snapshot order
+ * (`name  state  used%  resets <time>  running N  spend $x of $cap today`,
  * each part only when known, plus the detail when the state is not ok); a blank
  * line; one line per tier with the model `choose` picks now (no current model)
  * and why, or why it is unavailable; then `warnings:` with each options error.
@@ -12,9 +13,10 @@ export function formatStatus(snap: Snapshot, opts: Options, errors: string[]): s
   const providers = Object.entries(snap.providers)
   const nameWidth = Math.max(0, ...providers.map(([name]) => name.length))
   const stateWidth = Math.max(0, ...providers.map(([, st]) => st.state.length))
-  const lines = providers.map(([name, st]) =>
-    [name.padEnd(nameWidth), st.state.padEnd(stateWidth), ...providerParts(st, snap.at, opts)].join("  ").trimEnd(),
-  )
+  const lines = [`cloud: ${snap.cloud ? "on" : "off"}`]
+  for (const [name, st] of providers) {
+    lines.push([name.padEnd(nameWidth), st.state.padEnd(stateWidth), ...providerParts(st, snap.at, opts)].join("  ").trimEnd())
+  }
 
   lines.push("")
   for (const tier of Object.values(opts.tiers)) {
@@ -43,17 +45,4 @@ function providerParts(st: ProviderState, at: number, opts: Options): string[] {
   }
   if (st.state !== "ok" && st.detail !== "") parts.push(`(${st.detail})`)
   return parts
-}
-
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-const pad = (n: number) => String(n).padStart(2, "0")
-
-/** Local time: "HH:MM" on the same local day as `at`, else "Ddd HH:MM" (as in the policy's refusal text). */
-function formatReset(ms: number, at: number): string {
-  const d = new Date(ms)
-  const now = new Date(at)
-  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
-  const sameDay =
-    d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
-  return sameDay ? hm : `${WEEKDAYS[d.getDay()]} ${hm}`
 }

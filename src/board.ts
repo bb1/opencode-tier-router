@@ -182,8 +182,8 @@ function isFresh(cell: Cell<SourceReading>, at: number): boolean {
   return true
 }
 
-/** Error class name and a short message, with URLs and bearer tokens removed. */
-function describeError(err: unknown): string {
+/** Error class name and a short message, with URLs and bearer tokens removed. Also used for log lines. */
+export function describeError(err: unknown): string {
   if (!(err instanceof Error)) return "non-Error thrown"
   const name = err.constructor?.name || err.name || "Error"
   const message = (err.message.split("\n")[0] ?? "")
