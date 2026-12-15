@@ -1,0 +1,81 @@
+import { expect, test } from "bun:test"
+import { parseOptions } from "../src/options.ts"
+import { formatStatus } from "../src/status.ts"
+import type { ProviderState, Snapshot } from "../src/types.ts"
+
+const AT = Date.parse("2026-12-15T12:00:00Z")
+const HOUR = 3_600_000
+
+// The Task 2 tiers (test/policy.test.ts), in one options object.
+const { options, errors: parseErrors } = parseOptions({
+  tiers: {
+    mid: { models: ["basalt/q#xhigh", "corridor-inference/q", { model: "claude-agent/sonnet#medium", ceiling: 70 }] },
+    senior: { models: [{ model: "openai/sol#medium", ceiling: 90 }, { model: "claude-agent/opus#high", ceiling: 90 }], fallback: "basalt/q#xhigh" },
+    principal: {
+      models: ["openai/astra#high", "claude-agent/opus#high", { model: "openrouter/openai/astra", overflow: true }],
+      fallback: { model: "basalt/q#xhigh", onlyWhenCloudOff: true },
+    },
+    architect: {
+      models: ["claude-agent/claude-fable-5-2#medium", "openai/astra#high"],
+      fallback: { model: "basalt/q#xhigh", onlyWhenCloudOff: true },
+    },
+  },
+})
+
+const p = (kind: "local" | "cloud", state: ProviderState["state"], extra: Partial<ProviderState> = {}): ProviderState => ({
+  kind, state, hasLogin: true, running: 0, detail: "", ...extra,
+})
+
+// openai exhausted with a known reset, claude full, openrouter at the daily cap, basalt running 2.
+const snap: Snapshot = {
+  at: AT,
+  cloud: true,
+  providers: {
+    basalt: p("local", "ok", { running: 2, detail: "alive" }),
+    "corridor-inference": p("local", "ok", { detail: "alive" }),
+    "claude-agent": p("cloud", "exhausted", { usedPct: 100, resetsAt: AT + 3 * HOUR, detail: "claude 100% used" }),
+    openai: p("cloud", "exhausted", { usedPct: 100, resetsAt: AT + 2 * HOUR, detail: "openai plan limit reached" }),
+    openrouter: p("cloud", "ok", { usedPct: 0, spendTodayUSD: 10, detail: "openrouter $10.00 spent today" }),
+  },
+}
+
+test("the Task 2 tiers parse without errors", () => {
+  expect(parseErrors).toEqual([])
+})
+
+test("one line per provider, with state, use, reset, running sessions and spend", () => {
+  const out = formatStatus(snap, options, [])
+  expect(out).toMatch(/^openai\s+exhausted/m)
+  expect(out).toMatch(/^basalt\s+ok.*running 2/m)
+  expect(out).toMatch(/^openai\s+exhausted\s+100%\s+resets \S+/m)
+  expect(out).toMatch(/^openrouter\s+ok.*spend \$10\.00 of \$10 today/m)
+})
+
+test("a blank line, then one line per tier: the model chosen now and why, or unavailable", () => {
+  const out = formatStatus(snap, options, [])
+  expect(out).toMatch(/^senior → basalt\/q#xhigh \(fallback: /m)
+  expect(out).toMatch(/^principal: unavailable/m)
+  expect(out).toMatch(/^mid → corridor-inference\/q \(/m)
+  const [providers, tiers] = out.split("\n\n")
+  expect(providers.split("\n")).toHaveLength(5)
+  expect(tiers.split("\n")).toEqual([
+    expect.stringMatching(/^mid /),
+    expect.stringMatching(/^senior /),
+    expect.stringMatching(/^principal: /),
+    expect.stringMatching(/^architect: /),
+  ])
+})
+
+test("no warnings section without errors", () => {
+  expect(formatStatus(snap, options, [])).not.toContain("warnings:")
+})
+
+test("options errors are listed last under warnings:", () => {
+  expect(formatStatus(snap, options, ["x"]).endsWith("warnings:\n  x")).toBe(true)
+})
+
+test("a refused tier keeps its reasons without repeating the tier name", () => {
+  const line = formatStatus(snap, options, []).split("\n").find((l) => l.startsWith("principal:"))!
+  expect(line).toMatch(/^principal: unavailable \(.*openai exhausted.*\)$/)
+  expect(line).not.toContain("principal unavailable")
+})
