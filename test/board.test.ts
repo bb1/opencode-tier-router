@@ -1,0 +1,206 @@
+import { expect, test } from "bun:test"
+import { LimitBoard, type LimitSource, type LocalProbe, type SourceReading } from "../src/board.ts"
+
+const T0 = Date.parse("2026-12-15T12:00:00Z")
+const SEC = 1_000
+
+class Clock {
+  t = T0
+  now = () => this.t
+  advance(ms: number) { this.t += ms }
+}
+
+/** A limit source whose answer is settable; counts read() calls. */
+class FakeSource implements LimitSource {
+  calls = 0
+  next: () => Promise<SourceReading>
+  constructor(readonly providerID: string, readonly ttlMs: number, reading: SourceReading = { state: "ok", usedPct: 10, detail: "fine" }) {
+    this.next = async () => reading
+  }
+  answer(r: SourceReading) { this.next = async () => r }
+  async read(_now: number): Promise<SourceReading> {
+    this.calls++
+    return this.next()
+  }
+}
+
+class FakeProbe implements LocalProbe {
+  calls = 0
+  constructor(readonly providerID: string, public isAlive: boolean) {}
+  async alive(): Promise<boolean> {
+    this.calls++
+    return this.isAlive
+  }
+}
+
+function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock } = {}) {
+  const clock = opts.clock ?? new Clock()
+  const loginCalls: string[] = []
+  const b = new LimitBoard({
+    sources: opts.sources ?? [],
+    probes: opts.probes ?? [],
+    hasLogin: async (p) => { loginCalls.push(p); return opts.login ? opts.login(p) : true },
+    now: clock.now,
+  })
+  return { b, clock, loginCalls }
+}
+
+test("caches a source for its ttl: two snapshots 10 s apart call read once; 181 s apart call it twice", async () => {
+  const claude = new FakeSource("claude-agent", 180 * SEC)
+  const { b, clock } = board({ sources: [claude] })
+  const s1 = await b.snapshot(true)
+  clock.advance(10 * SEC)
+  const s2 = await b.snapshot(true)
+  expect(claude.calls).toBe(1)
+  expect(s1.providers["claude-agent"]).toEqual({ kind: "cloud", state: "ok", hasLogin: true, usedPct: 10, running: 0, detail: "fine" })
+  expect(s2.at).toBe(T0 + 10 * SEC)
+  expect(s2.cloud).toBe(true)
+  clock.advance(171 * SEC) // 181 s after the first read
+  await b.snapshot(true)
+  expect(claude.calls).toBe(2)
+})
+
+test('a source that throws yields state "unknown" with the error class in detail, and is retried after 30 s', async () => {
+  const openai = new FakeSource("openai", 180 * SEC)
+  openai.next = async () => { throw new TypeError("fetch failed at https://user:secret@chatgpt.com/backend-api/wham/usage") }
+  const { b, clock } = board({ sources: [openai] })
+  const st = (await b.snapshot(true)).providers["openai"]!
+  expect(st.kind).toBe("cloud")
+  expect(st.state).toBe("unknown")
+  expect(st.hasLogin).toBe(true)
+  expect(st.detail).toStartWith("TypeError")
+  expect(st.detail).not.toContain("secret")
+  expect(st.detail).not.toContain("chatgpt.com")
+  clock.advance(29 * SEC)
+  await b.snapshot(true)
+  expect(openai.calls).toBe(1)
+  openai.answer({ state: "ok", usedPct: 40, detail: "5h 40%" })
+  clock.advance(1 * SEC) // 30 s after the failure
+  const again = (await b.snapshot(true)).providers["openai"]!
+  expect(openai.calls).toBe(2)
+  expect(again.state).toBe("ok")
+  expect(again.usedPct).toBe(40)
+})
+
+test("cloud=false: no cloud source read() is called and no cloud provider appears in providers", async () => {
+  const claude = new FakeSource("claude-agent", 180 * SEC)
+  const openrouter = new FakeSource("openrouter", 60 * SEC)
+  const basalt = new FakeProbe("basalt", true)
+  const { b, loginCalls } = board({ sources: [claude, openrouter], probes: [basalt] })
+  const snap = await b.snapshot(false)
+  expect(snap.cloud).toBe(false)
+  expect(Object.keys(snap.providers)).toEqual(["basalt"])
+  expect(claude.calls).toBe(0)
+  expect(openrouter.calls).toBe(0)
+  expect(loginCalls).toEqual([])
+  expect(basalt.calls).toBe(1)
+})
+
+test("markExhausted overrides an \"ok\" reading until untilMs, then the cached reading shows again", async () => {
+  const claude = new FakeSource("claude-agent", 180 * SEC, { state: "ok", usedPct: 55, detail: "weekly 55%" })
+  const { b, clock } = board({ sources: [claude] })
+  await b.snapshot(true)
+  b.markExhausted("claude-agent", T0 + 60 * SEC, "usage limit reached")
+  const marked = (await b.snapshot(true)).providers["claude-agent"]!
+  expect(marked.state).toBe("exhausted")
+  expect(marked.resetsAt).toBe(T0 + 60 * SEC)
+  expect(marked.detail).toBe("usage limit reached")
+  clock.advance(59 * SEC)
+  expect((await b.snapshot(true)).providers["claude-agent"]!.state).toBe("exhausted")
+  clock.advance(1 * SEC) // now === untilMs: the mark has lapsed
+  const after = (await b.snapshot(true)).providers["claude-agent"]!
+  expect(after).toEqual({ kind: "cloud", state: "ok", hasLogin: true, usedPct: 55, running: 0, detail: "weekly 55%" })
+  expect(claude.calls).toBe(1) // the cached reading, not a fresh one
+})
+
+test('a cached "exhausted" reading whose resetsAt is in the past is re-read at once (Review Focus 2)', async () => {
+  const claude = new FakeSource("claude-agent", 180 * SEC, { state: "exhausted", usedPct: 100, resetsAt: T0 + 60 * SEC, detail: "5h 100%" })
+  const { b, clock } = board({ sources: [claude] })
+  expect((await b.snapshot(true)).providers["claude-agent"]!.state).toBe("exhausted")
+  clock.advance(30 * SEC)
+  await b.snapshot(true)
+  expect(claude.calls).toBe(1) // reset still ahead: cache holds
+  claude.answer({ state: "ok", usedPct: 0, resetsAt: T0 + 5 * 3_600 * SEC, detail: "5h 0%" })
+  clock.advance(31 * SEC) // 61 s: reset has passed, ttl (180 s) has not
+  const st = (await b.snapshot(true)).providers["claude-agent"]!
+  expect(claude.calls).toBe(2)
+  expect(st.state).toBe("ok")
+  expect(st.usedPct).toBe(0)
+})
+
+test('a dead probe yields kind "local", state "down"; alive yields "ok"; probes are cached 30 s', async () => {
+  const basalt = new FakeProbe("basalt", false)
+  const corridor = new FakeProbe("corridor-inference", true)
+  const { b, clock } = board({ probes: [basalt, corridor] })
+  const s1 = await b.snapshot(false)
+  expect(s1.providers["basalt"]).toMatchObject({ kind: "local", state: "down", hasLogin: true, running: 0 })
+  expect(s1.providers["corridor-inference"]).toMatchObject({ kind: "local", state: "ok", hasLogin: true, running: 0 })
+  basalt.isAlive = true
+  clock.advance(29 * SEC)
+  const s2 = await b.snapshot(false)
+  expect(s2.providers["basalt"]!.state).toBe("down")
+  expect(basalt.calls).toBe(1)
+  expect(corridor.calls).toBe(1)
+  clock.advance(1 * SEC)
+  const s3 = await b.snapshot(false)
+  expect(s3.providers["basalt"]!.state).toBe("ok")
+  expect(basalt.calls).toBe(2)
+  expect(corridor.calls).toBe(2)
+})
+
+test('started twice for the same session counts once; started(s, "corridor-inference") after started(s, "basalt") moves the count (Review Focus 4)', async () => {
+  const { b } = board({ probes: [new FakeProbe("basalt", true), new FakeProbe("corridor-inference", true)] })
+  b.started("s1", "basalt")
+  b.started("s1", "basalt")
+  let snap = await b.snapshot(false)
+  expect(snap.providers["basalt"]!.running).toBe(1)
+  expect(snap.providers["corridor-inference"]!.running).toBe(0)
+  b.started("s1", "corridor-inference")
+  snap = await b.snapshot(false)
+  expect(snap.providers["basalt"]!.running).toBe(0)
+  expect(snap.providers["corridor-inference"]!.running).toBe(1)
+})
+
+test("finished for an unknown session is a no-op; running never goes below 0", async () => {
+  const { b } = board({ probes: [new FakeProbe("basalt", true)] })
+  b.finished("never-started")
+  expect((await b.snapshot(false)).providers["basalt"]!.running).toBe(0)
+  b.started("s1", "basalt")
+  b.started("s2", "basalt")
+  b.finished("s1")
+  b.finished("s1")
+  b.finished("never-started")
+  expect((await b.snapshot(false)).providers["basalt"]!.running).toBe(1)
+  b.finished("s2")
+  b.finished("s2")
+  expect((await b.snapshot(false)).providers["basalt"]!.running).toBe(0)
+})
+
+test("hasLogin false is reported on the provider and the source is not read", async () => {
+  const claude = new FakeSource("claude-agent", 180 * SEC)
+  const openai = new FakeSource("openai", 180 * SEC)
+  const { b, loginCalls } = board({ sources: [claude, openai], login: (p) => p !== "openai" })
+  b.started("s1", "openai")
+  const snap = await b.snapshot(true)
+  expect(snap.providers["openai"]).toMatchObject({ kind: "cloud", state: "unknown", hasLogin: false, running: 1 })
+  expect(openai.calls).toBe(0)
+  expect(snap.providers["claude-agent"]!.hasLogin).toBe(true)
+  expect(claude.calls).toBe(1)
+  expect(loginCalls.sort()).toEqual(["claude-agent", "openai"])
+})
+
+test("concurrent snapshot() calls share one in-flight read per source", async () => {
+  const claude = new FakeSource("claude-agent", 180 * SEC)
+  let release!: () => void
+  const gate = new Promise<void>((r) => { release = r })
+  claude.next = async () => { await gate; return { state: "ok", usedPct: 20, detail: "20%" } }
+  const basalt = new FakeProbe("basalt", true)
+  const { b } = board({ sources: [claude], probes: [basalt] })
+  const pending = [b.snapshot(true), b.snapshot(true), b.snapshot(true)]
+  await new Promise((r) => setImmediate(r)) // drain microtasks: every call is now waiting on the gate
+  release()
+  const snaps = await Promise.all(pending)
+  expect(claude.calls).toBe(1)
+  expect(basalt.calls).toBe(1)
+  for (const s of snaps) expect(s.providers["claude-agent"]!.usedPct).toBe(20)
+})

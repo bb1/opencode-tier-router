@@ -1,0 +1,188 @@
+import type { ProviderState, Snapshot } from "./types.ts"
+
+/** What a cloud limit source reports for its provider. */
+export type SourceReading = {
+  state: "ok" | "exhausted" | "unknown"
+  usedPct?: number; scoped?: Record<string, number>; resetsAt?: number; spendTodayUSD?: number
+  detail: string
+}
+/** A cloud provider's usage reader. Its reading is cached for `ttlMs`. */
+export interface LimitSource { readonly providerID: string; readonly ttlMs: number; read(now: number): Promise<SourceReading> }
+/** A local provider's liveness check. Its answer is cached for 30 s. */
+export interface LocalProbe { readonly providerID: string; alive(): Promise<boolean> }
+
+const PROBE_TTL_MS = 30_000
+const ERROR_RETRY_MS = 30_000
+const MAX_ERROR_TEXT = 120
+
+/** A cached value with its read time, expiry and the read currently running, if any. */
+type Cell<T> = { value?: T; readAt: number; expiresAt: number; inflight?: Promise<T> }
+type Probed = { alive: boolean; detail: string }
+type Mark = { untilMs: number; detail: string }
+
+/**
+ * Assembles snapshots of every provider: cloud providers from their limit
+ * sources, local providers from their probes, overlaid with exhaustion marks
+ * and the board's own count of running sessions. Time comes only from `now`.
+ */
+export class LimitBoard {
+  private readonly sources: LimitSource[]
+  private readonly probes: LocalProbe[]
+  private readonly hasLogin: (providerID: string) => Promise<boolean>
+  private readonly now: () => number
+  private readonly readings = new Map<string, Cell<SourceReading>>()
+  private readonly probed = new Map<string, Cell<Probed>>()
+  private readonly marks = new Map<string, Mark>()
+  private readonly sessions = new Map<string, string>() // sessionID → providerID
+
+  constructor(deps: { sources: LimitSource[]; probes: LocalProbe[]; hasLogin: (providerID: string) => Promise<boolean>; now: () => number }) {
+    this.sources = deps.sources
+    this.probes = deps.probes
+    this.hasLogin = deps.hasLogin
+    this.now = deps.now
+  }
+
+  /** With `cloud` false, cloud providers are left out and nothing about them is called. */
+  async snapshot(cloud: boolean): Promise<Snapshot> {
+    const at = this.now()
+    for (const [id, mark] of this.marks) if (at >= mark.untilMs) this.marks.delete(id)
+
+    const ids: string[] = []
+    const pending: Promise<Omit<ProviderState, "running">>[] = []
+    for (const probe of this.probes) {
+      ids.push(probe.providerID)
+      pending.push(this.localState(probe, at))
+    }
+    if (cloud) {
+      for (const source of this.sources) {
+        ids.push(source.providerID)
+        pending.push(this.cloudState(source, at))
+      }
+    }
+    const settled = await Promise.allSettled(pending)
+
+    const running = new Map<string, number>()
+    for (const providerID of this.sessions.values()) running.set(providerID, (running.get(providerID) ?? 0) + 1)
+
+    const providers: Record<string, ProviderState> = {}
+    settled.forEach((result, i) => {
+      const id = ids[i]
+      const local = i < this.probes.length
+      const base: Omit<ProviderState, "running"> = result.status === "fulfilled"
+        ? result.value
+        : { kind: local ? "local" : "cloud", state: local ? "down" : "unknown", hasLogin: local, detail: describeError(result.reason) }
+      providers[id] = { ...base, running: running.get(id) ?? 0 }
+    })
+    return { at, cloud, providers }
+  }
+
+  /** The provider reports "exhausted" with `resetsAt = untilMs` and this detail while `now() < untilMs`. A later mark replaces an earlier one. */
+  markExhausted(providerID: string, untilMs: number, detail: string): void {
+    this.marks.set(providerID, { untilMs, detail })
+  }
+
+  /** Counts the session as running on the provider. Idempotent; a session started on another provider moves there. */
+  started(sessionID: string, providerID: string): void {
+    this.sessions.set(sessionID, providerID)
+  }
+
+  /** The session no longer counts as running. Unknown sessions are ignored. */
+  finished(sessionID: string): void {
+    this.sessions.delete(sessionID)
+  }
+
+  private async localState(probe: LocalProbe, at: number): Promise<Omit<ProviderState, "running">> {
+    const cell = this.cell(this.probed, probe.providerID)
+    const fresh = cell.value !== undefined && at < cell.expiresAt
+    const probed = fresh ? cell.value! : await this.refresh<Probed>(cell, at, async () => {
+      try {
+        const alive = await probe.alive()
+        return [{ alive, detail: alive ? "alive" : "not responding" }, PROBE_TTL_MS]
+      } catch (err) {
+        return [{ alive: false, detail: describeError(err) }, PROBE_TTL_MS]
+      }
+    })
+    if (!probed.alive) return { kind: "local", state: "down", hasLogin: true, detail: probed.detail }
+    return this.withMark(probe.providerID, { kind: "local", state: "ok", hasLogin: true, detail: probed.detail })
+  }
+
+  private async cloudState(source: LimitSource, at: number): Promise<Omit<ProviderState, "running">> {
+    let login: boolean
+    try {
+      login = await this.hasLogin(source.providerID)
+    } catch (err) {
+      return { kind: "cloud", state: "unknown", hasLogin: false, detail: `login check failed: ${describeError(err)}` }
+    }
+    if (!login) return { kind: "cloud", state: "unknown", hasLogin: false, detail: "no login" }
+
+    const cell = this.cell(this.readings, source.providerID)
+    const reading = isFresh(cell, at) ? cell.value! : await this.refresh<SourceReading>(cell, at, async () => {
+      try {
+        return [await source.read(at), source.ttlMs]
+      } catch (err) {
+        return [{ state: "unknown", detail: describeError(err) }, ERROR_RETRY_MS]
+      }
+    })
+    const st: Omit<ProviderState, "running"> = { kind: "cloud", state: reading.state, hasLogin: true, detail: reading.detail }
+    if (reading.usedPct !== undefined) st.usedPct = reading.usedPct
+    if (reading.scoped !== undefined) st.scoped = reading.scoped
+    if (reading.resetsAt !== undefined) st.resetsAt = reading.resetsAt
+    if (reading.spendTodayUSD !== undefined) st.spendTodayUSD = reading.spendTodayUSD
+    return this.withMark(source.providerID, st)
+  }
+
+  /** An active mark overrides state, reset time and detail; usage figures stay. */
+  private withMark(providerID: string, st: Omit<ProviderState, "running">): Omit<ProviderState, "running"> {
+    const mark = this.marks.get(providerID)
+    if (mark === undefined) return st
+    return { ...st, state: "exhausted", resetsAt: mark.untilMs, detail: mark.detail }
+  }
+
+  private cell<T>(cells: Map<string, Cell<T>>, providerID: string): Cell<T> {
+    let cell = cells.get(providerID)
+    if (cell === undefined) {
+      cell = { readAt: 0, expiresAt: 0 }
+      cells.set(providerID, cell)
+    }
+    return cell
+  }
+
+  /** Runs `load` once at a time per cell; concurrent callers share the read in flight. `load` must not reject. */
+  private refresh<T>(cell: Cell<T>, at: number, load: () => Promise<[T, number]>): Promise<T> {
+    if (cell.inflight !== undefined) return cell.inflight
+    const inflight = load().then(([value, ttlMs]) => {
+      cell.value = value
+      cell.readAt = at
+      cell.expiresAt = at + ttlMs
+      cell.inflight = undefined
+      return value
+    })
+    cell.inflight = inflight
+    return inflight
+  }
+}
+
+/**
+ * A cached reading is used until its ttl runs out, except an "exhausted"
+ * reading whose reset has passed since it was read: that is re-read at once.
+ * A reading that was already past its reset when read keeps its ttl, so a
+ * source that reports a stale reset is not read on every snapshot.
+ */
+function isFresh(cell: Cell<SourceReading>, at: number): boolean {
+  const r = cell.value
+  if (r === undefined || at >= cell.expiresAt) return false
+  if (r.state === "exhausted" && r.resetsAt !== undefined && r.resetsAt <= at && r.resetsAt > cell.readAt) return false
+  return true
+}
+
+/** Error class name and a short message, with URLs and bearer tokens removed. */
+function describeError(err: unknown): string {
+  if (!(err instanceof Error)) return "non-Error thrown"
+  const name = err.constructor?.name || err.name || "Error"
+  const message = (err.message.split("\n")[0] ?? "")
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
+    .replace(/\bBearer\s+\S+/gi, "Bearer <redacted>")
+    .trim()
+  const short = message.length > MAX_ERROR_TEXT ? `${message.slice(0, MAX_ERROR_TEXT)}…` : message
+  return short === "" ? name : `${name}: ${short}`
+}
