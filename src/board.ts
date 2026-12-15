@@ -75,9 +75,6 @@ export class LimitBoard {
     }
     const settled = await Promise.allSettled(pending)
 
-    const running = new Map<string, number>()
-    for (const providerID of this.sessions.values()) running.set(providerID, (running.get(providerID) ?? 0) + 1)
-
     const providers: Record<string, ProviderState> = {}
     settled.forEach((result, i) => {
       const id = ids[i]
@@ -85,9 +82,22 @@ export class LimitBoard {
       const base: Omit<ProviderState, "running"> = result.status === "fulfilled"
         ? result.value
         : { kind: local ? "local" : "cloud", state: local ? "down" : "unknown", hasLogin: local, detail: describeError(result.reason) }
-      providers[id] = { ...base, running: running.get(id) ?? 0 }
+      providers[id] = { ...base, running: 0 }
     })
-    return { at, cloud, providers }
+    return this.recount({ at, cloud, providers })
+  }
+
+  /**
+   * A copy of `snap` with the running counts as they are now. Reading a snapshot
+   * takes time; a caller that chooses by running counts and then calls `started`
+   * without awaiting in between sees every session started meanwhile.
+   */
+  recount(snap: Snapshot): Snapshot {
+    const running = new Map<string, number>()
+    for (const providerID of this.sessions.values()) running.set(providerID, (running.get(providerID) ?? 0) + 1)
+    const providers: Record<string, ProviderState> = {}
+    for (const [id, st] of Object.entries(snap.providers)) providers[id] = { ...st, running: running.get(id) ?? 0 }
+    return { ...snap, providers }
   }
 
   /** The provider reports "exhausted" with `resetsAt = untilMs` and this detail while `now() < untilMs`. A later mark replaces an earlier one. */

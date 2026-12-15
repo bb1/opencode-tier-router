@@ -267,3 +267,13 @@ test("providers for which `active` answers false are left out and nothing about 
   inUse.add("corridor-inference") // read on every snapshot, so a change applies at once
   expect(Object.keys((await b.snapshot(true)).providers)).toEqual(["basalt", "corridor-inference", "openai"])
 })
+
+test("running counts are read at call time: recount() overlays the sessions started since the snapshot (live)", async () => {
+  const { b } = board({ probes: [new FakeProbe("basalt", true), new FakeProbe("corridor-inference", true)] })
+  const snap = await b.snapshot(false)
+  b.started("s1", "basalt")
+  const now = b.recount(snap)
+  expect(now.providers.basalt!.running).toBe(1)
+  expect(now.providers["corridor-inference"]!.running).toBe(0)
+  expect(snap.providers.basalt!.running).toBe(0) // the input is not modified
+})

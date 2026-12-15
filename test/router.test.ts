@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { LimitBoard } from "../src/board.ts"
 import { parseModel, parseOptions } from "../src/options.ts"
 import { choose } from "../src/policy.ts"
 import { createRouter, isQuotaError, RouterFault, RouterRefusal, type RetryEvent, type RouterDeps, type SessionView } from "../src/router.ts"
@@ -77,6 +78,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
       markExhausted(providerID, untilMs, detail) { calls.marked.push([providerID, untilMs, detail]) },
       started(sessionID, providerID) { calls.started.push([sessionID, providerID]); counted.set(sessionID, providerID) },
       finished(sessionID) { calls.finished.push(sessionID); counted.delete(sessionID) },
+      recount: (snap) => snap, // running counts come from `providers` in these tests
     },
     now: () => NOW,
   }
@@ -310,7 +312,7 @@ test("isQuotaError: spend_limit_exceeded and the subscription-sharing message ar
   })).toBe(true)
 })
 
-test("switchModel rejects → onPrompt rejects with that error; no record; not started; next prompt still runs (I2a)", async () => {
+test("switchModel rejects → onPrompt rejects with that error; no record; not counted as running; next prompt still runs (I2a)", async () => {
   const { router, deps, kv, calls, running } = setup("tier/mid")
   const boom = new Error("switch failed")
   const real = deps.switchModel
@@ -327,7 +329,7 @@ test("switchModel rejects → onPrompt rejects with that error; no record; not s
   expect((err as RouterFault).cause).toBe(boom)
   await second
   expect(calls.switchModel).toEqual([m("basalt/q#xhigh")]) // only the second prompt's switch
-  expect(calls.started).toEqual([[S, "basalt"]])
+  expect(calls.finished).toEqual([S]) // the failed attempt was counted at choice time, then released
   expect(running("basalt")).toBe(1)
   expect(kv.get(KEY)).toEqual({ tier: "mid", current: m("basalt/q#xhigh"), via: "models" })
 })
@@ -344,7 +346,7 @@ test("getSession rejection propagates by identity, not as a RouterFault: tier-ne
 const rejection = (p: Promise<unknown>) => p.then(() => { throw new Error("expected a rejection") }, (e: unknown) => e)
 
 test("tier session, store.set rejects → RouterFault with that cause; switchModel not called; next prompt routes (I1)", async () => {
-  const { router, deps, kv, calls } = setup("tier/mid")
+  const { router, deps, kv, calls, running } = setup("tier/mid")
   const full = new Error("store full")
   const realSet = deps.store.set
   let failNext = true
@@ -357,16 +359,16 @@ test("tier session, store.set rejects → RouterFault with that cause; switchMod
   expect(err).toBeInstanceOf(RouterFault)
   expect((err as RouterFault).cause).toBe(full)
   expect(calls.switchModel).toEqual([])
-  expect(calls.started).toEqual([])
+  expect(running("basalt")).toBe(0)
 
   await router.onPrompt(S) // the session is still on tier/mid, so it is routed again
   expect(calls.switchModel).toEqual([m("basalt/q#xhigh")])
   expect(kv.get(KEY)).toEqual({ tier: "mid", current: m("basalt/q#xhigh"), via: "models" })
-  expect(calls.started).toEqual([[S, "basalt"]])
+  expect(running("basalt")).toBe(1)
 })
 
-test("tier session, switchModel rejects → RouterFault with that cause; no record afterwards; not started (I1)", async () => {
-  const { router, deps, kv, calls } = setup("tier/mid")
+test("tier session, switchModel rejects → RouterFault with that cause; no record afterwards; not counted as running (I1)", async () => {
+  const { router, deps, kv, calls, running } = setup("tier/mid")
   const boom = new Error("switch failed")
   deps.switchModel = async () => { throw boom }
   const err = await rejection(router.onPrompt(S))
@@ -374,7 +376,7 @@ test("tier session, switchModel rejects → RouterFault with that cause; no reco
   expect((err as RouterFault).cause).toBe(boom)
   expect(calls.set).toHaveLength(1) // the record was written first …
   expect(kv.has(KEY)).toBe(false) // … and removed again
-  expect(calls.started).toEqual([])
+  expect(running("basalt")).toBe(0)
   expect(router.takeRoutingLine(S)).toBeUndefined()
 })
 
@@ -390,23 +392,23 @@ test("tier session, switchModel and the rollback both reject → RouterFault wit
 
 test("recorded session on a real model, store.set rejects → the raw error, not a RouterFault (I1)", async () => {
   const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
-  const { router, deps, calls } = setup("basalt/q#xhigh", { record })
+  const { router, deps, calls, running } = setup("basalt/q#xhigh", { record })
   const full = new Error("store full")
   deps.store.set = async () => { throw full }
   await expect(router.onPrompt(S)).rejects.toBe(full)
   expect(calls.switchModel).toEqual([])
-  expect(calls.started).toEqual([])
+  expect(running("basalt")).toBe(0)
 })
 
 test("recorded session on a real model, switchModel rejects → raw error; the previous record is restored (I1)", async () => {
   const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
-  const { router, deps, kv, calls, env } = setup("basalt/q#xhigh", { record })
+  const { router, deps, kv, env, running } = setup("basalt/q#xhigh", { record })
   env.providers = { ...allUp(), basalt: p("local", "down") } // forces a move to corridor
   const boom = new Error("switch failed")
   deps.switchModel = async () => { throw boom }
   await expect(router.onPrompt(S)).rejects.toBe(boom)
   expect(kv.get(KEY)).toEqual(record)
-  expect(calls.started).toEqual([])
+  expect(running("corridor-inference")).toBe(0)
 })
 
 test("policy refusal and unknown tier are RouterRefusal with the message unchanged (I1)", async () => {
@@ -530,4 +532,44 @@ test("routed, line not taken, then a refused prompt → takeRoutingLine returns 
   router.setCloud(false)
   await expect(router.onPrompt(S)).rejects.toThrow(/^mid unavailable: /)
   expect(router.takeRoutingLine(S)).toBeUndefined()
+})
+
+// ---- Task 8 live findings ----
+
+/** A real LimitBoard over two live local probes that answer after a tick, and sessions on tier/mid. */
+function liveBoard() {
+  const tick = () => new Promise((r) => setTimeout(r, 1))
+  const board = new LimitBoard({
+    sources: [],
+    probes: ["basalt", "corridor-inference"].map((providerID) => ({ providerID, alive: async () => (await tick(), true) })),
+    hasLogin: async () => false,
+    now: () => NOW,
+  })
+  const models = new Map<string, ModelRef>()
+  const kv = new Map<string, unknown>()
+  const deps: RouterDeps = {
+    async getSession(id) { await tick(); return { id, parentID: "parent", model: models.get(id) ?? m("tier/mid") } },
+    async switchModel(id, model) { await tick(); models.set(id, model) },
+    store: { async get(k) { return kv.get(k) }, async set(k, v) { await tick(); kv.set(k, v) }, async remove(k) { kv.delete(k) } },
+    board,
+    now: () => NOW,
+  }
+  return { board, models, deps }
+}
+
+test("two sessions routed at once spread over the local group (live: both went to basalt)", async () => {
+  const { models, deps } = liveBoard()
+  const router = createRouter(() => OPTIONS, deps)
+  await Promise.all([router.onPrompt("a"), router.onPrompt("b")])
+  expect(new Set([models.get("a")!.providerID, models.get("b")!.providerID])).toEqual(new Set(["basalt", "corridor-inference"]))
+  expect(router.takeRoutingLine("a")).toBe("[router] mid → basalt/q#xhigh (basalt 0 running)")
+  expect(router.takeRoutingLine("b")).toBe("[router] mid → corridor-inference/q (corridor-inference 0 running)")
+})
+
+test("a session whose switch fails no longer counts as running (live race fix)", async () => {
+  const { board, deps } = liveBoard()
+  deps.switchModel = async () => { throw new Error("switch failed") }
+  const router = createRouter(() => OPTIONS, deps)
+  await expect(router.onPrompt("a")).rejects.toBeInstanceOf(RouterFault)
+  expect((await board.snapshot(false)).providers.basalt!.running).toBe(0)
 })

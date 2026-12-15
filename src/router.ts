@@ -7,7 +7,7 @@ export type RouterDeps = {
   getSession(id: string): Promise<SessionView>
   switchModel(id: string, model: ModelRef): Promise<void>
   store: { get(key: string): Promise<unknown>; set(key: string, v: unknown): Promise<void>; remove(key: string): Promise<void> }
-  board: Pick<LimitBoard, "snapshot" | "markExhausted" | "started" | "finished">
+  board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "started" | "finished">
   now: () => number
 }
 export type RetryEvent = { model: ModelRef; error: { type?: string; message?: string; status?: number; retryAfterMs?: number }; decision: { retry: boolean; delay?: number } }
@@ -124,23 +124,30 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     }
 
     const on = cloudOverride ?? options.cloud
-    const snap = await deps.board.snapshot(on)
+    // Running counts as of now, and `started` with no await in between: sessions routed at the
+    // same time see each other and spread over a local group.
+    const snap = deps.board.recount(await deps.board.snapshot(on))
     const decision = choose(options.tiers[tierName]!, snap, { ...options, cloud: on }, current)
     if (decision.kind === "refuse") throw new RouterRefusal(decision.message)
-
-    // The record first: if it cannot be written, the session is still on its tier model and is routed again.
-    const next: SessionRecord = { tier: tierName, current: decision.model, via: decision.via }
-    await deps.store.set(key, next)
-    if (!sameSessionModel(decision.model, session.model)) {
-      try {
-        await deps.switchModel(sessionID, decision.model)
-      } catch (err) {
-        // Best effort: put back what was there; a failing rollback must not hide the switch error.
-        await (previous ? deps.store.set(key, previous) : deps.store.remove(key)).catch(noop)
-        throw err
-      }
-    }
     deps.board.started(sessionID, decision.model.providerID)
+
+    try {
+      // The record first: if it cannot be written, the session is still on its tier model and is routed again.
+      const next: SessionRecord = { tier: tierName, current: decision.model, via: decision.via }
+      await deps.store.set(key, next)
+      if (!sameSessionModel(decision.model, session.model)) {
+        try {
+          await deps.switchModel(sessionID, decision.model)
+        } catch (err) {
+          // Best effort: put back what was there; a failing rollback must not hide the switch error.
+          await (previous ? deps.store.set(key, previous) : deps.store.remove(key)).catch(noop)
+          throw err
+        }
+      }
+    } catch (err) {
+      deps.board.finished(sessionID) // this prompt fails, so the session is not running
+      throw err
+    }
     remember(sessionID, `[router] ${tierName} → ${formatModel(decision.model)} (${decision.reason})`)
   }
 
