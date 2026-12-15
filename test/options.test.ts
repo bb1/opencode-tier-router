@@ -78,3 +78,40 @@ test("explicit settings override defaults", () => {
   expect(options.overflow).toEqual({ provider: "openrouter", dailyCapUSD: 2 })
   expect(options.codexHome).toBe("/x")
 })
+
+// ---- final review A1: overflow entries are forced by provider ----
+
+test("A1: a plain string on the overflow provider is an overflow entry", () => {
+  const { options, errors } = parseOptions({ tiers: { principal: { models: ["basalt/q", "openrouter/openai/astra"] } } })
+  expect(errors).toEqual([])
+  expect(options.tiers.principal!.models[1]).toEqual({ model: { providerID: "openrouter", id: "openai/astra" }, ceiling: 100, overflow: true })
+  expect(options.tiers.principal!.models[0]!.overflow).toBe(false)
+})
+
+test("A1: the object form on the overflow provider without the flag (or with false) is an overflow entry, no error", () => {
+  const { options, errors } = parseOptions({
+    tiers: { principal: { models: ["basalt/q", { model: "openrouter/a", ceiling: 80 }, { model: "openrouter/b", overflow: false }] } },
+  })
+  expect(errors).toEqual([])
+  expect(options.tiers.principal!.models.map((e) => e.overflow)).toEqual([false, true, true])
+})
+
+test("A1: overflow: true on another provider is an error naming tier and entry; the entry is skipped", () => {
+  const { options, errors } = parseOptions({ tiers: { principal: { models: ["basalt/q", { model: "openai/sol#high", overflow: true }] } } })
+  expect(errors).toHaveLength(1)
+  expect(errors[0]).toContain('tier "principal"')
+  expect(errors[0]).toContain("models[1]")
+  expect(errors[0]).toContain("openai/sol#high")
+  expect(errors[0]).toContain("entry skipped")
+  expect(options.tiers.principal!.models.map((e) => e.model.providerID)).toEqual(["basalt"])
+})
+
+test("A1: a custom overflow.provider is honoured", () => {
+  const { options, errors } = parseOptions({
+    overflow: { provider: "openai" },
+    tiers: { mid: { models: ["basalt/q", "openai/x", "openrouter/y", { model: "openrouter/z", overflow: true }] } },
+  })
+  expect(errors).toHaveLength(1)
+  expect(errors[0]).toContain("openrouter/z")
+  expect(options.tiers.mid!.models.map((e) => [e.model.providerID, e.overflow])).toEqual([["basalt", false], ["openai", true], ["openrouter", false]])
+})

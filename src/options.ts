@@ -68,7 +68,7 @@ export function parseOptions(raw: unknown): { options: Options; errors: string[]
     return { options, errors }
   }
   for (const [name, value] of Object.entries(raw.tiers)) {
-    const tier = parseTier(name, value, errors)
+    const tier = parseTier(name, value, options.overflow.provider, errors)
     if (tier) options.tiers[name] = tier
   }
   return { options, errors }
@@ -89,7 +89,7 @@ function parseOverflow(raw: unknown, options: Options, errors: string[]): void {
   }
 }
 
-function parseTier(name: string, raw: unknown, errors: string[]): Tier | undefined {
+function parseTier(name: string, raw: unknown, overflowProvider: string, errors: string[]): Tier | undefined {
   const where = `tier "${name}"`
   if (!isRecord(raw)) {
     errors.push(`${where}: must be an object with "models"; tier dropped`)
@@ -98,7 +98,7 @@ function parseTier(name: string, raw: unknown, errors: string[]): Tier | undefin
   const models: Entry[] = []
   if (Array.isArray(raw.models)) {
     raw.models.forEach((value, i) => {
-      const entry = parseEntry(value, `${where}: models[${i}]`, errors)
+      const entry = parseEntry(value, `${where}: models[${i}]`, overflowProvider, errors)
       if (entry) models.push(entry)
     })
   } else if (raw.models !== undefined) {
@@ -114,10 +114,14 @@ function parseTier(name: string, raw: unknown, errors: string[]): Tier | undefin
   return fallback ? { name, models, fallback } : { name, models }
 }
 
-function parseEntry(raw: unknown, where: string, errors: string[]): Entry | undefined {
+/**
+ * Every entry on the overflow provider is an overflow entry, flag or not: money is
+ * never spent uncapped. `overflow: true` on any other provider is an error.
+ */
+function parseEntry(raw: unknown, where: string, overflowProvider: string, errors: string[]): Entry | undefined {
   if (typeof raw === "string") {
     const model = tryParseModel(raw, where, errors)
-    return model && { model, ceiling: 100, overflow: false }
+    return model && { model, ceiling: 100, overflow: model.providerID === overflowProvider }
   }
   if (!isRecord(raw) || typeof raw.model !== "string") {
     errors.push(`${where}: must be a model string or { model, ceiling?, overflow? }; entry skipped`)
@@ -130,9 +134,14 @@ function parseEntry(raw: unknown, where: string, errors: string[]): Entry | unde
     errors.push(`${where}: "ceiling" must be a number from 0 to 100; entry skipped`)
     return undefined
   }
-  const overflow = raw.overflow ?? false
-  if (typeof overflow !== "boolean") {
+  const flag = raw.overflow ?? false
+  if (typeof flag !== "boolean") {
     errors.push(`${where}: "overflow" must be true or false; entry skipped`)
+    return undefined
+  }
+  const overflow = model.providerID === overflowProvider
+  if (flag && !overflow) {
+    errors.push(`${where}: "${formatModel(model)}" has "overflow": true, but only "${overflowProvider}" entries are overflow; entry skipped`)
     return undefined
   }
   return { model, ceiling, overflow }
