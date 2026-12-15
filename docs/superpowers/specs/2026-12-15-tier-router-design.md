@@ -25,7 +25,8 @@ when it is available.
   afford it right now, chosen from live limits.
 - Cloud budget is reserved for the tiers that benefit most from it.
 - With no cloud at all, every tier still works on local models.
-- When cloud is configured but dry, top tiers are not silently downgraded.
+- Each tier can name a local fallback and say when it applies. No tier is
+  ever downgraded without a visible "fallback" line.
 - Every routing decision is visible to the orchestrator.
 - Paid overflow (OpenRouter) keeps the top tiers available under a daily
   spend cap.
@@ -125,26 +126,39 @@ this session".
           { "model": "claude-agent/sonnet#medium", "ceiling": 70 }
         ]
       },
+      "senior": {
+        "models": [
+          { "model": "openai/gpt-6.2-sol#medium", "ceiling": 90 },
+          { "model": "claude-agent/opus#high", "ceiling": 90 }
+        ],
+        "fallback": "basalt/qwen4-35b-a3b#xhigh"
+      },
       "principal": {
-        "degrade": false,
         "models": [
           "openai/gpt-6.3-astra#high",
           "claude-agent/opus#high",
-          { "model": "openrouter/openai/gpt-6.3-astra", "overflow": true },
-          "basalt/qwen4-35b-a3b#xhigh"
-        ]
+          { "model": "openrouter/openai/gpt-6.3-astra", "overflow": true }
+        ],
+        "fallback": { "model": "basalt/qwen4-35b-a3b#xhigh", "onlyWhenCloudOff": true }
       }
     }
   }
 }]
 ```
 
-- A tier is an ordered list of real models. An entry is a model string or an
-  object with `ceiling` (highest used % at which this tier may use that
-  provider; default 100) and `overflow` (paid entry, subject to the cap).
+- `models` is the tier's ordered list of real models. An entry is a model
+  string or an object with `ceiling` (highest used % at which this tier may
+  use that provider; default 100) and `overflow` (paid entry, subject to
+  the cap).
+- `fallback` is one model used only when no entry in `models` is eligible:
+  every cloud entry is exhausted or over its ceiling, or cloud is off. A
+  fallback dispatch always carries a "fallback" routing line. Written as
+  `{ model, onlyWhenCloudOff: true }`, it is used when cloud is off or has
+  no login, and the tier refuses when cloud is configured but dry.
 - A provider is **local** if it has no limit source (basalt, corridor, LM
-  Studio). Every tier must contain at least one local entry; the plugin
-  reports a config error for a tier that has none.
+  Studio). Every tier must have a local model, in `models` or as
+  `fallback`; the plugin reports a config error for a tier that has none.
+  The fallback must be local.
 - Model strings and variants are validated against the model registry at
   load. An unknown entry is dropped with a warning in status.
 
@@ -158,22 +172,21 @@ A pure function `choose(tier, snapshot, options, current?)`.
 2. Consecutive local entries are one group: the live one with the fewest
    running sessions wins.
 3. `current`, if eligible, wins (stickiness).
-4. Local entries placed after cloud entries are the tier's **baseline**.
-   They are used when cloud is off or no cloud entry of the tier has a
-   login. When cloud is configured but every cloud entry is ineligible, a
-   tier with `degrade: true` uses the baseline with a "degraded" routing
-   line, and a tier with `degrade: false` refuses, with reasons and reset
-   times.
-5. Nothing eligible: refuse.
+4. Nothing in `models` eligible: use `fallback` if the tier has one and its
+   condition holds, with a "fallback" routing line that names why (for
+   example `openai 5-hour window full until 14:10, claude weekly 100%`).
+5. Otherwise refuse, with reasons and reset times.
+6. A session running on its fallback is not sticky: at its next prompt it
+   moves back to `models` as soon as an entry is eligible again.
 
 Defaults (my calls, all options):
 
-| Tier | Order | Degrade when cloud is dry |
+| Tier | `models` | `fallback` |
 |---|---|---|
-| junior, mid | local group, then Claude ≤ 70% | n/a (local first) |
-| senior | GPT ≤ 90%, Claude ≤ 90%, local baseline | no: refuse, hint to split for mid |
-| principal, architect | GPT, Claude, OpenRouter overflow, local baseline | no: refuse, goes to the user |
-| orchestrator | Claude ≤ 90%, GPT ≤ 90%, local baseline | yes: the session must keep running |
+| junior, mid | local group, then Claude ≤ 70% | none needed (local first) |
+| senior | GPT ≤ 90%, Claude ≤ 90% | local, whenever cloud has nothing (decided by the user) |
+| principal, architect | GPT, Claude, OpenRouter overflow | local, only when cloud is off; refuse when cloud is dry |
+| orchestrator | Claude ≤ 90%, GPT ≤ 90% | local, whenever cloud has nothing |
 
 Ceilings implement the reserve: cheaper tiers stop taking cloud budget
 first.
@@ -185,7 +198,7 @@ skipped by entries with a ceiling below 100, used in order by the rest.
 
 `"cloud": false`, or no cloud login present, means: no cloud limit source is
 constructed, no cloud endpoint is contacted, and cloud entries are ignored.
-Every tier resolves within its local entries. A `/router cloud off|on`
+Every tier resolves to its local entries or its fallback. A `/router cloud off|on`
 command flips the switch at run time.
 
 ### Limit sources
@@ -308,7 +321,8 @@ across plugin reloads.
 ## Testing
 
 - Policy: unit tests over snapshots: each default tier, stickiness, local
-  group balancing, baseline with cloud off, degrade on and off, unknown
+  group balancing, fallback (always, only-when-cloud-off, absent, return
+  from fallback), unknown
   providers, overflow cap, refusal text.
 - Sources: unit tests against recorded fixtures, including failures and
   missing fields. No live calls in tests.
