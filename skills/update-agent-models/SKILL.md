@@ -36,6 +36,7 @@ Design against these rules; do not infer them from the config.
 | Used % is the fullest of the provider's windows (5-hour, weekly) | A low ceiling also takes the tier off the provider late in the week. |
 | A per-model cap (Claude's Fable cap) blocks only entries of that model | Another model of the same provider is a useful later entry. |
 | `fallback`: one local model, used when nothing in `models` is eligible | The tier keeps working, at local quality. The fallback is announced. |
+| `fallback` is a single model; if its host is down the tier refuses | A second local host goes at the end of `models` instead. It is then an ordinary entry: used without a fallback notice. |
 | `fallback` with `onlyWhenCloudOff: true` | With cloud on and dry the tier **refuses** instead of dropping to local. |
 | Providers with limits: `claude-agent`, `openai`, `openrouter`; all others are local | Keep other cloud providers out of tiers. |
 | Every `openrouter` entry is paid overflow under the daily cap | See the fixed rules. |
@@ -133,8 +134,8 @@ For each tier decide the ordered `models`, each entry's `ceiling`, and the
    (`junior`, `mid`, `orchestrator`) start local or cheap; rare tiers may pay.
 4. **Monotonic capability** — compare tiers by their first cloud entry:
    junior ≤ mid ≤ senior ≤ principal ≤ architect. `orchestrator` ranks
-   between senior and principal. A later entry may score lower than the tier
-   below; say so when it does.
+   between senior and principal. Ties are fine. A later entry may score
+   lower than the tier below; say so when it does.
 5. **Two providers behind every tier that must not stop** — the second
    provider is what covers a dry subscription.
 6. **Ceilings ration a shared provider** — on one provider, ceilings rise with
