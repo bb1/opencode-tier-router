@@ -13,7 +13,8 @@ Paid OpenRouter overflow keeps the top tiers available, under a daily spend cap.
   - When the session's model is `tier/<name>`, the plugin chooses a real model and switches the session to it for that same prompt.
   - When no model is eligible, the plugin refuses with the reasons and reset times. For a subagent, that text reaches the orchestrator as the tool error, and the refused child session, which never ran a turn, is removed.
 - A routed session is sticky. It keeps its model while that model stays eligible.
-  - If you pick another model by hand, the plugin stops managing the session.
+  - This holds also when the client sends the `tier/*` model again with each prompt: the session's own record keeps it on its model.
+  - If you pick another model by hand, the plugin stops managing the session. It logs one line, `[tier-router] released session <id>: model changed by hand (recorded <model>, session on <model>)`. The same happens, with its own reason, when the session's tier is removed from the config.
   - If you pick a `tier/*` model again, the plugin manages it again.
 - Fail-closed: a tier model the plugin did not resolve goes to the closed port and fails at once. Retries for provider `tier` are vetoed.
 
@@ -68,30 +69,36 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
 | Option | Default | Meaning |
 |---|---|---|
 | `cloud` | `true` | `false` runs everything locally. See "Local-only operation" below. |
-| `overflow.provider` | `"openrouter"` | The paid provider. |
+| `overflow.provider` | `"openrouter"` | The paid provider. Every entry on it is an overflow entry. |
 | `overflow.dailyCapUSD` | `10` | Overflow entries are skipped once today's spend reaches this. |
-| `cooldownMinutes` | `15` | How long a provider stays marked exhausted after a quota error. |
-| `codexHome` | `~/.local/share/opencode-tier-router/codex` | Where the plugin's own Codex login lives. |
+| `cooldownMinutes` | `15` | How long a provider stays marked exhausted after a quota error that states no wait. |
+| `codexHome` | `~/.local/share/opencode-tier-router/codex` | Where the plugin's own Codex login lives. It may not be `~/.codex` or `~/.claude` or inside them (symlinks are followed); such a value is a config error and the default is used. |
 | `tiers.<name>.models` | — | The tier's real models, in order of preference. |
 | `tiers.<name>.fallback` | — | One local model, used only when no entry in `models` is eligible. |
 
 - A model is written `provider/id` or `provider/id#variant`.
 - A `models` entry is either a model string or `{ "model", "ceiling", "overflow" }`.
   - `ceiling` (0–100, default 100) is the highest used % of that provider at which this tier may use it.
-  - `overflow: true` marks a paid entry, which is subject to the daily cap.
+  - Every entry whose provider is `overflow.provider` is a paid overflow entry, subject to the daily cap, whether or not it says `overflow: true`. A plain `"openrouter/…"` string is therefore capped too.
+  - `overflow: true` on an entry of any other provider is a config error, and the entry is skipped.
 - A fallback written as `{ "model", "onlyWhenCloudOff": true }` is used only when cloud is off or has no login. When cloud is configured but dry, the tier refuses instead.
+  - A cloud entry that the registry check dropped (see below) still counts as cloud configured. While cloud is on, such a tier refuses and names each dropped entry as `<model> not in the model registry`.
 - A provider is local when it has no limit source. The providers with a limit source are `claude-agent`, `openai` and `openrouter`.
+  - Any other provider counts as local: it is only probed for liveness, has no usage ceiling, and stays in use when cloud is off. **Keep other cloud providers out of tiers.**
 - Every tier needs a local model, in `models` or as `fallback`. The fallback must be local.
-- Before each prompt and each status, every entry is checked against OpenCode's model registry (provider and model id; the variant is not checked).
-  - This is not done at load: during plugin setup, OpenCode 2.5.1's registry lists only its built-in models, not the configured providers.
-  - An unknown entry is dropped.
-  - A tier left without a local model is dropped. Its `tier/*` model stays in the picker and fails with `unknown tier`.
+- Every entry is checked against OpenCode's model registry (provider and model id; the variant is not checked). The check runs when a tier-managed session prompts and for each status, not before every prompt, and is capped at 5 s.
+  - It is not done at load: during plugin setup, OpenCode 2.5.1's registry lists only its built-in models, not the configured providers.
+  - An unknown entry is dropped. A fallback that is used names the dropped entries as its reason, for example `fallback: openai/sol#medium not in the model registry`.
+  - A tier left without a local model is dropped. A session on its `tier/*` model is refused with `<tier> unavailable: its models are not in the model registry right now`. A session already routed by that tier stays on its model.
+  - Until one check has succeeded, no tier is available and no provider is read. A check that fails or times out keeps the previous result.
   - Each drop is listed under `warnings:` in the status.
   - Only the providers of entries that pass are probed or read. A provider that appears later, for example after a login, is used from the next prompt without a reload.
 
 ## Policy
 
 For each prompt in a tier-managed session:
+
+Routing a session reads only the providers its tier names, in `models` and `fallback`. A tier of local models never waits on a cloud usage request.
 
 1. Walk the tier's `models` in order. An entry is eligible when:
    - its provider is alive, has a login and is not marked exhausted;
@@ -102,7 +109,12 @@ For each prompt in a tier-managed session:
 4. If nothing in `models` is eligible, the fallback is used when its condition holds. Its routing line names why, for example `fallback: openai exhausted until 14:10, claude-agent 100% used`.
 5. Otherwise the tier refuses, with the reasons and reset times.
 
-Reactive layer: a quota error vetoes the retry, so the session fails at once with a readable message. A quota error is an HTTP 429 naming a usage limit or quota, or any error whose stated wait before retrying is more than 5 minutes. It marks that provider exhausted for the stated wait, or for `cooldownMinutes` when none is given. Short rate limits keep OpenCode's normal backoff.
+Reactive layer: a quota error vetoes the retry, so the session fails at once with a readable message. A quota error is an HTTP 429 naming a usage limit or quota, or any error whose stated wait before retrying is more than 5 minutes. Short rate limits keep OpenCode's normal backoff.
+
+- A quota error marks that provider exhausted for the stated wait, or for `cooldownMinutes` when none is given, at most 7 days. The status shows the mark with the model that hit the limit, for example `(quota error (429) on openai/sol#medium)`.
+- The provider's usage is read again no later than 30 s after the mark. A reading taken after the mark that says the provider is fine ends the mark at once. A reading that is unknown or exhausted leaves it in place.
+- The retry veto and the marks apply to **every session in this OpenCode server that uses the provider**, not only to tier-managed sessions: the `retry` hook sees them all, and a marked provider is skipped by every tier.
+- A usage request that fails or answers unreadably is retried after 30 s, not after the source's normal cache time.
 
 ## Local-only operation
 
@@ -114,7 +126,7 @@ Reactive layer: a quota error vetoes the retry, so the session fails at once wit
 
 Every tier then resolves to its local entries or its fallback.
 
-`/router cloud off` and `/router cloud on` flip the switch at run time, until the next restart. See "Visibility" for how `/router` answers.
+`/router cloud off` and `/router cloud on` flip the switch at run time, until changed with `/router cloud on|off`. The switch is kept in the plugin's storage, so it survives plugin reloads and restarts; switching back to the configured value removes it. If it cannot be stored, it still applies until the next reload, and a log line says so. See "Visibility" for how `/router` answers.
 
 ## ChatGPT usage
 
@@ -131,13 +143,15 @@ CODEX_HOME=~/.local/share/opencode-tier-router/codex npx @openai/codex login
 
 The Claude usage is read with the Claude Code login in `~/.claude/.credentials.json`. That file is only read, never written or refreshed.
 
+Every request that carries a token or key (Claude usage, ChatGPT usage, Codex token refresh, OpenRouter key) refuses redirects, so a credential is never sent on to another host.
+
 ## Paid overflow
 
-- Only entries marked `overflow` spend money.
+- Only overflow entries spend money: every entry on `overflow.provider`.
 - Today's spend is OpenRouter's own daily usage for the key.
 - The cap is checked when a session is switched to an overflow entry. Sessions already running there may finish above it.
 - **The real hard stop is a credit limit set on the OpenRouter key itself.** Set one; `dailyCapUSD` is a routing rule, not a guarantee.
-- Each overflow routing line shows today's spend against the cap.
+- Each overflow routing line shows today's spend against the cap, for example `[router] principal → openrouter/openai/gpt-6.3-astra (overflow: $3.20 of $10 today)`.
 
 ## Visibility
 
@@ -145,10 +159,13 @@ The Claude usage is read with the Claude Code login in `~/.claude/.credentials.j
   - In OpenCode 2.5.1 subagents run in the background. The tool returns a launch receipt at once, and the routing line is the receipt's first line.
   - The subagent's reply arrives later as a separate background-result message, without a routing line.
   - A follow-up sent to the same child session gets a routing line of its own, for example `(sticky)`.
+- **Primary sessions.** A session without a parent has no subagent result to carry the line. When its route is not sticky (a first route, a change of model, a fallback, an overflow entry, a return from fallback or overflow), the plugin writes a log line: `[tier-router] session <id>: [router] …`. A sticky route logs nothing.
+  - Nothing is posted into the session. In OpenCode 2.5.1 a synthetic message posted from the `prompt` hook reaches the model, but neither the TUI nor `opencode mini` shows it; showing the line would cost a model turn. Use `router_status` or `/router` to see the routing.
 - **Status.** The `router_status` tool and the `/router` command show:
   - whether cloud is on;
   - per provider: state, used %, reset time, running sessions and overflow spend today;
   - per tier: the model it would use now and why;
+  - `managed sessions: N`, the sessions the plugin has routed since it was loaded and still manages;
   - config warnings.
 - **`/router`.** The command:
   1. applies `cloud on` or `cloud off` if given;
