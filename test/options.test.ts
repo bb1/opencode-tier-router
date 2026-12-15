@@ -1,0 +1,80 @@
+import { expect, test } from "bun:test"
+import { parseModel, parseOptions } from "../src/options.ts"
+
+test("parseModel splits provider, id and variant", () => {
+  expect(parseModel("openrouter/openai/gpt-6.3-astra#high")).toEqual({ providerID: "openrouter", id: "openai/gpt-6.3-astra", variant: "high" })
+  expect(parseModel("corridor-inference/qwen4-35b-a3b")).toEqual({ providerID: "corridor-inference", id: "qwen4-35b-a3b" })
+  expect(() => parseModel("nomodel")).toThrow()
+})
+
+test("defaults", () => {
+  const { options, errors } = parseOptions({ tiers: { mid: { models: ["basalt/q#xhigh"] } } })
+  expect(errors).toEqual([])
+  expect(options.cloud).toBe(true)
+  expect(options.overflow).toEqual({ provider: "openrouter", dailyCapUSD: 10 })
+  expect(options.cooldownMinutes).toBe(15)
+  expect(options.codexHome.endsWith("/.local/share/opencode-tier-router/codex")).toBe(true)
+  expect(options.tiers.mid!.models[0]).toEqual({ model: { providerID: "basalt", id: "q", variant: "xhigh" }, ceiling: 100, overflow: false })
+})
+
+test("string and object fallback", () => {
+  const { options } = parseOptions({
+    tiers: {
+      senior: { models: [{ model: "openai/a#medium", ceiling: 90 }], fallback: "basalt/q#xhigh" },
+      principal: { models: ["openai/a#high"], fallback: { model: "basalt/q#xhigh", onlyWhenCloudOff: true } },
+    },
+  })
+  expect(options.tiers.senior!.models[0]!.ceiling).toBe(90)
+  expect(options.tiers.senior!.fallback).toEqual({ model: { providerID: "basalt", id: "q", variant: "xhigh" }, onlyWhenCloudOff: false })
+  expect(options.tiers.principal!.fallback!.onlyWhenCloudOff).toBe(true)
+})
+
+test("a tier without a local model is an error and is dropped", () => {
+  const { options, errors } = parseOptions({ tiers: { senior: { models: ["openai/a"] } } })
+  expect(errors[0]).toContain("senior")
+  expect(options.tiers.senior).toBeUndefined()
+})
+
+test("a cloud fallback is an error", () => {
+  const { errors } = parseOptions({ tiers: { senior: { models: ["basalt/q"], fallback: "openai/a" } } })
+  expect(errors[0]).toContain("fallback")
+})
+
+test("garbage input yields no tiers and an error, never throws", () => {
+  expect(parseOptions(undefined).options.tiers).toEqual({})
+  expect(parseOptions({ tiers: { mid: { models: ["nomodel", 7] } } }).errors.length).toBeGreaterThan(0)
+})
+
+test("each bad entry is one error and is skipped; the rest of the tier survives", () => {
+  const { options, errors } = parseOptions({
+    tiers: { mid: { models: ["basalt/q", { model: "openai/a", ceiling: 150 }, { model: "openai/b", overflow: "yes" }, "corridor-inference/r"] } },
+  })
+  expect(errors.length).toBe(2)
+  expect(options.tiers.mid!.models.map((e) => e.model.providerID)).toEqual(["basalt", "corridor-inference"])
+})
+
+test("a local fallback alone keeps a tier; overflow entries are marked", () => {
+  const { options, errors } = parseOptions({
+    tiers: { principal: { models: [{ model: "openrouter/openai/x", overflow: true }], fallback: "basalt/q" } },
+  })
+  expect(errors).toEqual([])
+  expect(options.tiers.principal!.name).toBe("principal")
+  expect(options.tiers.principal!.models[0]).toEqual({ model: { providerID: "openrouter", id: "openai/x" }, ceiling: 100, overflow: true })
+})
+
+test("bad settings are errors and keep their defaults", () => {
+  const { options, errors } = parseOptions({ cloud: "yes", cooldownMinutes: -1, overflow: { dailyCapUSD: "10" }, codexHome: 3, tiers: {} })
+  expect(errors.length).toBe(4)
+  expect(options.cloud).toBe(true)
+  expect(options.cooldownMinutes).toBe(15)
+  expect(options.overflow.dailyCapUSD).toBe(10)
+  expect(options.codexHome.endsWith("/.local/share/opencode-tier-router/codex")).toBe(true)
+})
+
+test("explicit settings override defaults", () => {
+  const { options } = parseOptions({ cloud: false, cooldownMinutes: 5, overflow: { dailyCapUSD: 2 }, codexHome: "/x", tiers: {} })
+  expect(options.cloud).toBe(false)
+  expect(options.cooldownMinutes).toBe(5)
+  expect(options.overflow).toEqual({ provider: "openrouter", dailyCapUSD: 2 })
+  expect(options.codexHome).toBe("/x")
+})

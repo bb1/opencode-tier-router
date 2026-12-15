@@ -1,0 +1,40 @@
+export type ModelRef = { providerID: string; id: string; variant?: string }
+export type Entry = { model: ModelRef; ceiling: number; overflow: boolean }
+export type Fallback = { model: ModelRef; onlyWhenCloudOff: boolean }
+export type Tier = { name: string; models: Entry[]; fallback?: Fallback }
+export type Options = {
+  cloud: boolean
+  overflow: { provider: string; dailyCapUSD: number }
+  cooldownMinutes: number
+  codexHome: string
+  tiers: Record<string, Tier>
+}
+export type ProviderState = {
+  kind: "local" | "cloud"
+  state: "ok" | "exhausted" | "unknown" | "down" // "down" is local only
+  hasLogin: boolean // always true for local
+  usedPct?: number // 0..100, cloud only
+  scoped?: Record<string, number> // per-model caps, key lower-case, e.g. { fable: 6 }
+  resetsAt?: number
+  spendTodayUSD?: number
+  running: number
+  detail: string
+}
+export type Snapshot = { at: number; cloud: boolean; providers: Record<string, ProviderState> }
+export type Decision =
+  | { kind: "route"; model: ModelRef; via: "models" | "fallback"; reason: string }
+  | { kind: "refuse"; message: string }
+
+/** Providers that have a limit source. Every other provider is local. */
+export const CLOUD_PROVIDERS = ["claude-agent", "openai", "openrouter"] as const
+
+export const isCloud = (providerID: string): boolean =>
+  (CLOUD_PROVIDERS as readonly string[]).includes(providerID)
+
+/** Provider, id and variant all equal. */
+export const sameModel = (a: ModelRef, b: ModelRef): boolean =>
+  a.providerID === b.providerID && a.id === b.id && a.variant === b.variant
+
+/** "provider/id#variant", or "provider/id" without a variant. */
+export const formatModel = (m: ModelRef): string =>
+  m.variant === undefined ? `${m.providerID}/${m.id}` : `${m.providerID}/${m.id}#${m.variant}`
