@@ -147,22 +147,39 @@ Verified on 2026-12-15:
   (used %, reset). Whether it includes the per-app cap is not known. The
   Codex login on this machine expired in 2025.
 
-So the number that binds OpenCode (the app cap) is only known to be visible
-on the ChatGPT usage page. Plan, in order of preference:
+Decided: the user's app cap for OpenCode is 100% of the plan, so plan usage
+is the binding number and `wham/usage` with a Codex login is the source. No
+browser automation.
 
-1. Discover what the usage page calls: open `chatgpt.com/settings/usage` in
-   a Playwright browser with a persistent profile the user logs into once,
-   and record the JSON requests behind the page.
-2. If that data is reachable with a Codex login token, the source is a plain
-   HTTP call with that token and no browser at run time.
-3. Otherwise the source is a small helper that keeps the logged-in profile
-   and fetches the same endpoint from inside the page on a timer. Playwright
-   is then a run-time dependency of this one source, isolated behind the
-   source interface, and the session will need a manual re-login when it
-   expires (status shows this as `gpt: unknown, login needed`).
+Proven live on 2026-12-15 with a fresh Codex login:
+`GET https://chatgpt.com/backend-api/wham/usage`, headers
+`Authorization: Bearer <access_token>` and `chatgpt-account-id`, returns 200
+with:
 
-Always on, whichever path wins: the reactive layer, since a 429 is the only
-signal guaranteed to be true.
+- `plan_type` (currently `plus`)
+- `rate_limit.limit_reached`, `rate_limit.allowed`
+- `rate_limit.primary_window` (5 hours) and `secondary_window` (7 days),
+  each with `used_percent`, `limit_window_seconds`, `reset_at` (epoch s)
+- `additional_rate_limits` (per-model limits; null today, must be handled)
+
+A redacted sample of the response is the test fixture.
+
+Login handling:
+
+- The plugin has its own Codex login at
+  `~/.local/share/opencode-tier-router/codex/auth.json` (mode 600), separate
+  from `~/.codex`, so nothing else shares its refresh token.
+- The access token lasts about 10 days. The plugin refreshes it with the
+  stored refresh token when it nears expiry and writes the file back
+  atomically. A failed refresh leaves the file untouched and reports
+  `gpt: unknown, login needed`; the fix is to run the login again
+  (`CODEX_HOME=<that dir> npx @openai/codex login`), documented in the
+  README.
+- If the app cap is ever lowered below 100%, this source over-reports
+  headroom; the reactive layer still catches the 429.
+
+Always on: the reactive layer, since a 429 is the only signal guaranteed to
+be true.
 
 ### Policy
 
@@ -232,10 +249,9 @@ Each has a fallback, so a negative result changes the build, not the goal.
 2. Failing the tool call from `execute.before` reaches the orchestrator as a
    readable error. Fallback: route to a fail-closed agent that returns the
    refusal text.
-3. The ChatGPT usage page's data, including the per-app cap, can be read as
-   described in "ChatGPT usage source". Fallback if every path fails:
-   reactive only, plus a manual "gpt is exhausted until …" override in
-   `/router`.
+3. (Done, see "ChatGPT usage source".) Remaining: the token refresh call
+   works as the Codex CLI does it. Fallback: no refresh; status asks for a
+   new login every 10 days.
 4. Child-session completion is observable through `ctx.event.subscribe`, for
    the running-dispatch count. Fallback: count dispatches in the last N
    minutes.
