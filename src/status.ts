@@ -7,9 +7,10 @@ import { formatModel, type Options, type ProviderState, type Snapshot } from "./
  * (`name  state  used%  resets <time>  running N  spend $x of $cap today`,
  * each part only when known, plus the detail when the state is not ok); a blank
  * line; one line per tier with the model `choose` picks now (no current model)
- * and why, or why it is unavailable; then `warnings:` with each options error.
+ * and why, or why it is unavailable; a blank line and `managed sessions: N`; then
+ * `warnings:` with each options error.
  */
-export function formatStatus(snap: Snapshot, opts: Options, errors: string[]): string {
+export function formatStatus(snap: Snapshot, opts: Options, errors: string[], managed: number): string {
   const providers = Object.entries(snap.providers)
   const nameWidth = Math.max(0, ...providers.map(([name]) => name.length))
   const stateWidth = Math.max(0, ...providers.map(([, st]) => st.state.length))
@@ -30,6 +31,7 @@ export function formatStatus(snap: Snapshot, opts: Options, errors: string[]): s
     }
   }
 
+  lines.push("", `managed sessions: ${managed}`)
   if (errors.length > 0) lines.push("", "warnings:", ...errors.map((e) => `  ${e}`))
   return lines.join("\n")
 }

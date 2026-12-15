@@ -91,6 +91,7 @@ export function isQuotaError(e: RetryEvent["error"]): boolean {
 export function createRouter(getOptions: () => Options, deps: RouterDeps) {
   const chains = new Map<string, Promise<void>>() // sessionID → tail of its prompt chain
   const lines = new Map<string, string>()
+  const managed = new Set<string>() // sessions routed since load that still hold a record
   let cloudOverride: boolean | undefined
 
   const cloud = (): boolean => cloudOverride ?? getOptions().cloud
@@ -99,6 +100,12 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     lines.delete(sessionID)
     lines.set(sessionID, line)
     if (lines.size > MAX_LINES) lines.delete(lines.keys().next().value!)
+  }
+
+  /** The router stops managing a session: one log line with the recorded and the reported model. */
+  function released(sessionID: string, reason: string, record: SessionRecord, session: SessionView): void {
+    managed.delete(sessionID)
+    deps.log(`${LOG} released session ${sessionID}: ${reason} (recorded ${formatModel(record.current)}, session on ${formatModel(session.model)})`)
   }
 
   /**
@@ -160,6 +167,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       if (!isSessionRecord(record)) return
       if (!sameSessionModel(session.model, record.current)) {
         await deps.store.remove(key) // the user picked a model by hand
+        released(sessionID, "model changed by hand", record, session)
         return
       }
       await deps.registry.refresh()
@@ -168,6 +176,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       if (deps.registry.missing(record.tier)) return
       if (!Object.hasOwn(options.tiers, record.tier)) {
         await deps.store.remove(key) // tier gone from the config: release the session where it is
+        released(sessionID, `tier "${record.tier}" is no longer configured`, record, session)
         return
       }
       tierName = record.tier
@@ -194,6 +203,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
         } catch (err) {
           // Best effort: put back what was there; a failing rollback must not hide the switch error.
           await (previous ? deps.store.set(key, previous) : deps.store.remove(key)).catch(noop)
+          if (!previous) managed.delete(sessionID)
           throw err
         }
       }
@@ -201,6 +211,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       deps.board.finished(sessionID) // this prompt fails, so the session is not running
       throw err
     }
+    managed.add(sessionID)
     remember(sessionID, `[router] ${tierName} → ${formatModel(decision.model)} (${decision.reason})`)
   }
 
@@ -244,6 +255,11 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       } catch {
         // never throws
       }
+    },
+
+    /** Sessions the router holds a record for and has routed since load. */
+    managedCount(): number {
+      return managed.size
     },
 
     takeRoutingLine(sessionID: string): string | undefined {

@@ -885,3 +885,48 @@ test("B3: a failing record read on a tier/* arrival routes afresh", async () => 
   await router.onPrompt(S)
   expect(calls.switchModel).toEqual([m("basalt/q#xhigh")])
 })
+
+// ---- final review A4: a release is logged; managed sessions are counted ----
+
+test("A4: a session whose model was picked by hand is released with one log line naming both models", async () => {
+  const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
+  const { router, calls } = setup("basalt/q#default", { record })
+  await router.onPrompt(S)
+  expect(calls.logs).toEqual([
+    "[tier-router] released session ses_1: model changed by hand (recorded basalt/q#xhigh, session on basalt/q#default)",
+  ])
+})
+
+test("A4: a session whose tier was removed from the config is released with one log line", async () => {
+  const { router, calls, env } = setup("tier/mid")
+  await router.onPrompt(S)
+  env.options = makeOptions({ senior: SENIOR })
+  await router.onPrompt(S)
+  expect(calls.logs).toEqual([
+    '[tier-router] released session ses_1: tier "mid" is no longer configured (recorded basalt/q#xhigh, session on basalt/q#xhigh)',
+  ])
+})
+
+test("A4: managedCount counts sessions routed since load that still hold a record", async () => {
+  const { router, deps, env } = setup("tier/mid")
+  expect(router.managedCount()).toBe(0)
+  await router.onPrompt("a")
+  await router.onPrompt("b")
+  await router.onPrompt("a") // sticky: still one session
+  expect(router.managedCount()).toBe(2)
+  deps.getSession = async (id) => ({ id, model: m("corridor-inference/q") }) // picked by hand
+  await router.onPrompt("a")
+  expect(router.managedCount()).toBe(1)
+  env.providers = { basalt: p("local", "down"), "corridor-inference": p("local", "down") }
+  deps.getSession = async (id) => ({ id, model: m("tier/mid") })
+  router.setCloud(false)
+  await expect(router.onPrompt("c")).rejects.toBeInstanceOf(RouterRefusal) // refused: never managed
+  expect(router.managedCount()).toBe(1)
+})
+
+test("A4: a fresh route whose switch fails is not counted", async () => {
+  const { router, deps } = setup("tier/mid")
+  deps.switchModel = async () => { throw new Error("switch failed") }
+  await expect(router.onPrompt(S)).rejects.toBeInstanceOf(RouterFault)
+  expect(router.managedCount()).toBe(0)
+})

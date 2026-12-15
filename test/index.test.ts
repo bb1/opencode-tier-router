@@ -496,3 +496,16 @@ test("A7: /router cloud off survives a plugin reload over the same storage", asy
   const { content } = await g.added.tool.execute({}, {})
   expect(content).toStartWith("cloud: off\n")
 })
+
+// ---- final review A4 ----
+
+test("A4: status counts managed sessions; a hand-picked release is logged and uncounted", async () => {
+  const sessions: Record<string, Session> = { s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }
+  const f = await load(sessions)
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  expect((await f.added.tool.execute({}, {})).content).toMatch(/^managed sessions: 1$/m)
+  sessions.s1!.model = { providerID: "openai", id: "sol" }
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  expect(logged).toEqual([["[tier-router] released session s1: model changed by hand (recorded basalt/q#xhigh, session on openai/sol)"]])
+  expect((await f.added.tool.execute({}, {})).content).toMatch(/^managed sessions: 0$/m)
+})

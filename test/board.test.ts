@@ -334,7 +334,7 @@ test("A3: the mark's detail names the model that hit the limit, and status shows
   const { b } = board({ sources: [openai] })
   b.markExhausted("openai", T0 + 3_600 * SEC, "quota error (429) on openai/sol#medium")
   const opts = parseOptions({ tiers: { senior: { models: ["openai/sol#medium"], fallback: "basalt/q" } } }).options
-  expect(formatStatus(await b.snapshot(true), opts, [])).toMatch(/^openai\s+exhausted.*\(quota error \(429\) on openai\/sol#medium\)$/m)
+  expect(formatStatus(await b.snapshot(true), opts, [], 0)).toMatch(/^openai\s+exhausted.*\(quota error \(429\) on openai\/sol#medium\)$/m)
 })
 
 // ---- final review A6: a snapshot reads only the providers asked for ----

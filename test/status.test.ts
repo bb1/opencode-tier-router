@@ -44,7 +44,7 @@ test("the Task 2 tiers parse without errors", () => {
 })
 
 test("one line per provider, with state, use, reset, running sessions and spend", () => {
-  const out = formatStatus(snap, options, [])
+  const out = formatStatus(snap, options, [], 0)
   expect(out).toMatch(/^openai\s+exhausted/m)
   expect(out).toMatch(/^basalt\s+ok.*running 2/m)
   expect(out).toMatch(/^openai\s+exhausted\s+100%\s+resets \S+/m)
@@ -52,7 +52,7 @@ test("one line per provider, with state, use, reset, running sessions and spend"
 })
 
 test("a blank line, then one line per tier: the model chosen now and why, or unavailable", () => {
-  const out = formatStatus(snap, options, [])
+  const out = formatStatus(snap, options, [], 0)
   expect(out).toMatch(/^senior → basalt\/q#xhigh \(fallback: /m)
   expect(out).toMatch(/^principal: unavailable/m)
   expect(out).toMatch(/^mid → corridor-inference\/q \(/m)
@@ -67,26 +67,36 @@ test("a blank line, then one line per tier: the model chosen now and why, or una
 })
 
 test("no warnings section without errors", () => {
-  expect(formatStatus(snap, options, [])).not.toContain("warnings:")
+  expect(formatStatus(snap, options, [], 0)).not.toContain("warnings:")
 })
 
 test("options errors are listed last under warnings:", () => {
-  expect(formatStatus(snap, options, ["x"]).endsWith("warnings:\n  x")).toBe(true)
+  expect(formatStatus(snap, options, ["x"], 0).endsWith("warnings:\n  x")).toBe(true)
 })
 
 test("a refused tier keeps its reasons without repeating the tier name", () => {
-  const line = formatStatus(snap, options, []).split("\n").find((l) => l.startsWith("principal:"))!
+  const line = formatStatus(snap, options, [], 0).split("\n").find((l) => l.startsWith("principal:"))!
   expect(line).toMatch(/^principal: unavailable \(.*openai exhausted.*\)$/)
   expect(line).not.toContain("principal unavailable")
 })
 
 test("the first line says whether cloud is on (F5)", () => {
-  expect(formatStatus(snap, options, []).split("\n")[0]).toBe("cloud: on")
+  expect(formatStatus(snap, options, [], 0).split("\n")[0]).toBe("cloud: on")
 })
 
 test("with cloud off the first line says so and the local providers follow (F5)", () => {
   const local: Snapshot = { at: AT, cloud: false, providers: { basalt: snap.providers.basalt!, "corridor-inference": snap.providers["corridor-inference"]! } }
-  const lines = formatStatus(local, options, []).split("\n")
+  const lines = formatStatus(local, options, [], 0).split("\n")
   expect(lines[0]).toBe("cloud: off")
   expect(lines[1]).toMatch(/^basalt\s+ok/)
+})
+
+// ---- final review A4 ----
+
+test("A4: after the tiers, a line `managed sessions: N`; warnings still come last", () => {
+  const out = formatStatus(snap, options, ["x"], 3)
+  const [, tiers, managed] = out.split("\n\n")
+  expect(tiers!.split("\n")).toHaveLength(4)
+  expect(managed).toBe("managed sessions: 3")
+  expect(out.endsWith("managed sessions: 3\n\nwarnings:\n  x")).toBe(true)
 })

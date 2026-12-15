@@ -177,7 +177,7 @@ export default Plugin.define({
 
     const statusText = async (): Promise<string> => {
       await checkRegistry()
-      return formatStatus(await board.snapshot(router.cloud()), options, [...errors, ...registryErrors])
+      return formatStatus(await board.snapshot(router.cloud()), options, [...errors, ...registryErrors], router.managedCount())
     }
 
     // 6. Session hooks.
