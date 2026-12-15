@@ -82,7 +82,7 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
   - Every entry whose provider is `overflow.provider` is a paid overflow entry, subject to the daily cap, whether or not it says `overflow: true`. A plain `"openrouter/…"` string is therefore capped too.
   - `overflow: true` on an entry of any other provider is a config error, and the entry is skipped.
 - A fallback written as `{ "model", "onlyWhenCloudOff": true }` is used only when cloud is off or has no login. When cloud is configured but dry, the tier refuses instead.
-  - A cloud entry that the registry check dropped (see below) still counts as cloud configured. While cloud is on, such a tier refuses and names each dropped entry as `<model> not in the model registry`.
+  - A cloud entry that the registry check dropped (see below) still counts as cloud configured. While cloud is on, such a tier refuses and names each dropped entry as `<model> not in the model registry`; see "Local-only operation" for how to resolve it.
 - A provider is local when it has no limit source. The providers with a limit source are `claude-agent`, `openai` and `openrouter`.
   - Any other provider counts as local: it is only probed for liveness, has no usage ceiling, and stays in use when cloud is off. **Keep other cloud providers out of tiers.**
 - Every tier needs a local model, in `models` or as `fallback`. The fallback must be local.
@@ -112,7 +112,7 @@ Routing a session reads only the providers its tier names, in `models` and `fall
 Reactive layer: a quota error vetoes the retry, so the session fails at once with a readable message. A quota error is an HTTP 429 naming a usage limit or quota, or any error whose stated wait before retrying is more than 5 minutes. Short rate limits keep OpenCode's normal backoff.
 
 - A quota error marks that provider exhausted for the stated wait, or for `cooldownMinutes` when none is given, at most 7 days. The status shows the mark with the model that hit the limit, for example `(quota error (429) on openai/sol#medium)`.
-- The provider's usage is read again no later than 30 s after the mark. A reading taken after the mark that says the provider is fine ends the mark at once. A reading that is unknown or exhausted leaves it in place.
+- The provider's usage is read again no later than 30 s after the mark. A reading that says the provider is fine ends the mark only once the mark has lived `cooldownMinutes`. A source that over-reports headroom therefore cannot end the mark at once and send the next session into the same limit. A mark shorter than that simply runs out. A reading that is unknown or exhausted leaves the mark in place.
 - The retry veto and the marks apply to **every session in this OpenCode server that uses the provider**, not only to tier-managed sessions: the `retry` hook sees them all, and a marked provider is skipped by every tier.
 - A usage request that fails or answers unreadably is retried after 30 s, not after the source's normal cache time.
 
@@ -124,7 +124,10 @@ Reactive layer: a quota error vetoes the retry, so the session fails at once wit
 - no cloud limit source is read;
 - no cloud endpoint is contacted.
 
-Every tier then resolves to its local entries or its fallback.
+Every tier then resolves to its local entries or its fallback, with one exception. With cloud **on**, a tier whose fallback is `onlyWhenCloudOff` and whose cloud entries are all missing from the model registry refuses; it does not fall back. Its cloud entries were configured, so the plugin does not treat the tier as local-only. The refusal names each missing entry and ends with ` — remove or correct the entry, or switch cloud off with /router cloud off`. To resolve it, either:
+
+- correct the entry, or remove it from the tier, until it is listed by `opencode models`;
+- or switch cloud off with `/router cloud off`, and the tier uses its fallback.
 
 `/router cloud off` and `/router cloud on` flip the switch at run time, until changed with `/router cloud on|off`. The switch is kept in the plugin's storage, so it survives plugin reloads and restarts; switching back to the configured value removes it. If it cannot be stored, it still applies until the next reload, and a log line says so. See "Visibility" for how `/router` answers.
 
@@ -152,6 +155,7 @@ Every request that carries a token or key (Claude usage, ChatGPT usage, Codex to
 - The cap is checked when a session is switched to an overflow entry. Sessions already running there may finish above it.
 - **The real hard stop is a credit limit set on the OpenRouter key itself.** Set one; `dailyCapUSD` is a routing rule, not a guarantee.
 - Each overflow routing line shows today's spend against the cap, for example `[router] principal → openrouter/openai/gpt-6.3-astra (overflow: $3.20 of $10 today)`.
+- A primary session shows no routing line of its own (see "Visibility"). A session you start yourself on a tier with an overflow entry therefore gives no notice in the session when it starts spending. Keep primary agents on tiers without overflow entries, and use `/router` to see the current route.
 
 ## Visibility
 
