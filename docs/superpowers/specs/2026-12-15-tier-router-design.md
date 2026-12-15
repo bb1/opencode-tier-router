@@ -1,6 +1,6 @@
 # opencode-tier-router — design
 
-Date: 2026-12-15. Status: awaiting approval. Revision 2 (tier models).
+Date: 2026-12-15. Status: approved and built. Revision 3 (tier models, with build amendments).
 
 ## Intent
 
@@ -255,6 +255,48 @@ Each overflow routing line shows today's spend against the cap.
 - `router_status` tool and `/router` command: per provider state, used %,
   reset time, running sessions, overflow spend today; per tier, which model
   would be chosen now and why; config warnings.
+
+## Amendments made during the build (2026-12-15)
+
+Where this section and the text above disagree, this section is what was
+built. Each item was a recorded ruling.
+
+1. **Eligibility.** A cloud entry is usable when its provider's state is
+   unknown and the entry's ceiling is 100, or when the state is known and
+   usage is below 100% and at or below the ceiling. A known 100% is never
+   usable. Unreadable numbers (NaN) make an entry unusable.
+2. **Paid overflow is temporary.** A session on an overflow entry is not
+   sticky, the same as fallback; it moves back at its next prompt once a
+   subscription entry is eligible.
+3. **OpenRouter spend today** is the `usage_daily` figure the key endpoint
+   reports. Nothing is kept in plugin storage for it.
+4. **Quota errors.** A retry error is a quota error when it has status 429
+   and names a usage limit or quota (an ordinary `rate_limit_exceeded` is
+   excluded), or when it carries a retry-after above 5 minutes. The provider
+   is then exhausted until that retry-after, or for the cooldown when none
+   is given.
+5. **Registry check.** Tier entries are checked against OpenCode's model
+   registry when a tier-managed session is routed and for status, not at
+   load (the registry is incomplete during plugin setup). Provider and model
+   ID are checked; variants are not. The check is capped at 5 s. Until one
+   check has succeeded nothing is routed or read. A tier whose models are
+   missing from the registry is refused for sessions still on `tier/*` and
+   leaves already-routed sessions on their model.
+6. **Cloud off.** Cloud sources are constructed but never read, so
+   `/router cloud on` can enable them. No cloud host is contacted
+   (verified with a connection capture).
+7. **Unresolved tier.** The request fails with the connection error and is
+   not retried. There is no custom message.
+8. **`/router`** posts its result as a normal prompt asking the model to
+   show the status verbatim, which costs one small model turn.
+   `router_status` remains the tool for the model.
+9. **Refused subagent sessions** are removed, but only when the session is
+   a child, on a tier model, unknown to the router, and has no history.
+10. **Order of a route.** The record is written before the model switch and
+    undone if the switch fails, so a storage fault cannot leave a session
+    unmanaged on a real model.
+11. **Requests are bounded.** Every usage request has a 10 s timeout and
+    the local probe 2 s; a stale "exhausted" reading is re-read after 30 s.
 
 ## Config migration (part of this build)
 
