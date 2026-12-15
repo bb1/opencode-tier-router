@@ -7,6 +7,11 @@ export type RouterDeps = {
   getSession(id: string): Promise<SessionView>
   switchModel(id: string, model: ModelRef): Promise<void>
   removeSession(id: string): Promise<void>
+  /**
+   * Whether the session holds any stored message other than `admittedMessageID`, the prompt now
+   * being admitted. Used only before removing a session; a rejection means "do not remove".
+   */
+  hasHistory(id: string, admittedMessageID?: string): Promise<boolean>
   store: { get(key: string): Promise<unknown>; set(key: string, v: unknown): Promise<void>; remove(key: string): Promise<void> }
   board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "started" | "finished">
   now: () => number
@@ -86,7 +91,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
    * any other failure once the session is known to be on a tier model; anything
    * else (including a failing `getSession`) propagates unchanged.
    */
-  async function route(sessionID: string): Promise<void> {
+  async function route(sessionID: string, messageID?: string): Promise<void> {
     lines.delete(sessionID) // a refused or failed attempt must not leave an earlier turn's line behind
     const session = await deps.getSession(sessionID)
     const onTier = session.model.providerID === TIER_PROVIDER
@@ -94,12 +99,27 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       await routeSession(sessionID, session)
     } catch (err) {
       if (err instanceof RouterRefusal) {
-        // A subagent's child refused before its first turn holds nothing; it would only linger in the session list.
-        if (onTier && session.parentID !== undefined) await deps.removeSession(sessionID).catch(noop)
+        if (onTier && session.parentID !== undefined) await removeIfFresh(sessionID, messageID)
         throw err
       }
       if (!onTier) throw err
       throw new RouterFault(err)
+    }
+  }
+
+  /**
+   * A subagent's child refused before its first turn holds nothing and would only linger in the
+   * session list. Removal cannot be undone, so it needs positive proof of freshness: no router
+   * record and no stored message besides the prompt being admitted. Any failure keeps the session.
+   * Never throws.
+   */
+  async function removeIfFresh(sessionID: string, messageID?: string): Promise<void> {
+    try {
+      if ((await deps.store.get(keyOf(sessionID))) !== undefined) return
+      if (await deps.hasHistory(sessionID, messageID)) return
+      await deps.removeSession(sessionID)
+    } catch {
+      // kept
     }
   }
 
@@ -159,8 +179,9 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
 
   return {
     /** Serialised per session: a prompt starts only after the previous one for the same session settled. */
-    onPrompt(sessionID: string): Promise<void> {
-      const run = (chains.get(sessionID) ?? Promise.resolve()).then(() => route(sessionID))
+    /** `messageID` is the prompt being admitted; it is never counted as the session's history. */
+    onPrompt(sessionID: string, messageID?: string): Promise<void> {
+      const run = (chains.get(sessionID) ?? Promise.resolve()).then(() => route(sessionID, messageID))
       const tail = run.then(noop, noop)
       chains.set(sessionID, tail)
       void tail.then(() => {

@@ -48,6 +48,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
     finished: [] as string[],
     marked: [] as [string, number, string][],
     removed: [] as string[],
+    history: [] as [string, string | undefined][],
   }
   const counted = new Map<string, string>() // sessionID → providerID
   const running = (providerID: string) => [...counted.values()].filter((v) => v === providerID).length
@@ -66,6 +67,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
       models.set(id, model)
     },
     async removeSession(id) { calls.removed.push(id) },
+    async hasHistory(id, admitted) { calls.history.push([id, admitted]); return false },
     store: {
       async get(k) { return kv.get(k) },
       async set(k, v) { calls.set.push([k, v]); kv.set(k, v) },
@@ -553,6 +555,7 @@ function liveBoard() {
     async getSession(id) { await tick(); return { id, parentID: "parent", model: models.get(id) ?? m("tier/mid") } },
     async switchModel(id, model) { await tick(); models.set(id, model) },
     async removeSession() {},
+    async hasHistory() { return false },
     store: { async get(k) { return kv.get(k) }, async set(k, v) { await tick(); kv.set(k, v) }, async remove(k) { kv.delete(k) } },
     board,
     now: () => NOW,
@@ -616,4 +619,53 @@ test("a child refused on an unknown tier is removed too; a failing removal does 
   const err = await rejection(router.onPrompt(S))
   expect(err).toBeInstanceOf(RouterRefusal)
   expect((err as Error).message).toBe('unknown tier "nope"')
+})
+
+// ---- Task 8 review I1: removal only with positive proof of freshness ----
+
+function refusedChild(model = "tier/mid", init: { record?: unknown } = {}) {
+  const f = setup(model, init)
+  f.env.providers = DOWN
+  const real = f.deps.getSession
+  f.deps.getSession = async (id) => ({ ...(await real(id)), parentID: "parent" })
+  return f
+}
+
+test("I1: a fresh child (no record, no history) is removed; hasHistory gets the admitted message id", async () => {
+  const { router, calls } = refusedChild()
+  await expect(router.onPrompt(S, "msg_1")).rejects.toBeInstanceOf(RouterRefusal)
+  expect(calls.history).toEqual([[S, "msg_1"]])
+  expect(calls.removed).toEqual([S])
+})
+
+test("I1: a child with history, re-picked to tier/mid and refused, is kept", async () => {
+  const { router, deps, calls } = refusedChild()
+  deps.hasHistory = async () => true
+  const err = await rejection(router.onPrompt(S, "msg_9"))
+  expect(err).toBeInstanceOf(RouterRefusal)
+  expect((err as Error).message).toStartWith("mid unavailable: ")
+  expect(calls.removed).toEqual([])
+})
+
+test("I1: a failing history check keeps the session; the refusal is unchanged", async () => {
+  const { router, deps, calls } = refusedChild()
+  deps.hasHistory = async () => { throw new Error("context unavailable") }
+  const err = await rejection(router.onPrompt(S, "msg_1"))
+  expect((err as Error).message).toStartWith("mid unavailable: ")
+  expect(calls.removed).toEqual([])
+})
+
+test("I1: a child on tier/mid with a stored router record is kept, without even asking for history", async () => {
+  const record = { tier: "mid", current: m("basalt/q#xhigh"), via: "models" }
+  const { router, calls } = refusedChild("tier/mid", { record })
+  await expect(router.onPrompt(S, "msg_1")).rejects.toBeInstanceOf(RouterRefusal)
+  expect(calls.removed).toEqual([])
+  expect(calls.history).toEqual([])
+})
+
+test("I1: a failing record read keeps the session", async () => {
+  const { router, deps, calls } = refusedChild()
+  deps.store.get = async () => { throw new Error("storage down") }
+  await expect(router.onPrompt(S, "msg_1")).rejects.toBeInstanceOf(RouterRefusal)
+  expect(calls.removed).toEqual([])
 })

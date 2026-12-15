@@ -132,6 +132,13 @@ export default Plugin.define({
       async removeSession(sessionID) {
         await ctx.session.remove({ sessionID })
       },
+      // Live on 2.5.1: when a child's first prompt is admitted, its context is empty (the prompt is
+      // stored after the hook); a later prompt sees model-switched, user, assistant and idle messages.
+      // Every stored message counts, bookkeeping included; the admitted one is excluded in case it is stored first.
+      async hasHistory(sessionID, admittedMessageID) {
+        const messages = await ctx.session.context({ sessionID })
+        return messages.some((m) => m.id !== admittedMessageID)
+      },
       store,
       board,
       now: Date.now,
@@ -146,7 +153,7 @@ export default Plugin.define({
     await ctx.session.hook("prompt", async (event) => {
       await checkRegistry() // never throws
       try {
-        await router.onPrompt(event.sessionID)
+        await router.onPrompt(event.sessionID, event.messageID)
       } catch (err) {
         if (err instanceof RouterRefusal) throw err
         // A tier session must not run unresolved; any other session goes on as it is.

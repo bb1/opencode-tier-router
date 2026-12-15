@@ -12,7 +12,8 @@ function fakeContext(opts: {
   const hooks: Record<string, Hook> = {}
   const added: { provider?: any; tool?: any; command?: any } = {}
   const storage = new Map<string, unknown>()
-  const calls = { switchModel: [] as unknown[], synthetic: [] as any[], prompt: [] as any[], sessionGet: 0, providerGet: [] as string[], removed: [] as string[] }
+  const calls = { switchModel: [] as unknown[], synthetic: [] as any[], prompt: [] as any[], sessionGet: 0, providerGet: [] as string[], removed: [] as string[], context: [] as string[], modelList: 0 }
+  const contexts: Record<string, { id: string; type: string }[]> = {} // sessionID → stored messages
   const reg = { dispose: async () => {} }
   const ctx = {
     options: opts.options,
@@ -51,6 +52,7 @@ function fakeContext(opts: {
       synthetic: async (input: any) => void calls.synthetic.push(input),
       prompt: async (input: any) => void calls.prompt.push(input),
       remove: async ({ sessionID }: { sessionID: string }) => void calls.removed.push(sessionID),
+      context: async ({ sessionID }: { sessionID: string }) => (calls.context.push(sessionID), contexts[sessionID] ?? []),
       hook: async (name: string, cb: Hook) => ((hooks[`session.${name}`] = cb), reg),
     },
     tool: {
@@ -59,7 +61,7 @@ function fakeContext(opts: {
     },
     command: { transform: async (cb: (e: any) => void) => (cb({ add: (c: any) => (added.command = c) }), reg) },
   }
-  return { ctx, hooks, added, storage, calls }
+  return { ctx, hooks, added, storage, calls, contexts }
 }
 
 const OPTIONS = {
@@ -346,8 +348,33 @@ test("a cloud provider whose entries are all missing from the registry is neithe
 test("a refused child session is removed through session.remove (live: it lingered)", async () => {
   alive = false
   const { hooks, calls } = await load({ child: { id: "child", parentID: "p", model: { providerID: "tier", id: "mid" } } })
-  await expect(hooks["session.prompt"]!({ sessionID: "child" })).rejects.toThrow(/^mid unavailable: basalt down/)
+  await expect(hooks["session.prompt"]!({ sessionID: "child", messageID: "msg_1" })).rejects.toThrow(/^mid unavailable: basalt down/)
+  expect(calls.context).toEqual(["child"])
   expect(calls.removed).toEqual(["child"])
+})
+
+test("I1: history is read from session.context; the admitted prompt alone is not history", async () => {
+  alive = false
+  const f = await load({ child: { id: "child", parentID: "p", model: { providerID: "tier", id: "mid" } } })
+  f.contexts.child = [{ id: "msg_1", type: "user" }]
+  await expect(f.hooks["session.prompt"]!({ sessionID: "child", messageID: "msg_1" })).rejects.toThrow(/^mid unavailable: /)
+  expect(f.calls.removed).toEqual(["child"])
+})
+
+test("I1: a refused child with stored messages is kept", async () => {
+  alive = false
+  const f = await load({ child: { id: "child", parentID: "p", model: { providerID: "tier", id: "mid" } } })
+  f.contexts.child = [{ id: "msg_0", type: "user" }, { id: "msg_a", type: "assistant" }]
+  await expect(f.hooks["session.prompt"]!({ sessionID: "child", messageID: "msg_1" })).rejects.toThrow(/^mid unavailable: /)
+  expect(f.calls.removed).toEqual([])
+})
+
+test("I1: a refused child whose context cannot be read is kept", async () => {
+  alive = false
+  const f = await load({ child: { id: "child", parentID: "p", model: { providerID: "tier", id: "mid" } } })
+  f.ctx.session.context = async () => { throw new Error("no context") }
+  await expect(f.hooks["session.prompt"]!({ sessionID: "child", messageID: "msg_1" })).rejects.toThrow(/^mid unavailable: /)
+  expect(f.calls.removed).toEqual([])
 })
 
 test("control: the same setup with cloud on does contact the cloud usage endpoint (F6)", async () => {
