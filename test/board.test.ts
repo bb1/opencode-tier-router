@@ -100,12 +100,13 @@ test("markExhausted overrides an \"ok\" reading until untilMs, then the cached r
   const claude = new FakeSource("claude-agent", 180 * SEC, { state: "ok", usedPct: 55, detail: "weekly 55%" })
   const { b, clock } = board({ sources: [claude] })
   await b.snapshot(true)
-  b.markExhausted("claude-agent", T0 + 60 * SEC, "usage limit reached")
+  // Shorter than the 30 s in which a reading older than the mark is re-read (final review A3).
+  b.markExhausted("claude-agent", T0 + 20 * SEC, "usage limit reached")
   const marked = (await b.snapshot(true)).providers["claude-agent"]!
   expect(marked.state).toBe("exhausted")
-  expect(marked.resetsAt).toBe(T0 + 60 * SEC)
+  expect(marked.resetsAt).toBe(T0 + 20 * SEC)
   expect(marked.detail).toBe("usage limit reached")
-  clock.advance(59 * SEC)
+  clock.advance(19 * SEC)
   expect((await b.snapshot(true)).providers["claude-agent"]!.state).toBe("exhausted")
   clock.advance(1 * SEC) // now === untilMs: the mark has lapsed
   const after = (await b.snapshot(true)).providers["claude-agent"]!
@@ -276,4 +277,62 @@ test("running counts are read at call time: recount() overlays the sessions star
   expect(now.providers.basalt!.running).toBe(1)
   expect(now.providers["corridor-inference"]!.running).toBe(0)
   expect(snap.providers.basalt!.running).toBe(0) // the input is not modified
+})
+
+// ---- final review A3: a quota mark ends on a newer "ok" reading ----
+
+test("A3: a mark, then a reading taken after it with state ok → the mark ends and the reading shows", async () => {
+  const claude = new FakeSource("claude-agent", 180 * SEC, { state: "ok", usedPct: 40, detail: "5h 40%" })
+  const { b, clock } = board({ sources: [claude] })
+  await b.snapshot(true) // read at T0
+  clock.advance(5 * SEC)
+  b.markExhausted("claude-agent", T0 + 3_600 * SEC, "quota error (429) on claude-agent/opus#high")
+  clock.advance(1 * SEC)
+  expect((await b.snapshot(true)).providers["claude-agent"]!.state).toBe("exhausted") // cached reading is older than the mark
+  expect(claude.calls).toBe(1)
+  claude.answer({ state: "ok", usedPct: 41, detail: "5h 41%" })
+  clock.advance(29 * SEC) // 30 s after the mark: re-read although the ttl (180 s) has not run out
+  const st = (await b.snapshot(true)).providers["claude-agent"]!
+  expect(claude.calls).toBe(2)
+  expect(st).toEqual({ kind: "cloud", state: "ok", hasLogin: true, usedPct: 41, running: 0, detail: "5h 41%" })
+  clock.advance(1 * SEC)
+  expect((await b.snapshot(true)).providers["claude-agent"]!.state).toBe("ok") // the mark is gone, not just hidden once
+})
+
+test("A3: a newer reading of unknown or exhausted leaves the mark in place", async () => {
+  for (const reading of [{ state: "unknown", detail: "HTTP 500" }, { state: "exhausted", usedPct: 100, detail: "5h 100%" }] as SourceReading[]) {
+    const claude = new FakeSource("claude-agent", 180 * SEC)
+    const { b, clock } = board({ sources: [claude] })
+    b.markExhausted("claude-agent", T0 + 3_600 * SEC, "quota error (429) on claude-agent/opus#high")
+    claude.answer(reading)
+    clock.advance(1 * SEC)
+    const st = (await b.snapshot(true)).providers["claude-agent"]!
+    expect(claude.calls).toBe(1)
+    expect(st.state).toBe("exhausted")
+    expect(st.resetsAt).toBe(T0 + 3_600 * SEC)
+    expect(st.detail).toBe("quota error (429) on claude-agent/opus#high")
+  }
+})
+
+test("A3: a cached reading older than the mark keeps it, and the source is re-read no later than 30 s after the mark", async () => {
+  const openai = new FakeSource("openai", 180 * SEC, { state: "ok", usedPct: 10, detail: "5h 10%" })
+  const { b, clock } = board({ sources: [openai] })
+  await b.snapshot(true)
+  b.markExhausted("openai", T0 + 3_600 * SEC, "quota error (429) on openai/sol#medium") // set at T0, the same time as the read
+  clock.advance(29 * SEC)
+  expect((await b.snapshot(true)).providers["openai"]!.state).toBe("exhausted")
+  expect(openai.calls).toBe(1)
+  clock.advance(1 * SEC)
+  await b.snapshot(true)
+  expect(openai.calls).toBe(2)
+})
+
+test("A3: the mark's detail names the model that hit the limit, and status shows it", async () => {
+  const { formatStatus } = await import("../src/status.ts")
+  const { parseOptions } = await import("../src/options.ts")
+  const openai = new FakeSource("openai", 180 * SEC)
+  const { b } = board({ sources: [openai] })
+  b.markExhausted("openai", T0 + 3_600 * SEC, "quota error (429) on openai/sol#medium")
+  const opts = parseOptions({ tiers: { senior: { models: ["openai/sol#medium"], fallback: "basalt/q" } } }).options
+  expect(formatStatus(await b.snapshot(true), opts, [])).toMatch(/^openai\s+exhausted.*\(quota error \(429\) on openai\/sol#medium\)$/m)
 })

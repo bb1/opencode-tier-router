@@ -18,7 +18,7 @@ const MAX_ERROR_TEXT = 120
 /** A cached value with its read time, expiry and the read currently running, if any. */
 type Cell<T> = { value?: T; readAt: number; expiresAt: number; inflight?: Promise<T> }
 type Probed = { alive: boolean; detail: string }
-type Mark = { untilMs: number; detail: string }
+type Mark = { untilMs: number; detail: string; setAt: number }
 
 /**
  * Assembles snapshots of every provider: cloud providers from their limit
@@ -100,9 +100,14 @@ export class LimitBoard {
     return { ...snap, providers }
   }
 
-  /** The provider reports "exhausted" with `resetsAt = untilMs` and this detail while `now() < untilMs`. A later mark replaces an earlier one. */
+  /**
+   * The provider reports "exhausted" with `resetsAt = untilMs` and this detail while `now() < untilMs`,
+   * or until a usage reading taken after the mark says "ok". A cached reading older than the mark is
+   * re-read no later than 30 s after the mark, so a provider that recovers is noticed. A later mark
+   * replaces an earlier one.
+   */
   markExhausted(providerID: string, untilMs: number, detail: string): void {
-    this.marks.set(providerID, { untilMs, detail })
+    this.marks.set(providerID, { untilMs, detail, setAt: this.now() })
   }
 
   /** Counts the session as running on the provider. Idempotent; a session started on another provider moves there. */
@@ -140,7 +145,9 @@ export class LimitBoard {
     if (!login) return { kind: "cloud", state: "unknown", hasLogin: false, detail: "no login" }
 
     const cell = this.cell(this.readings, source.providerID)
-    const reading = isFresh(cell, at) ? cell.value! : await this.refresh<SourceReading>(cell, at, async () => {
+    const mark = this.marks.get(source.providerID)
+    const fresh = isFresh(cell, at) && !(mark !== undefined && cell.readAt <= mark.setAt && at >= mark.setAt + ERROR_RETRY_MS)
+    const reading = fresh ? cell.value! : await this.refresh<SourceReading>(cell, at, async () => {
       try {
         const reading = await source.read(at)
         return [reading, isStaleExhausted(reading, at) ? Math.min(source.ttlMs, ERROR_RETRY_MS) : source.ttlMs]
@@ -153,6 +160,9 @@ export class LimitBoard {
     if (reading.scoped !== undefined) st.scoped = reading.scoped
     if (reading.resetsAt !== undefined) st.resetsAt = reading.resetsAt
     if (reading.spendTodayUSD !== undefined) st.spendTodayUSD = reading.spendTodayUSD
+    // An "ok" reading taken after the mark was set ends it; the same mark, not a later one.
+    const current = this.marks.get(source.providerID)
+    if (current !== undefined && reading.state === "ok" && cell.readAt > current.setAt) this.marks.delete(source.providerID)
     return this.withMark(source.providerID, at, st)
   }
 

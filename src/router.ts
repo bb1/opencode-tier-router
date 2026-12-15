@@ -59,6 +59,9 @@ const variantOf = (m: ModelRef): string | undefined => (m.variant === "default" 
 const sameSessionModel = (a: ModelRef, b: ModelRef): boolean =>
   a.providerID === b.providerID && a.id === b.id && variantOf(a) === variantOf(b)
 
+/** A quota mark never lasts longer than this. */
+const MAX_MARK_MS = 7 * 24 * 3_600_000
+
 /** A stated wait longer than this makes a retry error a quota error. */
 const QUOTA_RETRY_AFTER_MS = 5 * 60_000
 
@@ -215,7 +218,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     /**
      * Vetoes retries of an unresolved tier model and of quota errors. A quota
      * error also marks the provider exhausted for the stated `retryAfterMs`, or
-     * else for `cooldownMinutes`.
+     * else for `cooldownMinutes`, at most 7 days; the mark names the model.
      */
     onRetry(e: RetryEvent): void {
       try {
@@ -225,7 +228,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
         }
         if (!isQuotaError(e.error)) return
         veto(e.decision) // first, so a failure below cannot leave the retry enabled
-        const wait = positiveMs(e.error.retryAfterMs) ?? getOptions().cooldownMinutes * 60_000
+        const wait = Math.min(positiveMs(e.error.retryAfterMs) ?? getOptions().cooldownMinutes * 60_000, MAX_MARK_MS)
         const status = e.error.status === undefined ? "" : ` (${e.error.status})`
         deps.board.markExhausted(e.model.providerID, deps.now() + wait, `quota error${status} on ${formatModel(e.model)}`)
       } catch {

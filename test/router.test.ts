@@ -746,3 +746,18 @@ test("F3: the registry is refreshed only for a tier session or a session with a 
   await recorded.router.onPrompt(S)
   expect(recorded.calls.refresh).toBe(1)
 })
+
+// ---- final review A3: a quota mark lasts at most 7 days ----
+
+test("A3: retryAfterMs of 30 days → marked for 7 days; the detail names the model", () => {
+  const { router, calls } = setup("tier/mid")
+  router.onRetry(retryEvent("openai/sol#medium", { status: 429, message: SHARING, retryAfterMs: 30 * 24 * 3_600_000 }))
+  expect(calls.marked).toEqual([["openai", NOW + 7 * 24 * 3_600_000, "quota error (429) on openai/sol#medium"]])
+})
+
+test("A3: a cooldown longer than 7 days is capped too", () => {
+  const { router, calls, env } = setup("tier/mid")
+  env.options = { ...OPTIONS, cooldownMinutes: 30 * 24 * 60 }
+  router.onRetry(retryEvent("openai/sol#medium", { status: 429, message: SHARING }))
+  expect(calls.marked.map(([p, u]) => [p, u])).toEqual([["openai", NOW + 7 * 24 * 3_600_000]])
+})
