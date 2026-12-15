@@ -65,7 +65,12 @@ export function openRouterSource(deps: { fetch: Fetch; key: () => Promise<string
       let result: { status: number } | { text: string } | typeof TIMEOUT
       try {
         result = await bounded(timeoutMs, async (signal) => {
-          const res = await deps.fetch(KEY_URL, { method: "GET", headers: { Authorization: `Bearer ${key}` }, signal })
+          const res = await deps.fetch(KEY_URL, {
+            method: "GET",
+            headers: { Authorization: `Bearer ${key}` },
+            redirect: "error", // the key must never follow a redirect to another host
+            signal,
+          })
           if (!res.ok) {
             discard(res)
             return { status: res.status }

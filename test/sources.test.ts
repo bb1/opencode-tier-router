@@ -317,3 +317,19 @@ test("local probe is false when resolving the base URL never settles within the 
   expect(await probe.alive()).toBe(false)
   expect(performance.now() - started).toBeLessThan(1_000)
 })
+
+// ---- final review B1: a request carrying a credential never follows a redirect ----
+
+test("B1: the claude usage request is sent with redirect: \"error\"", async () => {
+  const f = fakeFetch(async () => json(fixture("claude-usage.json")))
+  await claudeSource({ fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: readFileOf({ [CREDS_PATH]: creds(NOW + 3_600_000) }) }).read(NOW)
+  expect(f.calls).toHaveLength(1)
+  expect(f.calls[0]!.init?.redirect).toBe("error")
+})
+
+test("B1: the openrouter key request is sent with redirect: \"error\"", async () => {
+  const f = fakeFetch(async () => json(fixture("openrouter-key.json")))
+  await openRouterSource({ fetch: f.fetch, key: async () => OR_KEY }).read(NOW)
+  expect(f.calls).toHaveLength(1)
+  expect(f.calls[0]!.init?.redirect).toBe("error")
+})

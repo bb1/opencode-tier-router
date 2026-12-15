@@ -86,6 +86,7 @@ export function claudeSource(deps: { fetch: Fetch; credentialsPath: string; read
           const res = await deps.fetch(USAGE_URL, {
             method: "GET",
             headers: { Authorization: `Bearer ${creds.accessToken}`, "User-Agent": USER_AGENT, Accept: "application/json" },
+            redirect: "error", // the token must never follow a redirect to another host
             signal,
           })
           if (!res.ok) {

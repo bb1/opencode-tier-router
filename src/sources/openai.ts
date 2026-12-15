@@ -88,6 +88,7 @@ export function openaiSource(deps: { fetch: Fetch; token: () => Promise<CodexTok
               Accept: "application/json",
               "User-Agent": USER_AGENT,
             },
+            redirect: "error", // the token must never follow a redirect to another host
             signal,
           })
           if (!res.ok) {

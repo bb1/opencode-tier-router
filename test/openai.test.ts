@@ -342,3 +342,20 @@ test("source timeout: unknown, detail timeout", async () => {
   expect(r).toEqual({ state: "unknown", detail: "timeout" })
   expect(f.calls[0].init?.signal).toBeInstanceOf(AbortSignal)
 })
+
+// ---- final review B1: a request carrying a credential never follows a redirect ----
+
+test("B1: the token refresh request is sent with redirect: \"error\"", async () => {
+  const { load, calls } = setup(jwt(NOW + 2 * HOUR), async () => json({ access_token: jwt(NOW + 240 * HOUR, "new") }))
+  await load()
+  expect(calls).toHaveLength(1)
+  expect(calls[0].url).toBe(TOKEN_URL)
+  expect(calls[0].init?.redirect).toBe("error")
+})
+
+test("B1: the ChatGPT usage request is sent with redirect: \"error\"", async () => {
+  const f = fakeFetch(async () => json(fixture("wham-usage-plus.json")))
+  await openaiSource({ fetch: f.fetch, token: async () => TOKEN }).read(NOW)
+  expect(f.calls).toHaveLength(1)
+  expect(f.calls[0].init?.redirect).toBe("error")
+})

@@ -90,6 +90,7 @@ async function requestRefresh(fetchFn: Fetch, refreshToken: string, timeoutMs: n
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ grant_type: "refresh_token", client_id: CLIENT_ID, refresh_token: refreshToken }),
+        redirect: "error", // the refresh token must never follow a redirect to another host
         signal,
       })
       if (res.status !== 200) {
