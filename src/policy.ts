@@ -19,7 +19,8 @@ const skip = (cause: string): Verdict => ({ ok: false, cause })
 /**
  * Picks the model that serves `tier` now. Pure: the only time input is `snap.at`.
  * 1. eligibility per entry (see `judge`);
- * 2. `current`, if it is an eligible entry of `models`, wins ("sticky");
+ * 2. `current`, if it is an eligible, non-overflow entry of `models`, wins ("sticky");
+ *    a session on its fallback or on a paid overflow entry is not sticky;
  * 3. else walk `models` in order; consecutive local entries form one group, in which
  *    the eligible entry with the fewest running sessions wins (earliest on ties);
  * 4. else the tier's local fallback, when its provider is ok and its condition holds;
@@ -31,7 +32,7 @@ export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: Mode
 
   if (current) {
     const i = tier.models.findIndex((e) => sameModel(e.model, current))
-    if (i >= 0 && verdicts[i].ok) return route(i, "sticky")
+    if (i >= 0 && verdicts[i].ok && !tier.models[i].overflow) return route(i, "sticky")
   }
 
   const local = (i: number) => !isCloud(tier.models[i].model.providerID)
@@ -90,41 +91,53 @@ function judge(entry: Entry, snap: Snapshot, opts: Options): Verdict {
   if (!st) return skip("no data")
   if (!st.hasLogin) return skip("no login")
 
+  // Every limit check is written as "skip unless <condition holds>", so a NaN fails closed.
   let note: string
   if (st.state === "unknown") {
-    if (entry.ceiling < 100) return skip(`usage unknown, ceiling ${entry.ceiling}%`)
+    if (!(entry.ceiling >= 100)) return skip(`usage unknown, ceiling ${entry.ceiling}%`)
     note = `${providerID} usage unknown`
   } else if (st.state === "ok") {
     const usage = effectiveUsage(entry.model, st)
-    const pct = Math.round(usage.pct)
-    const what = usage.scope === undefined ? `${pct}% used` : `${usage.scope} weekly cap ${pct}%`
-    // A scoped cap's reset is not `resetsAt` (that belongs to the highest unscoped window).
-    const known = usage.scope === undefined
-    if (usage.pct >= 100) return skip(`${what}${known ? resetSuffix(st, snap.at, " until") : ""}`)
-    if (usage.pct > entry.ceiling) {
-      return skip(`${what} > ceiling ${entry.ceiling}%${known ? resetSuffix(st, snap.at, ", resets") : ""}`)
-    }
-    note = `${providerID} ${what}`
+    if (!(usage.pct < 100 && usage.pct <= entry.ceiling)) return skip(usageCause(usage, entry.ceiling, st, snap.at))
+    note = `${providerID} ${usageText(usage)}`
   } else {
     return skip(`${st.state}${resetSuffix(st, snap.at, " until")}`) // "exhausted" (or a misreported "down")
   }
 
   if (entry.overflow) {
     const cap = opts.overflow.dailyCapUSD
-    if (st.spendTodayUSD === undefined) return skip("spend today unknown, overflow needs it")
-    if (st.spendTodayUSD >= cap) return skip(`daily overflow cap $${cap} reached`)
-    note = `${providerID} overflow, $${st.spendTodayUSD.toFixed(2)} of $${cap} today`
+    const spend = st.spendTodayUSD
+    if (spend === undefined) return skip("spend today unknown, overflow needs it")
+    if (!(spend < cap)) return skip(Number.isNaN(spend) ? "spend today unreadable" : `daily overflow cap $${cap} reached`)
+    note = `${providerID} overflow, $${spend.toFixed(2)} of $${cap} today`
   }
   return pass(note)
 }
 
-function effectiveUsage(model: ModelRef, st: ProviderState): { pct: number; scope?: string } {
+type Usage = { pct: number; scope?: string }
+
+/** Max of `usedPct` (missing = 0) and the matching scoped caps. A NaN anywhere wins. */
+function effectiveUsage(model: ModelRef, st: ProviderState): Usage {
   const id = model.id.toLowerCase()
-  let best: { pct: number; scope?: string } = { pct: st.usedPct ?? 0 }
+  let best: Usage = { pct: st.usedPct ?? 0 }
   for (const [key, pct] of Object.entries(st.scoped ?? {})) {
-    if (key !== "" && id.includes(key) && pct > best.pct) best = { pct, scope: key }
+    if (Number.isNaN(best.pct)) break
+    if (key !== "" && id.includes(key) && (Number.isNaN(pct) || pct > best.pct)) best = { pct, scope: key }
   }
   return best
+}
+
+const usageText = (u: Usage): string => {
+  const pct = Number.isNaN(u.pct) ? "unreadable" : `${Math.round(u.pct)}%`
+  return u.scope === undefined ? `${pct} used` : `${u.scope} weekly cap ${pct}`
+}
+
+/** Why a known usage reading is not eligible. A scoped cap's reset is not `resetsAt`, so it gets none. */
+function usageCause(u: Usage, ceiling: number, st: ProviderState, at: number): string {
+  if (Number.isNaN(u.pct)) return usageText(u)
+  const reset = (lead: string) => (u.scope === undefined ? resetSuffix(st, at, lead) : "")
+  if (u.pct >= 100) return `${usageText(u)}${reset(" until")}`
+  return `${usageText(u)} > ceiling ${ceiling}%${reset(", resets")}`
 }
 
 /** Why the fallback cannot be used, or undefined when it can (or there is none). */

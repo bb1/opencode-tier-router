@@ -68,6 +68,8 @@ test("mid, both locals down, cloud off → refuse starting \"mid unavailable: \"
   const msg = expectRefuse(choose(mid, s, opts))
   expect(msg.startsWith("mid unavailable: ")).toBe(true)
   expect(msg).toContain("claude-agent cloud off")
+  expect(msg).toContain("basalt down")
+  expect(msg).toContain("corridor-inference down")
 })
 
 test("senior, openai 50% → openai/sol#medium", () => {
@@ -152,4 +154,32 @@ test("architect, claude usedPct 9, scoped { fable: 100 }, openai ok → openai/a
 test("senior, openai exhausted + claude exhausted, basalt down → refuse naming basalt", () => {
   const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "exhausted"), basalt: p("local", "down") })
   expect(expectRefuse(choose(senior, s, opts))).toContain("basalt")
+})
+
+// Review fixes: garbage numbers fail closed (F1); overflow is not sticky (F2).
+
+test("a cloud provider with usedPct NaN (known state) is not eligible", () => {
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: NaN }), "claude-agent": p("cloud", "ok", { usedPct: 20 }), basalt: p("local", "ok") })
+  expectRoute(choose(senior, s, opts), "claude-agent/opus#high")
+})
+
+test("a matching scoped cap of NaN makes the entry not eligible", () => {
+  const s = snap(true, { "claude-agent": p("cloud", "ok", { usedPct: 9, scoped: { fable: NaN } }), openai: p("cloud", "ok", { usedPct: 30 }), basalt: p("local", "ok") })
+  expectRoute(choose(architect, s, opts), "openai/astra#high")
+})
+
+test("an overflow provider with spendTodayUSD NaN is not eligible", () => {
+  const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "exhausted"), openrouter: p("cloud", "ok", { usedPct: 0, spendTodayUSD: NaN }), basalt: p("local", "ok") })
+  expect(expectRefuse(choose(principal, s, opts))).toContain("openrouter")
+})
+
+test("an overflow provider with unknown spend is not eligible", () => {
+  const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "exhausted"), openrouter: p("cloud", "ok", { usedPct: 0 }), basalt: p("local", "ok") })
+  expect(expectRefuse(choose(principal, s, opts))).toContain("openrouter spend today unknown")
+})
+
+test("principal, current = openrouter/openai/astra, openai ok again, spend under cap → openai/astra#high (overflow is not sticky)", () => {
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: 10 }), "claude-agent": p("cloud", "exhausted"), openrouter: p("cloud", "ok", { usedPct: 0, spendTodayUSD: 3 }), basalt: p("local", "ok") })
+  const d = expectRoute(choose(principal, s, opts, m("openrouter/openai/astra")), "openai/astra#high")
+  expect(d.kind === "route" && d.reason).not.toBe("sticky")
 })
