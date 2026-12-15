@@ -43,10 +43,8 @@ test("a clean config: tiers and agents listed, no errors, no warnings beyond the
     "principal: openai/sol#high, openrouter/vendor/astra (overflow); fallback alpha/q#xhigh (only when cloud is off)",
   ])
   expect(r.agents).toEqual(["deep → tier/principal (subagent)", "orchestrator → tier/mid (primary)"])
-  expect(r.warnings).toEqual([
-    "claude-agent/opus#high: cloud variant, not verifiable from the model list",
-    "openai/sol#high: cloud variant, not verifiable from the model list",
-  ])
+  expect(r.fixedAgents).toEqual(["compaction → alpha/q (mode unset)"])
+  expect(r.warnings).toEqual(["cloud variants cannot be verified from the model list: claude-agent/opus#high, openai/sol#high"])
 })
 
 test("formatCheck: sections in order, `none` for empty ones, and the result line", () => {
@@ -59,11 +57,12 @@ test("formatCheck: sections in order, `none` for empty ones, and the result line
       "AGENTS",
       "  deep → tier/principal (subagent)",
       "  orchestrator → tier/mid (primary)",
+      "FIXED AGENTS",
+      "  compaction → alpha/q (mode unset)",
       "ERRORS",
       "  none",
       "WARNINGS",
-      "  claude-agent/opus#high: cloud variant, not verifiable from the model list",
-      "  openai/sol#high: cloud variant, not verifiable from the model list",
+      "  cloud variants cannot be verified from the model list: claude-agent/opus#high, openai/sol#high",
       "RESULT: valid",
     ].join("\n"),
   )
@@ -113,7 +112,10 @@ test("a tier with no local model at all is an error; an onlyWhenCloudOff fallbac
     agents: {},
   }), MODELS, ENV)
   expect(r.errors).toEqual(['tier "cloudy": has no local model in "models" or "fallback"; tier dropped'])
-  expect(r.tiers.map((l) => l.split(":")[0])).toEqual(["guarded"])
+  expect(r.tiers).toEqual([
+    'cloudy: openai/sol, claude-agent/opus [dropped: has no local model in "models" or "fallback"]',
+    "guarded: openai/sol; fallback alpha/q (only when cloud is off)",
+  ])
 })
 
 test("an agent on tier/<name> that is not a configured tier is an error; a dropped tier is named as such", () => {
@@ -147,12 +149,12 @@ test("warning: variants declared as strings or as an object are read too", () =>
 
 test("warning: a cloud #variant is listed once, however many tiers use it", () => {
   const r = checkTiers(config({ tiers: { a: { models: ["alpha/q", "openai/sol#high"] }, b: { models: ["beta/r", "openai/sol#high", "openai/sol"] } }, agents: {} }), MODELS, ENV)
-  expect(r.warnings).toEqual(["openai/sol#high: cloud variant, not verifiable from the model list"])
+  expect(r.warnings).toEqual(["cloud variants cannot be verified from the model list: openai/sol#high"])
 })
 
 test("warning: a fixed-model agent whose model is also a tier entry, except the four exempt agents", () => {
   const r = checkTiers(config({
-    tiers: { mid: { models: ["alpha/q#low", "beta/r"] } },
+    tiers: { mid: { models: ["alpha/q#low", "beta/r"] }, junior: { models: ["beta/r#x"] } },
     agents: {
       fixed: { mode: "subagent", model: "beta/r" },
       fixedVariant: { mode: "subagent", model: "alpha/q#xhigh" },
@@ -161,7 +163,7 @@ test("warning: a fixed-model agent whose model is also a tier entry, except the 
     },
   }), MODELS, ENV)
   expect(r.warnings).toEqual([
-    'agent "fixed": fixed-model agent, not routed (beta/r is an entry of tier "mid")',
+    'agent "fixed": fixed-model agent, not routed (beta/r is an entry of tiers "mid", "junior")',
     'agent "fixedVariant": fixed-model agent, not routed (alpha/q is an entry of tier "mid")',
   ])
 })
@@ -191,4 +193,53 @@ test("the script reads --config (JSONC) and --models, prints the report and exit
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+// ---- follow-up: dropped tiers, FIXED AGENTS, onlyWhenCloudOff with a local entry ----
+
+test("a dropped tier stays in TIERS, printed from its configured values with the reason", () => {
+  const r = checkTiers(config({
+    tiers: {
+      mid: { models: ["alpha/q"] },
+      gone: { models: ["openai/sol#high", { model: "claude-agent/opus", ceiling: 60 }, "openrouter/vendor/astra"], fallback: { model: "openai/sol", onlyWhenCloudOff: true } },
+      junk: "nope",
+    },
+    agents: {},
+  }), MODELS, ENV)
+  expect(r.tiers).toEqual([
+    "mid: alpha/q",
+    'gone: openai/sol#high, claude-agent/opus (ceiling 60), openrouter/vendor/astra (overflow); fallback openai/sol (only when cloud is off) [dropped: has no local model in "models" or "fallback"]',
+    'junk: (not a tier object) [dropped: must be an object with "models"]',
+  ])
+})
+
+test("FIXED AGENTS lists every agent not on tier/*, with mode; one missing from the model list is marked and is an error; no model → omitted", () => {
+  const r = checkTiers(config({
+    tiers: { mid: { models: ["alpha/q"] } },
+    agents: {
+      orchestrator: { mode: "primary", model: "tier/mid" },
+      compaction: { model: "alpha/q-big" },
+      helper: { mode: "subagent", model: "beta/r#fast" },
+      stale: { mode: "subagent", model: "beta/retired#low" },
+      bare: { mode: "subagent" },
+    },
+  }), MODELS, ENV)
+  expect(r.fixedAgents).toEqual([
+    "compaction → alpha/q-big (mode unset)",
+    "helper → beta/r#fast (subagent)",
+    "stale → beta/retired#low (subagent) [not in the model list]",
+  ])
+  expect(r.errors).toEqual(['agent "stale": model "beta/retired#low" is not in the model list'])
+  expect(formatCheck(r)).toContain("AGENTS\n  orchestrator → tier/mid (primary)\nFIXED AGENTS\n  compaction → alpha/q-big (mode unset)\n")
+})
+
+test("a local entry in models of a tier whose fallback is onlyWhenCloudOff is an error", () => {
+  const r = checkTiers(config({
+    tiers: {
+      leaky: { models: ["openai/sol", "beta/r#x"], fallback: { model: "alpha/q", onlyWhenCloudOff: true } },
+      fine: { models: ["beta/r"], fallback: "alpha/q" },
+    },
+    agents: {},
+  }), MODELS, ENV)
+  expect(r.errors).toEqual(['tier "leaky": local entry "beta/r#x" in "models" defeats the onlyWhenCloudOff fallback'])
 })

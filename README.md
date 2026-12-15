@@ -200,18 +200,24 @@ bun <plugin dir>/scripts/check-tiers.ts [--config <opencode.jsonc>] [--models <f
 - `--config` defaults to `~/.config/opencode/opencode.jsonc`.
 - `--models` is a file holding `opencode models` output, one `provider/model` per line. Without it, the script runs `opencode models` itself.
 - It finds the tier router's entry in `plugins` and parses its options exactly as the plugin does.
-- It prints `TIERS`, `AGENTS` (the agents on `tier/*` models), `ERRORS`, `WARNINGS` and `RESULT: valid` or `RESULT: invalid (<n> errors)`.
+- It prints these sections, in order:
+  - `TIERS`: every configured tier. A tier the plugin would drop is printed from its configured values, followed by ` [dropped: <reason>]`.
+  - `AGENTS`: the agents on `tier/*` models.
+  - `FIXED AGENTS`: every other agent with a model, as `agent → provider/model#variant (mode)`, marked ` [not in the model list]` when that model is missing.
+  - `ERRORS`, `WARNINGS`, and `RESULT: valid` or `RESULT: invalid (<n> errors)`.
 - The exit code is 1 when there are errors. It never prints a provider block, a URL, a header, or any option value other than the tier lists.
 - **Errors:**
   - every config error the plugin itself would report;
   - a tier entry or fallback whose `provider/model` is not in the model list;
   - a tier with no local model;
+  - a local entry in `models` of a tier whose fallback is `onlyWhenCloudOff`. Such a tier would drop to that local model while cloud is on, instead of refusing;
+  - a fixed agent whose model is not in the model list;
   - an agent on a `tier/<name>` that is not configured;
   - a `primary` agent on a tier with an overflow entry.
 - **Warnings:**
   - a local `#variant` that the provider block does not declare for that model;
-  - each cloud `#variant`, which cannot be verified from the model list;
-  - a fixed-model agent whose model is also a tier entry (it is not routed). `compaction`, `research`, `untrusted-web` and `untrusted-mail` are exempt.
+  - the cloud `#variant`s, in one line, since they cannot be verified from the model list;
+  - a fixed-model agent whose model is also an entry of some tiers, all of them named (the agent is not routed). `compaction`, `research`, `untrusted-web` and `untrusted-mail` are exempt.
 
 ## Skills
 

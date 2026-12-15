@@ -7,7 +7,7 @@
 import { parseOptions, parseModel, type OptionsEnv } from "./options.ts"
 import { formatModel, isCloud, TIER_PROVIDER, type ModelRef, type Options, type Tier } from "./types.ts"
 
-export type CheckResult = { tiers: string[]; agents: string[]; errors: string[]; warnings: string[] }
+export type CheckResult = { tiers: string[]; agents: string[]; fixedAgents: string[]; errors: string[]; warnings: string[] }
 
 /** Agents that keep a fixed model on purpose; never reported as "not routed". */
 const FIXED_BY_DESIGN = new Set(["compaction", "research", "untrusted-web", "untrusted-mail"])
@@ -37,6 +37,46 @@ function declaredVariants(config: Record<string, unknown>, m: ModelRef): Set<str
   return undefined
 }
 
+/** A configured entry as written, with the marks the plugin would give it; for a tier the plugin dropped. */
+function rawEntry(v: unknown, overflowProvider: string): string {
+  const spec = typeof v === "string" ? v : isRecord(v) && typeof v.model === "string" ? v.model : undefined
+  if (spec === undefined) return "(invalid entry)"
+  let provider: string | undefined
+  try {
+    provider = parseModel(spec).providerID
+  } catch {
+    provider = undefined
+  }
+  const ceiling = isRecord(v) && typeof v.ceiling === "number" && v.ceiling < 100 ? [`ceiling ${v.ceiling}`] : []
+  const overflow = provider === overflowProvider || (isRecord(v) && v.overflow === true) ? ["overflow"] : []
+  const marks = [...ceiling, ...overflow]
+  return marks.length > 0 ? `${spec} (${marks.join(", ")})` : spec
+}
+
+/** A dropped tier's line, from its configured values. */
+function droppedLine(name: string, raw: unknown, reason: string, overflowProvider: string): string {
+  const suffix = ` [dropped: ${reason}]`
+  if (!isRecord(raw)) return `${name}: (not a tier object)${suffix}`
+  const entries = Array.isArray(raw.models) ? raw.models.map((v) => rawEntry(v, overflowProvider)) : []
+  let line = `${name}: ${entries.length > 0 ? entries.join(", ") : "(no entries)"}`
+  const fb = raw.fallback
+  const fbSpec = typeof fb === "string" ? fb : isRecord(fb) && typeof fb.model === "string" ? fb.model : undefined
+  if (fbSpec !== undefined) {
+    line += `; fallback ${fbSpec}${isRecord(fb) && fb.onlyWhenCloudOff === true ? " (only when cloud is off)" : ""}`
+  }
+  return line + suffix
+}
+
+/** The reason `parseOptions` gave for dropping a tier: `tier "<name>": <reason>; tier dropped`. */
+function dropReason(name: string, errors: readonly string[]): string {
+  const head = `tier "${name}": `
+  const tail = "; tier dropped"
+  const e = errors.find((x) => x.startsWith(head) && x.endsWith(tail))
+  return e === undefined ? "dropped by the options parser" : e.slice(head.length, -tail.length)
+}
+
+const quoteList = (names: readonly string[]): string => names.map((n) => `"${n}"`).join(", ")
+
 function tierLine(t: Tier): string {
   const entries = t.models.map((e) => {
     const marks = [...(e.ceiling < 100 ? [`ceiling ${e.ceiling}`] : []), ...(e.overflow ? ["overflow"] : [])]
@@ -49,14 +89,19 @@ function tierLine(t: Tier): string {
 }
 
 /**
+ * TIERS lists every configured tier; one the plugin drops is printed from its configured values with
+ * ` [dropped: <reason>]`. FIXED AGENTS lists every agent with a model not on `tier/*`.
  * Errors: every `parseOptions` error (which includes a tier without any local model); an entry or
- * fallback whose `provider/model` is not in `models`; an agent on an unknown or dropped `tier/<name>`;
- * a primary agent on a tier with an overflow entry; no tier router entry, or more than one.
+ * fallback whose `provider/model` is not in `models`; a local entry in `models` of a tier whose fallback
+ * is `onlyWhenCloudOff`; an agent on an unknown or dropped `tier/<name>`; a primary agent on a tier
+ * with an overflow entry; a fixed agent whose model is not in `models`; no tier router entry, or more
+ * than one.
  * Warnings: a local variant its provider block does not declare (when it declares any for the model);
- * each cloud variant once; a fixed-model agent whose model is a tier entry (except four agents).
+ * the cloud variants, in one line; a fixed-model agent whose model is an entry of some tiers (all
+ * named), except four agents.
  */
 export function checkTiers(config: unknown, models: readonly string[], env?: OptionsEnv): CheckResult {
-  const result: CheckResult = { tiers: [], agents: [], errors: [], warnings: [] }
+  const result: CheckResult = { tiers: [], agents: [], fixedAgents: [], errors: [], warnings: [] }
   const cfg = isRecord(config) ? config : {}
   const entries = (Array.isArray(cfg.plugins) ? cfg.plugins : []).filter(isRouterEntry)
   if (entries.length === 0) {
@@ -75,9 +120,19 @@ export function checkTiers(config: unknown, models: readonly string[], env?: Opt
 
   const known = new Set(models.map((s) => s.trim()).filter((s) => s !== ""))
   const cloudVariants = new Set<string>()
-  const tierOf = new Map<string, string>() // provider/model of an entry → first tier naming it
+  const tiersOf = new Map<string, string[]>() // provider/model of an entry → every tier naming it
+  for (const name of Object.keys(rawTiers)) {
+    const tier = Object.hasOwn(options.tiers, name) ? options.tiers[name] : undefined
+    result.tiers.push(tier ? tierLine(tier) : droppedLine(name, rawTiers[name], dropReason(name, parsed.errors), options.overflow.provider))
+  }
   for (const tier of Object.values(options.tiers)) {
-    result.tiers.push(tierLine(tier))
+    if (tier.fallback?.onlyWhenCloudOff) {
+      for (const e of tier.models) {
+        if (!isCloud(e.model.providerID)) {
+          result.errors.push(`tier "${tier.name}": local entry "${formatModel(e.model)}" in "models" defeats the onlyWhenCloudOff fallback`)
+        }
+      }
+    }
     const checks: [string, ModelRef][] = [
       ...tier.models.map((e): [string, ModelRef] => ["entry", e.model]),
       ...(tier.fallback ? [["fallback", tier.fallback.model] as [string, ModelRef]] : []),
@@ -85,7 +140,10 @@ export function checkTiers(config: unknown, models: readonly string[], env?: Opt
     for (const [kind, m] of checks) {
       const where = `tier "${tier.name}": ${kind} "${formatModel(m)}"`
       if (!known.has(base(m))) result.errors.push(`${where} is not in the model list`)
-      if (kind === "entry" && !tierOf.has(base(m))) tierOf.set(base(m), tier.name)
+      if (kind === "entry") {
+        const names = tiersOf.get(base(m)) ?? []
+        if (!names.includes(tier.name)) tiersOf.set(base(m), [...names, tier.name])
+      }
       if (m.variant === undefined) continue
       if (isCloud(m.providerID)) {
         cloudVariants.add(formatModel(m))
@@ -97,19 +155,20 @@ export function checkTiers(config: unknown, models: readonly string[], env?: Opt
       }
     }
   }
-  for (const v of cloudVariants) result.warnings.push(`${v}: cloud variant, not verifiable from the model list`)
+  if (cloudVariants.size > 0) result.warnings.push(`cloud variants cannot be verified from the model list: ${[...cloudVariants].join(", ")}`)
 
   const agents = isRecord(cfg.agents) ? cfg.agents : isRecord(cfg.agent) ? cfg.agent : {}
   for (const name of Object.keys(agents).sort()) {
     const agent = agents[name]
     if (!isRecord(agent) || typeof agent.model !== "string") continue
+    const mode = typeof agent.mode === "string" ? agent.mode : "mode unset"
     let model: ModelRef
     try {
       model = parseModel(agent.model)
     } catch {
-      continue // not ours to judge
+      result.fixedAgents.push(`${name} → ${agent.model} (${mode})`) // not a provider/model; listed, not judged
+      continue
     }
-    const mode = typeof agent.mode === "string" ? agent.mode : "mode unset"
     if (model.providerID === TIER_PROVIDER) {
       result.agents.push(`${name} → tier/${model.id} (${mode})`)
       const tier = Object.hasOwn(options.tiers, model.id) ? options.tiers[model.id] : undefined
@@ -124,20 +183,25 @@ export function checkTiers(config: unknown, models: readonly string[], env?: Opt
       }
       continue
     }
-    const inTier = tierOf.get(base(model))
-    if (inTier !== undefined && !FIXED_BY_DESIGN.has(name)) {
-      result.warnings.push(`agent "${name}": fixed-model agent, not routed (${base(model)} is an entry of tier "${inTier}")`)
+    const listed = known.has(base(model))
+    result.fixedAgents.push(`${name} → ${formatModel(model)} (${mode})${listed ? "" : " [not in the model list]"}`)
+    if (!listed) result.errors.push(`agent "${name}": model "${formatModel(model)}" is not in the model list`)
+    const inTiers = tiersOf.get(base(model))
+    if (inTiers !== undefined && !FIXED_BY_DESIGN.has(name)) {
+      const which = inTiers.length === 1 ? `tier ${quoteList(inTiers)}` : `tiers ${quoteList(inTiers)}`
+      result.warnings.push(`agent "${name}": fixed-model agent, not routed (${base(model)} is an entry of ${which})`)
     }
   }
   return result
 }
 
-/** Plain text: TIERS, AGENTS, ERRORS, WARNINGS (each item indented, `none` when empty), then the result line. */
+/** Plain text: TIERS, AGENTS, FIXED AGENTS, ERRORS, WARNINGS (each item indented, `none` when empty), then the result line. */
 export function formatCheck(r: CheckResult): string {
   const section = (title: string, items: string[]) => [title, ...(items.length > 0 ? items : ["none"]).map((i) => `  ${i}`)]
   return [
     ...section("TIERS", r.tiers),
     ...section("AGENTS", r.agents),
+    ...section("FIXED AGENTS", r.fixedAgents),
     ...section("ERRORS", r.errors),
     ...section("WARNINGS", r.warnings),
     r.errors.length === 0 ? "RESULT: valid" : `RESULT: invalid (${r.errors.length} errors)`,

@@ -635,13 +635,15 @@ test("CE: a put that never answers does not hold the prompt past 2 s", async () 
 
 const SKILL_PATH = new URL("../skills/update-agent-models/SKILL.md", import.meta.url).pathname
 
-test("C1: the bundled placeholder skill is registered with its absolute SKILL.md path and its body as content", async () => {
+test("C1: the bundled skill is registered with its absolute SKILL.md path, its frontmatter and its body as content", async () => {
+  const { parseFrontmatter } = await import("../src/skills.ts")
+  const onDisk = parseFrontmatter(await Bun.file(SKILL_PATH).text())! // the skill text itself is not pinned here
   const f = fakeContext({ options: OPTIONS, models: [], sessions: {}, baseURLs: {} })
   await plugin.setup(f.ctx as any)
   const skill = f.skills.get("update-agent-models")
-  expect(skill).toMatchObject({ id: "update-agent-models", name: "update-agent-models", description: "Placeholder; replaced before release.", path: SKILL_PATH })
+  expect(skill).toMatchObject({ id: "update-agent-models", name: onDisk.fields.name, description: onDisk.fields.description, path: SKILL_PATH, content: onDisk.body })
   expect(skill.content.trim().length).toBeGreaterThan(0)
-  expect(skill.content).not.toContain("---")
+  expect(skill.content).not.toContain("name: update-agent-models") // the frontmatter is not part of the content
   expect(logged).toEqual([])
 })
 
