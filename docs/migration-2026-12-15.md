@@ -129,3 +129,16 @@ The config loads the pinned copy, not the working checkout, because OpenCode rel
 git -C ~/.local/share/opencode-tier-router/plugin checkout --detach <tag>
 cd ~/.local/share/opencode-tier-router/plugin && bun install --production
 ```
+
+## v0.3.0, 2026-12-16: equals and fallback lists
+
+Backup: `opencode.jsonc.bak-2026-12-16-5`. Pinned copy at `v0.3.0`. `options.tiers` rewritten to the target table of the pacing design addendum:
+
+- junior: basalt, corridor (equals); no fallback.
+- mid: basalt, corridor; fallback Sol low with ceiling 80 (controller's call, so `senior` keeps the last 10 points of ChatGPT).
+- senior: Sol low (ceiling 90); fallback Sonnet medium (ceiling 70), then basalt.
+- principal: Opus high and Astra medium as equals; fallback basalt only when cloud is off.
+- architect: Fable medium and Astra high as equals; no fallback, `requireLocal: false`.
+- orchestrator: Opus high and Astra medium (ceiling 90) as equals; fallback basalt, then corridor.
+
+Checked: `check-tiers` valid (one expected warning for architect); plugin reloaded without errors; one dispatch each to junior, mid, senior, principal, architect routed as expected (Claude was at 100% of its 5-hour window, so the cloud tiers went to ChatGPT).
