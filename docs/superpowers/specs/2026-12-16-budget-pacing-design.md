@@ -112,11 +112,12 @@ Decided after the first memo, and part of the same build:
 | Tier | `models` (equals) | `fallback` (in order) |
 |---|---|---|
 | junior | basalt, corridor | none |
-| mid | basalt, corridor | `openai/gpt-6.2-sol#low` |
-| senior | `openai/gpt-6.2-sol#low` | `claude-agent/sonnet#medium`, then basalt |
+| mid | basalt, corridor | `openai/gpt-6.2-sol#low` (ceiling 50, owner 2026-12-16: ChatGPT only for overcapacity) |
+| senior | `openai/gpt-6.2-sol#low` (ceiling 90) | `claude-agent/sonnet#medium` (ceiling 70), then basalt |
 | principal | Opus high, Astra medium | basalt, only when cloud is off |
 | architect | Fable medium, Astra high | **none** (owner: try without, the weekly buffer is the safety margin); `requireLocal: false` |
-| orchestrator | Opus high, Astra medium | basalt, then corridor-inference (owner, 2026-12-16) |
+| orchestrator | Opus high (ceiling 90), Astra medium (ceiling 80) | `openai/gpt-6.2-sol#low` (ceiling 90), then basalt, then corridor-inference (owner, 2026-12-16) |
 
 5. **Parked:** an OpenRouter entry for `architect`. Candidates measured today: MiniMax M4 (AA 47, $1.74 per task), Kimi K3.1 Pro (47, $3.68), Qwen4 Max (43, $3.27). Another parked idea: GPT at API pricing as the architect fallback. The OpenRouter key's own credit limit is 1 USD and would have to be raised first.
-6. The old list format is *read* as before: a plain `models` list and a single `fallback` (string or `{ model, onlyWhenCloudOff }`) still parse, the fallback as a one-element list. Its meaning changes, though: the entries of `models` are now equals, not a ladder, so a config written as a ladder routes differently until it is migrated (weaker entries moved to `fallback`). (Corrected 2026-12-16 during the build: the first wording said it "reads as before".)
+6. **Corridor nightly window (owner, 2026-12-16):** corridor-inference is unavailable every day between **22:50 and 01:00** owner-local time (Europe/Berlin on this machine). Pacing recommendations and orchestrator guidance must treat corridor as unavailable in that window; runway and consumption estimates must not count on corridor after 22:50. The router today has no time-of-day awareness — a session already running on corridor when the host stops is handled by the existing down-detection, but re-homing it is an open question for the pacing plan.
+7. The old list format is *read* as before: a plain `models` list and a single `fallback` (string or `{ model, onlyWhenCloudOff }`) still parse, the fallback as a one-element list. Its meaning changes, though: the entries of `models` are now equals, not a ladder, so a config written as a ladder routes differently until it is migrated (weaker entries moved to `fallback`). (Corrected 2026-12-16 during the build: the first wording said it "reads as before".)
