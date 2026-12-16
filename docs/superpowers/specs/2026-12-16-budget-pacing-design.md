@@ -1,0 +1,101 @@
+# Budget pacing and the bundled orchestrator: design
+
+Status: awaiting the owner's approval. Source: architect memo of 2026-12-16 and the owner's idea (pacing belongs in the plugin; the orchestrator just asks for recommendations).
+
+## Intent
+
+The owner wants the subscriptions used close to their weekly limits without hitting them early: a safe buffer until the last day, then the remainder spent before the weekly reset. The 5-hour windows should be respected rather than burned in one burst. The `orchestrator` agent should ship in the plugin.
+
+## Goals
+
+- The plugin computes, from the readings the router already has, a pacing view per provider and a short recommendation of what to do now.
+- The orchestrator gets that view on request (a tool call) and follows it; it makes no budget calculations.
+- Pacing is advisory. It never changes eligibility: `choose()` stays the only authority on which model serves a session.
+- The same pure module feeds the plugin tool and the standalone `consumption.ts`.
+- The `orchestrator` agent is registered by the plugin, with concise behavioural instructions.
+
+## Non-goals and anti-goals
+
+- No moving ceilings (candidate B). Static ceilings, quota marks, retry vetoes, slots and the overflow cap already enforce limits.
+- No artificial consumption: "burst" means accelerating already-authorised work, never inventing work.
+- Paid overflow (OpenRouter) is never a consumption target.
+- No downgrade of required expertise, and no bypass of architecture or QA gates, because of pacing.
+- No speculative paid probes to test whether a provider recovered.
+- Anti-goal: a recommendation that is confidently wrong because readings over-report. Observed 2026-12-16: Claude refused with "out of usage credits" while its usage source read 40% (5-hour) and 6% (weekly).
+
+## Approaches considered
+
+| | Approach | Verdict |
+|---|---|---|
+| A | The orchestrator interprets budgets from a skill | Duplicates policy in prompts, costs tokens, depends on model judgement |
+| B | The plugin moves ceilings by day of week | Deterministic, but can refuse or downgrade early on unreliable readings, or push to paid overflow |
+| **C** | **The plugin computes pacing and recommends; the orchestrator executes** | **Chosen.** Central, testable, no new eligibility failures |
+
+## Design
+
+### Pacing module (`src/pacing.ts`, pure)
+
+Input: the board snapshot (windows, marks, ages) and options. Output: per-provider budgets and per-tier recommendations. Recommendations that name destinations use `choose()`.
+
+Defaults (the owner's three decisions below make them final):
+
+- Days 1 to 6 of a provider's weekly window: linear target from 0% to 80% used. 20 points are reserved for the final day.
+- Final day: the last 24 hours before that provider's actual weekly reset. Linear target from 80% to 100%.
+- Daily allowance: capacity left to 80%, divided by days until the final day, floored at zero. On the final day: remaining capacity and the hourly pace needed.
+- Mode `normal`: at or below target plus 5 points. `conserve`: more than 5 points ahead of target. `burst`: final day with usable remaining capacity.
+- 5-hour override: `conserve` at 80% used or more, or when the projection exhausts the window before its reset. Spread work, do not launch everything at once.
+- Computed per provider from actual reset times; works from mid-week start with no local history. Per-model caps (Fable) apply only to matching models.
+
+### Unreliable readings
+
+Reported capacity is not operational availability:
+
+1. An active quota mark or exhausted source: `blocked`, whatever the percentages say.
+2. No login, or cloud off: unavailable.
+3. Invalid, stale or incomplete readings: `unknown`; never recommend acceleration.
+4. Otherwise pacing is calculated and labelled an estimate.
+
+After a quota failure that contradicts the readings, aggressive recommendations stay suppressed until real model work succeeds on that provider; recovery is reported as unverified. Reading age and the origin of an exhausted state become typed board facts.
+
+### Recommendation interface
+
+A plugin tool, by extending `router_status` with a recommendation view (or a sibling `router_pace`). The result holds actions, for example:
+
+```
+PACE: CONSERVE
+Claude: blocked by quota error; reported headroom unreliable.
+ChatGPT: 5h 12% left, resets in 48m; weekly 63% left.
+Now: junior/mid local, up to 3 free slots.
+Cloud-bound work: one concurrent dispatch; essential work first.
+Defer optional senior reviews until 14:10.
+Recheck after this wave or any quota failure.
+```
+
+Suggested cloud concurrency: 1 in conserve, 2 in normal, 4 in burst, bounded by observed running sessions. Local advice respects free slots. These are advisory limits, not reservations.
+
+A skill explains the vocabulary and when to call the tool (before a substantial dispatch wave, after a quota failure, before raising concurrency). It does no arithmetic. Budget data is not pushed into persistent context entries (stale text, per-turn token cost).
+
+The orchestrator still decides task complexity, decomposition, dependencies, urgency and whether a deferral is acceptable.
+
+### Bundled orchestrator
+
+The plugin registers the primary agent `orchestrator` on `tier/orchestrator` through `agent.transform`; `editor.update` is documented as an upsert, to be verified in the isolated instance. Behavioural guidance is added through `Agent.Info.instructions` (additive), not by replacing `system`. A user-defined `orchestrator` in `opencode.jsonc` keeps its model, permissions and instructions. If registration fails, the config declaration stays and the guidance goes through the agent-specific context hook. Same-id precedence and reload idempotence are tested.
+
+## Delivery order
+
+1. `pacing.ts` with fixture tests, including the Claude contradiction case.
+2. Extend `consumption.ts` (text and JSON) and `provider-consumption`; add the live tool. Distinguish standalone forecasts from server-only marks and slots.
+3. Spike agent registration; ship the concise instructions.
+4. Evaluate on real workloads before considering any provider-preference changes.
+
+`src/index.ts` stays the only importer of `@opencode/plugin`.
+
+## Decisions by the owner (to confirm)
+
+1. Reserve 20% of each weekly window for the final day: yes.
+2. Burst accelerates only already-authorised work: yes.
+3. Paid overflow is excluded from utilisation targets: yes.
+
+## Left to the builder
+
+Exact thresholds beyond the defaults, wording of recommendations, the choice between extending `router_status` and a sibling tool, and the shape of the typed board facts.
