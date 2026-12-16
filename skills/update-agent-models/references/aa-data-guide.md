@@ -82,6 +82,23 @@ on the same page is a third source.
 This table is a discovery starting point only. The opencode catalog also
 carries `-fast` variants of OpenAI families; check `opencode models`.
 
+## 6b. Claude families: per-effort scores (tested 2026-12-16)
+
+Claude family pages carry no FAQ sentence, and the section 3 recipe finds
+only the top variant. The per-effort scores are in the "Further details"
+table. Fetch the page with `curl -sL -A 'Mozilla/5.0'`, strip the tags,
+collapse whitespace, take the 2500 characters after "Further details", and
+match rows of the form `(<Effort>, ...) Anthropic <score> - <context> $<price>`.
+
+- Output per row: effort, Intelligence Index, price. The price column repeats
+  the TOP variant's cost on every row; it is not per-effort. Label it so.
+- Sample, 2026-12-16 (re-fetch every run): Fable 5.2 low 54, medium 56, high 62,
+  xhigh 62, max 65; Opus 5.5 low 35, medium 48, high 52, xhigh 58, max 59;
+  Sonnet 5.5 low 26, medium 31, high 41, xhigh 50, max 55; Haiku 5.5 low 19,
+  medium 25, high 30, xhigh 35, max 37.
+- Check every Claude `#variant` named in a tier against this table. For
+  example `sonnet#medium` scores 31, close to local Qwen4 (about 25).
+
 ## 7. Drift recovery
 
 If a recipe returns empty:
