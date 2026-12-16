@@ -38,6 +38,7 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
   "options": {
     "cloud": true,
     "overflow": { "provider": "openrouter", "dailyCapUSD": 10 },
+    "slots": { "basalt": 3, "corridor-inference": 1 },
     "tiers": {
       "mid": {
         "models": [
@@ -72,6 +73,8 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
 | `overflow.provider` | `"openrouter"` | The paid provider. Every entry on it is an overflow entry. |
 | `overflow.dailyCapUSD` | `10` | Overflow entries are skipped once today's spend reaches this. |
 | `cooldownMinutes` | `15` | How long a provider stays marked exhausted after a quota error that states no wait. |
+| `slots` | `{}` | Concurrent-session limit per local provider, for example `{ "basalt": 3, "corridor-inference": 1 }`. A provider not listed is unlimited. See "Slots" below. |
+| `maxRunningMinutes` | `120` | A session counted as running for this long with no new prompt is no longer counted. See "Slots" below. |
 | `codexHome` | `~/.local/share/opencode-tier-router/codex` | Where the plugin's own Codex login lives. It may not be `~/.codex` or `~/.claude` or inside them (symlinks are followed); such a value is a config error and the default is used. |
 | `tiers.<name>.models` | — | The tier's real models, in order of preference. |
 | `tiers.<name>.fallback` | — | One local model, used only when no entry in `models` is eligible. |
@@ -104,9 +107,9 @@ Routing a session reads only the providers its tier names, in `models` and `fall
    - its provider is alive, has a login and is not marked exhausted;
    - its used % is at or below the entry's ceiling (a provider whose limits cannot be read counts as 100% used);
    - for an overflow entry, today's spend is also under the cap.
-2. Consecutive local entries form one group. The live one with the fewest running sessions wins.
+2. Consecutive local entries form one group. Among its live entries with a free slot, the one with the most free slots wins; a provider without `slots` counts as having the most. Among providers without `slots`, the one with the fewest running sessions wins. Ties go to the earliest entry. See "Slots".
 3. The session's current model wins while it stays eligible (stickiness). A session on its fallback or on a paid overflow entry is not sticky. It moves back as soon as a regular entry is eligible again.
-4. If nothing in `models` is eligible, the fallback is used when its condition holds. Its routing line names why, for example `fallback: openai exhausted until 14:10, claude-agent 100% used`.
+4. If nothing in `models` is eligible, the fallback is used when its condition holds and its provider has a free slot. Its routing line names why, for example `fallback: openai exhausted until 14:10, claude-agent 100% used`.
 5. Otherwise the tier refuses, with the reasons and reset times.
 
 Reactive layer: a quota error vetoes the retry, so the session fails at once with a readable message. A quota error is an HTTP 429 naming a usage limit or quota, or any error whose stated wait before retrying is more than 5 minutes. Short rate limits keep OpenCode's normal backoff.
@@ -115,6 +118,33 @@ Reactive layer: a quota error vetoes the retry, so the session fails at once wit
 - The provider's usage is read again no later than 30 s after the mark. A reading that says the provider is fine ends the mark only once the mark has lived `cooldownMinutes`. A source that over-reports headroom therefore cannot end the mark at once and send the next session into the same limit. A mark shorter than that simply runs out. A reading that is unknown or exhausted leaves the mark in place.
 - The retry veto and the marks apply to **every session in this OpenCode server that uses the provider**, not only to tier-managed sessions: the `retry` hook sees them all, and a marked provider is skipped by every tier.
 - A usage request that fails or answers unreadably is retried after 30 s, not after the source's normal cache time.
+
+## Slots
+
+Local hosts serve a limited number of sessions at once. `slots` sets that limit per local provider:
+
+```jsonc
+"slots": { "basalt": 3, "corridor-inference": 1 }
+```
+
+- A local entry, or a local fallback, is eligible only while fewer sessions than its provider's slots run there. A provider not listed is unlimited.
+- Among the eligible entries of a local group, the one with the most free slots wins (`slots` minus running). An unlimited provider counts as the most free. Ties go to the earliest entry.
+- A session that already runs on a host keeps its place there, even when the host is now full: the slot it holds is its own. This holds for its next prompt while its turn is still counted as running. Once the session has gone idle, it no longer holds a slot. If the host is then full, it moves to another free host, or is refused.
+- A full local entry is simply skipped. When a cloud entry of the tier is eligible, the tier uses it.
+- When every local entry of the tier, and its fallback, are skipped only because their slots are taken, the tier refuses with:
+
+  ```
+  mid unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1
+  ```
+
+  The cloud entries' reasons are left out of this message. An orchestrator should retry the dispatch later.
+- When other causes are mixed in, for example a host that is down, each full host is listed with the other reasons as `basalt 3/3 slots busy`, for example `mid unavailable: basalt down, corridor-inference 1/1 slots busy, claude-agent cloud off`.
+- `slots` on a cloud provider (`claude-agent`, `openai`, `openrouter`), or a value that is not a whole number of at least 1, is a config error, and that key is ignored.
+- The status shows `running N/M` for a provider with slots, and `running N` otherwise. The consumption script does not count running sessions.
+
+**How sessions are counted.** A session counts as running on a provider from each routed prompt until OpenCode reports it idle. An aborted turn may never report idle. So that such a turn cannot hold a slot for ever, a session counted for longer than `maxRunningMinutes` (default 120) with no new prompt is dropped from the count. Each drop logs one line, `[tier-router] running count expired: session <id> on <provider> after <N> min`.
+
+- **A single turn longer than `maxRunningMinutes`** is dropped from the count while it still runs. Its host may then take one session more than its slots. Raise `maxRunningMinutes` if your turns run that long.
 
 ## Local-only operation
 
@@ -176,7 +206,7 @@ Every request that carries a token or key (Claude usage, ChatGPT usage, Codex to
   - Child sessions get no entry; their line goes on the subagent result as above.
 - **Status.** The `router_status` tool and the `/router` command show:
   - whether cloud is on;
-  - per provider: state, used %, reset time, running sessions and overflow spend today;
+  - per provider: state, used %, reset time, running sessions (`running N/M` with slots) and overflow spend today;
   - per tier: the model it would use now and why;
   - `managed sessions: N`, the sessions the plugin has routed since it was loaded and still manages;
   - config warnings.
@@ -257,7 +287,7 @@ bun <plugin dir>/scripts/consumption.ts [--config <opencode.jsonc>] [--json]
 
 - Built and tested against OpenCode **2.5.1** (`@opencode/plugin` 2.5.1, Promise API, server part only).
 - Two of the hooks it relies on may change between OpenCode releases:
-  - `experimental.idle`: counts running sessions per local provider.
+  - `experimental.idle`: counts running sessions per local provider, which `slots` relies on. A turn that never reports idle stops counting after `maxRunningMinutes`.
   - `retry`: its veto makes unresolved tier models and quota errors fail at once.
 
 ## Development
