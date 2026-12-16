@@ -188,3 +188,35 @@ Code: the working tree of `feat: the plugin registers its bundled skills`, with 
 | 3 | A scratch copy of the plugin outside the repo, logging each transform run and the ids the editor held. Then the same copy calling `ctx.skill.reload()` from its first `prompt` hook | Run 3a: `transform run 1; ids before: opencode,report`. Run 3b: `transform run 1; ids before: opencode,report`, then `reload start`, `transform run 2; ids before: opencode,report`, `reload done`. The skill tool still returned the `~/.agents/skills` copy. | Directory skills are merged after plugin transforms, also after a reload, and win on the same id; a plugin cannot replace them on 2.5.1 |
 
 Consequence: while `~/.agents/skills/update-agent-models` is a separate copy, it, not the bundled skill, is what sessions load. Make that path a symlink to the plugin's `skills/update-agent-models` (or remove it): then both registrations hold the same file.
+
+## Slots, 2026-12-16 (branch `feat/slots`)
+
+Code at `cf7e54a` (`feat: per-provider slots for local entries`, `feat: running counts expire by age`, `docs: README on slots`), loaded from the working checkout. OpenCode 2.5.1, isolated instance, `--standalone`.
+
+**Config:** `isolated.sh $LIVE --slots basalt=2,corridor-inference=1`. That is the script defaults (`cloud: false`, no cloud entries; tier `mid` = `basalt/qwen4-35b-a3b#low`, `corridor-inference/qwen4-35b-a3b`) plus plugin option `slots: { basalt: 2, corridor-inference: 1 }`. `--slots` is new in this commit; it passes `<provider>=<n>` pairs through to the option and prints nothing else. The orchestrator ran on `live-orchestrator`, which is in no tier and has no slots.
+
+**Command:** `RUN --format json --print-logs ORCH "<steps>"`, one orchestrator prompt with these steps:
+
+1. three parallel `mid` subagent calls, A (`bash sleep 15`, then reply), B and C (`sleep 110`, then reply);
+2. one `mid` call D;
+3. `router_status`;
+4. `bash sleep 50` (A finishes meanwhile, B and C still run);
+5. `router_status`;
+6. one `mid` call E (`sleep 60`);
+7. one `mid` call F;
+8. `router_status`.
+
+| Step | Observed | Result |
+|---|---|---|
+| 1 | A `[router] mid → basalt/qwen4-35b-a3b#low (basalt 0/2 running)`; B `… → basalt/… (basalt 1/2 running)`; C `… → corridor-inference/qwen4-35b-a3b (corridor-inference 0/1 running)`. The second session went to basalt (1 free each, earliest wins); the third to corridor (basalt full). | PASS |
+| 2 | Tool error `mid unavailable: all local slots busy: basalt 2/2, corridor-inference 1/1`. | PASS |
+| 3 | `basalt ok running 2/2`, `corridor-inference ok running 1/1`; `mid: unavailable (all local slots busy: basalt 2/2, corridor-inference 1/1)`, `plain: unavailable (all local slots busy: corridor-inference 1/1)`, `senior: unavailable (all local slots busy: basalt 2/2)` (its fallback is basalt). | PASS |
+| 5 | After A went idle: `basalt ok running 1/2`; `mid → basalt/qwen4-35b-a3b#low (basalt 1/2 running)`. | PASS |
+| 6 | E `[router] mid → basalt/qwen4-35b-a3b#low (basalt 1/2 running)`: the slot A freed. | PASS |
+| 7 | F refused with the same message: E took the freed slot. | PASS |
+| 8 | `basalt running 2/2`, `corridor-inference running 1/1`. | PASS |
+
+- The orchestrator quoted every line above in its final answer. B, C and E later reported `B done`, `C done`, `E done`.
+- Refused children: the orchestrator session has 4 child sessions in `session_v2` (a, b, c, e). The refused D and F were removed.
+- Server log: no `level=ERROR` line; no `running count expired` line (no turn ran 120 minutes).
+- Not checked live: the expiry itself (it needs a turn counted for over `maxRunningMinutes`; unit tests cover it with an injected clock).

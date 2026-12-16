@@ -2,6 +2,7 @@
 # Prepares an isolated OpenCode instance for the live checks in test/live/README.md.
 #
 #   scripts/isolated.sh <dir> [--cloud-on] [--closed-local] [--cloud-entries] [--plugin <path>]
+#                       [--slots <provider>=<n>[,<provider>=<n>...]]
 #
 # Creates <dir>/xdg/{config/opencode,data,state,cache} and writes
 # <dir>/xdg/config/opencode/opencode.json (mode 600) holding:
@@ -25,9 +26,11 @@
 #                   so the entry passes the registry check. Without it no tier has
 #                   a cloud entry. With a Claude Code login present and --cloud-on
 #                   the plugin would read Claude usage: never combine the two.
+#   --slots <spec>  plugin option `slots`, e.g. --slots basalt=2,corridor-inference=1
+#                   (default: none). Passed through as is; the plugin validates it.
 set -euo pipefail
 
-usage() { echo "usage: $0 <dir> [--cloud-on] [--closed-local] [--cloud-entries] [--plugin <path>]" >&2; exit 2; }
+usage() { echo "usage: $0 <dir> [--cloud-on] [--closed-local] [--cloud-entries] [--plugin <path>] [--slots <provider>=<n>,...]" >&2; exit 2; }
 [ $# -ge 1 ] || usage
 dir=$1; shift
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -35,6 +38,7 @@ plugin=$repo
 cloud=false
 closed=false
 cloudEntries=false
+slots=""
 while [ $# -gt 0 ]; do
   case $1 in
     --cloud-on) cloud=true ;;
@@ -42,6 +46,7 @@ while [ $# -gt 0 ]; do
     --closed-local) closed=true ;;
     --cloud-entries) cloudEntries=true ;;
     --plugin) [ $# -ge 2 ] || usage; plugin=$2; shift ;;
+    --slots) [ $# -ge 2 ] || usage; slots=$2; shift ;;
     *) usage ;;
   esac
   shift
@@ -68,7 +73,7 @@ mkdir -p "$dir/xdg/config/opencode" "$dir/xdg/data" "$dir/xdg/state" "$dir/xdg/c
 
 SOURCE_CONFIG=${TIER_ROUTER_SOURCE_CONFIG:-$HOME/.config/opencode/opencode.jsonc} \
 OUT=$dir/xdg/config/opencode/opencode.json \
-PLUGIN=$plugin CLOUD=$cloud CLOSED=$closed CLOUD_ENTRIES=$cloudEntries CODEX_HOME_DIR=$dir/codex \
+PLUGIN=$plugin CLOUD=$cloud CLOSED=$closed CLOUD_ENTRIES=$cloudEntries CODEX_HOME_DIR=$dir/codex SLOTS=$slots \
 bun -e '
 const { renameSync, chmodSync, writeFileSync } = require("node:fs")
 const env = process.env
@@ -82,6 +87,14 @@ for (const id of ["basalt", "corridor-inference"]) {
 }
 // The orchestrator runs on its own copy of basalt, never closed and not in any tier.
 providers["live-orchestrator"] = { ...structuredClone(src.providers.basalt), name: "live orchestrator" }
+// "basalt=2,corridor-inference=1" → { basalt: 2, "corridor-inference": 1 }; a value that is not a number stays a string.
+const slots = {}
+for (const pair of (env.SLOTS ?? "").split(",").filter((x) => x !== "")) {
+  const eq = pair.indexOf("=")
+  if (eq <= 0) { console.error("--slots takes <provider>=<n>[,<provider>=<n>...]"); process.exit(2) }
+  const v = pair.slice(eq + 1)
+  slots[pair.slice(0, eq)] = /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v
+}
 if (env.CLOUD_ENTRIES === "true") {
   const b = structuredClone(src.providers.basalt)
   providers["claude-agent"] = { ...b, name: "fake claude-agent (basalt)", models: { opus: Object.values(b.models)[0] } }
@@ -94,6 +107,7 @@ const config = {
     options: {
       cloud: env.CLOUD === "true",
       codexHome: env.CODEX_HOME_DIR,
+      ...(Object.keys(slots).length > 0 ? { slots } : {}),
       tiers: {
         mid: { models: ["basalt/qwen4-35b-a3b#low", "corridor-inference/qwen4-35b-a3b"] },
         plain: { models: ["corridor-inference/qwen4-35b-a3b"] }, // no variant: OpenCode reports "default"
