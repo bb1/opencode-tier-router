@@ -434,3 +434,68 @@ test("counted(): the provider a session counts as running on, undefined once fin
   b.finished("s1")
   expect(b.counted("s1")).toBeUndefined()
 })
+
+// ---- running counts expire by age ----
+
+function agingBoard(maxRunningMs?: number) {
+  const clock = new Clock()
+  const logs: string[] = []
+  const b = new LimitBoard({
+    sources: [], probes: [new FakeProbe("basalt", true)], hasLogin: async () => true, now: clock.now,
+    log: (line) => void logs.push(line),
+    ...(maxRunningMs === undefined ? {} : { maxRunningMs }),
+  })
+  return { b, clock, logs }
+}
+
+test("expiry: a session counted 121 minutes ago with no new mark is not counted, and is logged once", async () => {
+  const { b, clock, logs } = agingBoard()
+  b.started("s1", "basalt")
+  clock.advance(121 * MIN)
+  expect((await b.snapshot(false)).providers.basalt!.running).toBe(0)
+  expect(b.counted("s1")).toBeUndefined()
+  expect((await b.snapshot(false)).providers.basalt!.running).toBe(0)
+  expect(logs).toEqual(["[tier-router] running count expired: session s1 on basalt after 121 min"])
+})
+
+test("expiry: a session re-marked at 100 minutes is still counted at 121", async () => {
+  const { b, clock, logs } = agingBoard()
+  b.started("s1", "basalt")
+  clock.advance(100 * MIN)
+  b.started("s1", "basalt")
+  clock.advance(21 * MIN)
+  expect((await b.snapshot(false)).providers.basalt!.running).toBe(1)
+  expect(b.counted("s1")).toBe("basalt")
+  expect(logs).toEqual([])
+})
+
+test("expiry: exactly the limit still counts; the default limit is 120 minutes", async () => {
+  const { b, clock } = agingBoard()
+  b.started("s1", "basalt")
+  clock.advance(120 * MIN)
+  expect(b.counted("s1")).toBe("basalt")
+  clock.advance(1)
+  expect(b.counted("s1")).toBeUndefined()
+})
+
+test("expiry: recount() and counted() drop old sessions too; only the old one goes", async () => {
+  const { b, clock, logs } = agingBoard(10 * MIN)
+  b.started("old", "basalt")
+  clock.advance(6 * MIN)
+  b.started("new", "basalt")
+  const snap = await b.snapshot(false)
+  expect(snap.providers.basalt!.running).toBe(2)
+  clock.advance(5 * MIN) // old 11 min, new 5 min
+  expect(b.recount(snap).providers.basalt!.running).toBe(1)
+  expect(b.counted("new")).toBe("basalt")
+  expect(logs).toEqual(["[tier-router] running count expired: session old on basalt after 11 min"])
+})
+
+test("expiry: a session finished before the limit is not logged", async () => {
+  const { b, clock, logs } = agingBoard()
+  b.started("s1", "basalt")
+  b.finished("s1")
+  clock.advance(200 * MIN)
+  await b.snapshot(false)
+  expect(logs).toEqual([])
+})

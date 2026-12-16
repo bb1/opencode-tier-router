@@ -10,6 +10,8 @@ export type Options = {
   cloud: boolean
   overflow: { provider: string; dailyCapUSD: number }
   cooldownMinutes: number
+  /** A session counted as running this long with no new prompt no longer counts. */
+  maxRunningMinutes: number
   codexHome: string
   /** Concurrent-session limit per local provider; a provider not listed is unlimited. */
   slots: Record<string, number>

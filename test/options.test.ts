@@ -194,3 +194,21 @@ test("slots: a reserved key such as __proto__ or constructor is stored as an own
   expect(Object.hasOwn(options.slots, "__proto__")).toBe(true)
   expect(Object.hasOwn(options.slots, "constructor")).toBe(true)
 })
+
+// ---- maxRunningMinutes ----
+
+test("maxRunningMinutes: default 120; a whole number >= 1 is kept", () => {
+  expect(parseOptions({ tiers: {} }).options.maxRunningMinutes).toBe(120)
+  const { options, errors } = parseOptions({ maxRunningMinutes: 30, tiers: {} })
+  expect(errors).toEqual([])
+  expect(options.maxRunningMinutes).toBe(30)
+})
+
+test("maxRunningMinutes: anything else is an error and the default stays", () => {
+  for (const bad of [0, -5, 1.5, "60", null, Infinity]) {
+    const { options, errors } = parseOptions({ maxRunningMinutes: bad, tiers: {} })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('"maxRunningMinutes"')
+    expect(options.maxRunningMinutes).toBe(120)
+  }
+})

@@ -14,6 +14,7 @@ export interface LocalProbe { readonly providerID: string; alive(): Promise<bool
 
 const PROBE_TTL_MS = 30_000
 const DEFAULT_MIN_MARK_MS = 15 * 60_000
+const DEFAULT_MAX_RUNNING_MS = 120 * 60_000
 const ERROR_RETRY_MS = 30_000
 const MAX_ERROR_TEXT = 120
 
@@ -21,6 +22,8 @@ const MAX_ERROR_TEXT = 120
 type Cell<T> = { value?: T; readAt: number; expiresAt: number; inflight?: Promise<T> }
 type Probed = { alive: boolean; detail: string }
 type Mark = { untilMs: number; detail: string; setAt: number }
+/** A session counted as running: where, and when it was last marked (`started`). */
+type Counted = { providerID: string; markedAt: number }
 
 /**
  * Assembles snapshots of every provider: cloud providers from their limit
@@ -34,20 +37,26 @@ export class LimitBoard {
   private readonly now: () => number
   private readonly active: (providerID: string) => boolean
   private readonly minMarkMs: number
+  private readonly maxRunningMs: number
+  private readonly log: (line: string) => void
   private readonly readings = new Map<string, Cell<SourceReading>>()
   private readonly probed = new Map<string, Cell<Probed>>()
   private readonly marks = new Map<string, Mark>()
-  private readonly sessions = new Map<string, string>() // sessionID → providerID
+  private readonly sessions = new Map<string, Counted>() // sessionID → where it runs
 
   /**
    * `active` (default: every provider) is asked on each snapshot; a provider it
    * answers false for is left out and nothing about it is called.
    * `minMarkMs` (default 15 min): how long a mark lives before an "ok" reading can end it.
+   * `maxRunningMs` (default 120 min): a session counted as running this long with no new `started`
+   * is dropped from the count on the next read, with one `log` line (session id, provider, age).
    */
   constructor(deps: {
     sources: LimitSource[]; probes: LocalProbe[]; hasLogin: (providerID: string) => Promise<boolean>; now: () => number
     active?: (providerID: string) => boolean
     minMarkMs?: number
+    maxRunningMs?: number
+    log?: (line: string) => void
   }) {
     this.sources = deps.sources
     this.probes = deps.probes
@@ -55,6 +64,8 @@ export class LimitBoard {
     this.now = deps.now
     this.active = deps.active ?? (() => true)
     this.minMarkMs = deps.minMarkMs ?? DEFAULT_MIN_MARK_MS
+    this.maxRunningMs = deps.maxRunningMs ?? DEFAULT_MAX_RUNNING_MS
+    this.log = deps.log ?? (() => {})
   }
 
   /**
@@ -100,11 +111,13 @@ export class LimitBoard {
   /**
    * A copy of `snap` with the running counts as they are now. Reading a snapshot
    * takes time; a caller that chooses by running counts and then calls `started`
-   * without awaiting in between sees every session started meanwhile.
+   * without awaiting in between sees every session started meanwhile. Sessions past `maxRunningMs`
+   * are dropped first.
    */
   recount(snap: Snapshot): Snapshot {
+    this.expire()
     const running = new Map<string, number>()
-    for (const providerID of this.sessions.values()) running.set(providerID, (running.get(providerID) ?? 0) + 1)
+    for (const { providerID } of this.sessions.values()) running.set(providerID, (running.get(providerID) ?? 0) + 1)
     const providers: Record<string, ProviderState> = {}
     for (const [id, st] of Object.entries(snap.providers)) providers[id] = { ...st, running: running.get(id) ?? 0 }
     return { ...snap, providers }
@@ -121,14 +134,32 @@ export class LimitBoard {
     this.marks.set(providerID, { untilMs, detail, setAt: this.now() })
   }
 
-  /** Counts the session as running on the provider. Idempotent; a session started on another provider moves there. */
+  /**
+   * Counts the session as running on the provider, marked now. Idempotent apart from the mark;
+   * a session started on another provider moves there.
+   */
   started(sessionID: string, providerID: string): void {
-    this.sessions.set(sessionID, providerID)
+    this.sessions.set(sessionID, { providerID, markedAt: this.now() })
   }
 
-  /** The provider the session counts as running on, or undefined when it is not counted. */
+  /** The provider the session counts as running on, or undefined when it is not counted (or expired). */
   counted(sessionID: string): string | undefined {
-    return this.sessions.get(sessionID)
+    this.expire()
+    return this.sessions.get(sessionID)?.providerID
+  }
+
+  /**
+   * Drops sessions marked more than `maxRunningMs` ago: a turn whose idle event never came (an
+   * aborted turn) must not hold a slot for ever. One log line each, with no user content.
+   */
+  private expire(): void {
+    const at = this.now()
+    for (const [sessionID, c] of this.sessions) {
+      const age = at - c.markedAt
+      if (!(age > this.maxRunningMs)) continue
+      this.sessions.delete(sessionID)
+      this.log(`[tier-router] running count expired: session ${sessionID} on ${c.providerID} after ${Math.floor(age / 60_000)} min`)
+    }
   }
 
   /** The session no longer counts as running. Unknown sessions are ignored. */

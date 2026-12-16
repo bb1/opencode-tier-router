@@ -152,6 +152,8 @@ export default Plugin.define({
       now: Date.now,
       active: (providerID) => inUse.has(providerID),
       minMarkMs: parsed.options.cooldownMinutes * 60_000,
+      maxRunningMs: parsed.options.maxRunningMinutes * 60_000,
+      log: (line) => console.error(line),
     })
     const store: RouterDeps["store"] = {
       get: (key) => ctx.storage.get(key),
