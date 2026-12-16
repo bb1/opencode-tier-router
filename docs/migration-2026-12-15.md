@@ -142,3 +142,13 @@ Backup: `opencode.jsonc.bak-2026-12-16-5`. Pinned copy at `v0.3.0`. `options.tie
 - orchestrator: Opus high and Astra medium (ceiling 90) as equals; fallback basalt, then corridor.
 
 Checked: `check-tiers` valid (one expected warning for architect); plugin reloaded without errors; one dispatch each to junior, mid, senior, principal, architect routed as expected (Claude was at 100% of its 5-hour window, so the cloud tiers went to ChatGPT).
+
+## v0.3.1, 2026-12-16: quiet hours (corridor nightly window)
+
+Owner hard rule: corridor-inference is unavailable daily 22:50–01:00 (owner-local time) and **nothing may touch the host** — a request could restart its GPU worker. Down-detection by probing is forbidden in the window.
+
+New option `quietHours` (provider → `"HH:MM-HH:MM"` local time, may cross midnight): inside the window the provider is not probed (reads `down (quiet hours)`), never assigned — a sticky session on it moves away at its next prompt — and refusals name it. Live config: `"quietHours": { "corridor-inference": "22:50-01:00" }` (backup `.bak-2026-12-16-7`).
+
+Verified live: a temporary window covering the clock showed corridor `down (quiet hours)`, no probe fired, every tier routed without corridor; restoring the real window returned corridor to `ok`. 461 tests, `tsc` clean. Architect consult was waived by the owner (Claude out of credits, ChatGPT at 100% until 22:51).
+
+Limitation: a turn already in flight when the window opens still reaches the host until it ends — the plugin's hook fires per prompt, not mid-turn.
