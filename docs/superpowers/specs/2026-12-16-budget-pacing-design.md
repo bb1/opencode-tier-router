@@ -116,7 +116,7 @@ Decided after the first memo, and part of the same build:
 | senior | `openai/gpt-6.2-sol#low` | `claude-agent/sonnet#medium`, then basalt |
 | principal | Opus high, Astra medium | basalt, only when cloud is off |
 | architect | Fable medium, Astra high | **none** (owner: try without, the weekly buffer is the safety margin); `requireLocal: false` |
-| orchestrator | Opus high, Astra medium | basalt |
+| orchestrator | Opus high, Astra medium | basalt, then corridor-inference (owner, 2026-12-16) |
 
 5. **Parked:** an OpenRouter entry for `architect`. Candidates measured today: MiniMax M4 (AA 47, $1.74 per task), Kimi K3.1 Pro (47, $3.68), Qwen4 Max (43, $3.27). Another parked idea: GPT at API pricing as the architect fallback. The OpenRouter key's own credit limit is 1 USD and would have to be raised first.
 6. The old list format keeps working: a plain `models` list with no groups reads as before until a config is migrated.
