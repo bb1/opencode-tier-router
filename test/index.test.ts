@@ -660,5 +660,9 @@ test("C1: a skill the host rejects is logged and skipped; setup still completes"
   f.skillEditor.add = () => { throw new Error("schema mismatch") }
   await plugin.setup(f.ctx as any)
   expect(f.added.tool.name).toBe("router_status") // later setup steps ran
-  expect(logged).toEqual([["[tier-router]", "skill \"update-agent-models\" not registered:", "Error: schema mismatch"]])
+  // One line per bundled skill: each is added on its own.
+  expect(logged).toEqual([
+    ["[tier-router]", "skill \"provider-consumption\" not registered:", "Error: schema mismatch"],
+    ["[tier-router]", "skill \"update-agent-models\" not registered:", "Error: schema mismatch"],
+  ])
 })
