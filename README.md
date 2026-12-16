@@ -2,9 +2,12 @@
 
 An OpenCode server plugin that turns capacity tiers into selectable models: `tier/junior`, `tier/mid`, `tier/senior`, and so on.
 An agent or a session picks a tier by how hard the work is. The plugin picks the real model that serves it, using each provider's live limits.
-Each tier has an ordered list of real models. Cheaper tiers stop using cloud budget first, because each entry has a usage ceiling.
-Every tier keeps working on local models when cloud is off or dry. A fallback is always announced, never silent.
+Each tier has a set of equal models, and the one with the most room left serves it. Cheaper tiers stop using cloud budget first, because each entry has a usage ceiling.
+When none of them is usable, the tier walks its ordered fallback list. A fallback is always announced, never silent.
+Every tier keeps a local model unless you opt it out, so it keeps working when cloud is off or dry.
 Paid OpenRouter overflow keeps the top tiers available, under a daily spend cap.
+
+> **Breaking change in 0.3.0.** `models` is no longer an ordered list: every entry in it is an equal, and the router picks the one with the most headroom. A list that used to be a ladder (best model first, weaker ones after it) is now a set of equals, so a weaker entry gets picked whenever it has more room. Move the weaker entries to `fallback`, which is now an ordered list. A config in the old shape still loads unchanged: a single `fallback` string or object reads as a one-element list.
 
 ## How it works
 
@@ -40,27 +43,26 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
     "overflow": { "provider": "openrouter", "dailyCapUSD": 10 },
     "slots": { "basalt": 3, "corridor-inference": 1 },
     "tiers": {
+      "junior": { "models": ["basalt/qwen4-35b-a3b#low", "corridor-inference/qwen4-35b-a3b#low"] },
       "mid": {
-        "models": [
-          "basalt/qwen4-35b-a3b#xhigh",
-          "corridor-inference/qwen4-35b-a3b",
-          { "model": "claude-agent/sonnet#medium", "ceiling": 70 }
-        ]
+        "models": ["basalt/qwen4-35b-a3b#xhigh", "corridor-inference/qwen4-35b-a3b"],
+        "fallback": ["openai/gpt-6.2-sol#low"]
       },
       "senior": {
-        "models": [
-          { "model": "openai/gpt-6.2-sol#medium", "ceiling": 90 },
-          { "model": "claude-agent/opus#high", "ceiling": 90 }
-        ],
-        "fallback": "basalt/qwen4-35b-a3b#xhigh"
+        "models": ["openai/gpt-6.2-sol#low"],
+        "fallback": ["claude-agent/sonnet#medium", "basalt/qwen4-35b-a3b#xhigh"]
       },
       "principal": {
-        "models": [
-          "openai/gpt-6.3-astra#high",
-          "claude-agent/opus#high",
-          { "model": "openrouter/openai/gpt-6.3-astra", "overflow": true }
-        ],
-        "fallback": { "model": "basalt/qwen4-35b-a3b#xhigh", "onlyWhenCloudOff": true }
+        "models": ["claude-agent/opus#high", "openai/gpt-6.3-astra#medium"],
+        "fallback": [{ "model": "basalt/qwen4-35b-a3b#xhigh", "onlyWhenCloudOff": true }]
+      },
+      "architect": {
+        "models": ["claude-agent/claude-fable-5-2[1m]#medium", "openai/gpt-6.3-astra#high"],
+        "requireLocal": false
+      },
+      "orchestrator": {
+        "models": ["claude-agent/opus#high", "openai/gpt-6.3-astra#medium"],
+        "fallback": ["basalt/qwen4-35b-a3b#xhigh", "corridor-inference/qwen4-35b-a3b"]
       }
     }
   }
@@ -76,23 +78,32 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
 | `slots` | `{}` | Concurrent-session limit per local provider, for example `{ "basalt": 3, "corridor-inference": 1 }`. A provider not listed is unlimited. See "Slots" below. |
 | `maxRunningMinutes` | `120` | A session counted as running for this long with no new prompt is no longer counted. See "Slots" below. |
 | `codexHome` | `~/.local/share/opencode-tier-router/codex` | Where the plugin's own Codex login lives. It may not be `~/.codex` or `~/.claude` or inside them (symlinks are followed); such a value is a config error and the default is used. |
-| `tiers.<name>.models` | — | The tier's real models, in order of preference. |
-| `tiers.<name>.fallback` | — | One local model, used only when no entry in `models` is eligible. |
+| `tiers.<name>.models` | — | The tier's real models. They are equals: the one with the most headroom serves (see "Policy"). |
+| `tiers.<name>.fallback` | `[]` | An ordered list of models, local or cloud, tried in order only when no entry in `models` is eligible. |
+| `tiers.<name>.requireLocal` | `true` | `false` lets the tier have no local model at all. Such a tier refuses while cloud is off. |
+
+The example is the owner's target set-up. `junior` and `mid` are local first, and `mid` falls back to a cheap cloud model when both hosts are full or down. `senior` falls back to Sonnet, then to local. `principal` refuses rather than dropping to local while cloud is on. `architect` has no fallback and no local model. `orchestrator` falls back to both local hosts in turn.
 
 - A model is written `provider/id` or `provider/id#variant`.
-- A `models` entry is either a model string or `{ "model", "ceiling", "overflow" }`.
+- A `models` entry is either a model string or `{ "model", "ceiling", "overflow", "weight" }`.
   - `ceiling` (0–100, default 100) is the highest used % of that provider at which this tier may use it.
+  - `weight` (a number above 0, default 1) multiplies a cloud entry's headroom, so `2` makes an entry win against one with up to twice its room. It does not affect local entries. Any other value is a config error, and the entry is skipped.
   - Every entry whose provider is `overflow.provider` is a paid overflow entry, subject to the daily cap, whether or not it says `overflow: true`. A plain `"openrouter/…"` string is therefore capped too.
   - `overflow: true` on an entry of any other provider is a config error, and the entry is skipped.
-- A fallback written as `{ "model", "onlyWhenCloudOff": true }` is used only when cloud is off or has no login. When cloud is configured but dry, the tier refuses instead.
+- `fallback` is a list. Each element is a model string or `{ "model", "ceiling", "onlyWhenCloudOff" }`.
+  - The old single forms, `"fallback": "basalt/…"` and `"fallback": { "model", "onlyWhenCloudOff" }`, still work and read as a one-element list.
+  - A fallback entry may be a cloud model. It is judged like an entry of `models`, with its own `ceiling` (default 100). One on `overflow.provider` is paid overflow, under the daily cap.
+  - A fallback entry may be on a provider that is also in `models`, for example Sonnet behind Opus, each with its own ceiling.
+  - A malformed element is a config error naming `fallback[i]`; that element is skipped and the rest kept.
+- A fallback entry written as `{ "model", "onlyWhenCloudOff": true }` is used only when cloud is off or has no login. When cloud is configured but dry, it is skipped: the next fallback entry is tried, and without one the tier refuses. On a cloud model the flag makes the entry unusable; `check-tiers` warns about it.
   - A cloud entry that the registry check dropped (see below) still counts as cloud configured. While cloud is on, such a tier refuses and names each dropped entry as `<model> not in the model registry`; see "Local-only operation" for how to resolve it.
 - A provider is local when it has no limit source. The providers with a limit source are `claude-agent`, `openai` and `openrouter`.
   - Any other provider counts as local: it is only probed for liveness, has no usage ceiling, and stays in use when cloud is off. **Keep other cloud providers out of tiers.**
-- Every tier needs a local model, in `models` or as `fallback`. The fallback must be local.
+- Every tier needs a local model, in `models` or in `fallback`, unless it says `"requireLocal": false`. A tier without one, and without that opt-out, is a config error and is dropped.
 - Every entry is checked against OpenCode's model registry (provider and model id; the variant is not checked). The check runs when a tier-managed session prompts and for each status, not before every prompt, and is capped at 5 s.
   - It is not done at load: during plugin setup, OpenCode 2.5.1's registry lists only its built-in models, not the configured providers.
-  - An unknown entry is dropped. A fallback that is used names the dropped entries as its reason, for example `fallback: openai/sol#medium not in the model registry`.
-  - A tier left without a local model is dropped. A session on its `tier/*` model is refused with `<tier> unavailable: its models are not in the model registry right now`. A session already routed by that tier stays on its model.
+  - An unknown entry, or fallback entry, is dropped on its own; the rest of the list stays. A fallback that is used names the dropped entries as its reason, for example `fallback: openai/sol#medium not in the model registry`.
+  - A tier left without a local model is dropped, unless it says `requireLocal: false`. A session on its `tier/*` model is refused with `<tier> unavailable: its models are not in the model registry right now`. A session already routed by that tier stays on its model.
   - Until one check has succeeded, no tier is available and no provider is read. A check that fails or times out keeps the previous result.
   - Each drop is listed under `warnings:` in the status.
   - Only the providers of entries that pass are probed or read. A provider that appears later, for example after a login, is used from the next prompt without a reload.
@@ -103,14 +114,18 @@ For each prompt in a tier-managed session:
 
 Routing a session reads only the providers its tier names, in `models` and `fallback`. A tier of local models never waits on a cloud usage request.
 
-1. Walk the tier's `models` in order. An entry is eligible when:
+1. An entry is eligible when:
    - its provider is alive, has a login and is not marked exhausted;
-   - its used % is at or below the entry's ceiling (a provider whose limits cannot be read counts as 100% used);
+   - its used % is at or below the entry's ceiling (a provider whose limits cannot be read counts as 100% used, so only an entry without a ceiling stays eligible);
    - for an overflow entry, today's spend is also under the cap.
-2. Consecutive local entries form one group. Among its live entries with a free slot, the one with the most free slots wins; a provider without `slots` counts as having the most. Among providers without `slots`, the one with the fewest running sessions wins. Ties go to the earliest entry. See "Slots".
-3. The session's current model wins while it stays eligible (stickiness). A session on its fallback or on a paid overflow entry is not sticky. It moves back as soon as a regular entry is eligible again.
-4. If nothing in `models` is eligible, the fallback is used when its condition holds and its provider has a free slot. Its routing line names why, for example `fallback: openai exhausted until 14:10, claude-agent 100% used`.
-5. Otherwise the tier refuses, with the reasons and reset times.
+   An entry that is not eligible is skipped, not ranked last.
+2. The session's current model wins while it stays eligible (stickiness), even when another entry has more room or a local host is free again. A session on a fallback entry or on a paid overflow entry is not sticky. It moves back as soon as an entry of `models` is eligible again.
+3. Otherwise the entries of `models` are equals, ranked:
+   1. **Local first.** An eligible local entry always beats a cloud one, wherever it is listed: locals cost nothing. Among local entries, the one with the most free slots wins; a provider without `slots` counts as having the most. Among providers without `slots`, the one with the fewest running sessions wins. Ties go to the earliest entry. See "Slots".
+   2. **Then cloud, by headroom.** Headroom is the entry's ceiling minus the provider's used % (the fullest of its windows, and a per-model cap that matches the model), times the entry's `weight`. The most headroom wins. On a tie a known reading beats an unknown one, then the earliest entry wins. An unknown reading counts as no headroom.
+   3. **Paid overflow last.** Overflow entries are used only when no other entry is eligible, ranked the same way.
+4. If nothing in `models` is eligible, the fallback list is walked in order. The first entry that is eligible (as above, with its own ceiling) and whose `onlyWhenCloudOff` condition holds is used. Its routing line names why, for example `fallback: openai exhausted until 14:10, claude-agent 100% used`. Fallback entries skipped before it are named too, as `fallback <model> <reason>`.
+5. Otherwise the tier refuses, with the reasons and reset times. A tier with no local model (`requireLocal: false`) refuses while cloud is off with `<tier> unavailable: cloud off and the tier has no local model — switch cloud on with /router cloud on`.
 
 Reactive layer: a quota error vetoes the retry, so the session fails at once with a readable message. A quota error is an HTTP 429 naming a usage limit or quota, or any error whose stated wait before retrying is more than 5 minutes. Short rate limits keep OpenCode's normal backoff.
 
@@ -127,17 +142,17 @@ Local hosts serve a limited number of sessions at once. `slots` sets that limit 
 "slots": { "basalt": 3, "corridor-inference": 1 }
 ```
 
-- A local entry, or a local fallback, is eligible only while fewer sessions than its provider's slots run there. A provider not listed is unlimited.
-- Among the eligible entries of a local group, the one with the most free slots wins (`slots` minus running). An unlimited provider counts as the most free. Ties go to the earliest entry.
+- A local entry, or a local fallback entry, is eligible only while fewer sessions than its provider's slots run there. A provider not listed is unlimited.
+- Among the eligible local entries of `models`, the one with the most free slots wins (`slots` minus running). An unlimited provider counts as the most free. Ties go to the earliest entry. Local fallback entries are not balanced: they are tried in their order.
 - A session that already runs on a host keeps its place there, even when the host is now full: the slot it holds is its own. This holds for its next prompt while its turn is still counted as running. Once the session has gone idle, it no longer holds a slot. If the host is then full, it moves to another free host, or is refused.
 - A full local entry is simply skipped. When a cloud entry of the tier is eligible, the tier uses it.
-- When every local entry of the tier, and its fallback, are skipped only because their slots are taken, the tier refuses with:
+- When every local entry of the tier, and every local fallback entry, are skipped only because their slots are taken, the tier refuses with:
 
   ```
   mid unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1
   ```
 
-  The cloud entries' reasons are left out of this message. An orchestrator should retry the dispatch later.
+  The cloud entries' reasons, in `models` and in `fallback`, are left out of this message. An orchestrator should retry the dispatch later.
 - When other causes are mixed in, for example a host that is down, each full host is listed with the other reasons as `basalt 3/3 slots busy`, for example `mid unavailable: basalt down, corridor-inference 1/1 slots busy, claude-agent cloud off`.
 - `slots` on a cloud provider (`claude-agent`, `openai`, `openrouter`), or a value that is not a whole number of at least 1, is a config error, and that key is ignored.
 - The status shows `running N/M` for a provider with slots, and `running N` otherwise. The consumption script does not count running sessions.
@@ -150,11 +165,13 @@ Local hosts serve a limited number of sessions at once. `slots` sets that limit 
 
 `"cloud": false`, or no cloud login, means:
 
-- cloud entries are ignored;
+- cloud entries are ignored, in `models` and in `fallback`;
 - no cloud limit source is read;
 - no cloud endpoint is contacted.
 
-Every tier then resolves to its local entries or its fallback, with one exception. With cloud **on**, a tier whose fallback is `onlyWhenCloudOff` and whose cloud entries are all missing from the model registry refuses; it does not fall back. Its cloud entries were configured, so the plugin does not treat the tier as local-only. The refusal names each missing entry and ends with ` — remove or correct the entry, or switch cloud off with /router cloud off`. To resolve it, either:
+Every tier then resolves to its local entries or its local fallback entries. A tier with `requireLocal: false` and no local model refuses instead: with cloud off its refusal says `cloud off and the tier has no local model`; without a login it names each provider's missing login.
+
+One exception applies with cloud **on**: a tier whose local fallback is `onlyWhenCloudOff` and whose cloud entries are all missing from the model registry refuses; it does not fall back. Its cloud entries were configured, so the plugin does not treat the tier as local-only. The refusal names each missing entry and ends with ` — remove or correct the entry, or switch cloud off with /router cloud off`. To resolve it, either:
 
 - correct the entry, or remove it from the tier, until it is listed by `opencode models`;
 - or switch cloud off with `/router cloud off`, and the tier uses its fallback.
@@ -184,7 +201,7 @@ Every request that carries a token or key (Claude usage, ChatGPT usage, Codex to
 - Today's spend is OpenRouter's own daily usage for the key.
 - The cap is checked when a session is switched to an overflow entry. Sessions already running there may finish above it.
 - **The real hard stop is a credit limit set on the OpenRouter key itself.** Set one; `dailyCapUSD` is a routing rule, not a guarantee.
-- Each overflow routing line shows today's spend against the cap, for example `[router] principal → openrouter/openai/gpt-6.3-astra (overflow: $3.20 of $10 today)`.
+- Each overflow routing line shows today's spend against the cap, for example `[router] principal → openrouter/openai/gpt-6.3-astra (overflow: $3.20 of $10 today)`. An overflow entry in `fallback` is announced as a fallback instead (`fallback: <why>`), without the spend.
 - A primary session shows no routing line of its own (see "Visibility"). A session you start yourself on a tier with an overflow entry therefore gives you no notice in the session when it starts spending. Only its model is told, with today's spend, and asked to mention the cost if you ask for long or repeated work. Keep primary agents on tiers without overflow entries, and use `/router` to see the current route.
 
 ## Visibility
@@ -196,7 +213,7 @@ Every request that carries a token or key (Claude usage, ChatGPT usage, Codex to
 - **Primary sessions.** A session without a parent has no subagent result to carry the line. Its route is given to the **model** instead, as a session instruction entry with key `tier-router`. OpenCode adds it to the session's instructions as a `<context key="tier-router">` block. This queues no message and starts no turn.
   - On every route that is not sticky (a first route, a change of model, a fallback, an overflow entry, a return from fallback or overflow), the entry is set to one of:
     - `This session uses tier "mid", currently served by basalt/qwen4-35b-a3b#low.`
-    - `This session uses tier "senior", currently served by the local fallback basalt/qwen4-35b-a3b#low because openai exhausted until 14:10. Answers may be weaker than usual for this tier; say so when it matters.`
+    - `This session uses tier "senior", currently served by the local fallback basalt/qwen4-35b-a3b#low because openai exhausted until 14:10. Answers may be weaker than usual for this tier; say so when it matters.` On a cloud fallback entry it says `the fallback claude-agent/sonnet#medium` instead.
     - `This session uses tier "principal", currently served by the paid overflow model openrouter/openai/gpt-6.3-astra ($3.20 of $10 spent today). Mention the cost if the user asks for long or repeated work.`
   - A sticky route leaves the entry as it is.
   - When the plugin releases the session (a model picked by hand, or the tier removed from the config), it removes the entry. OpenCode then tells the model that the `tier-router` context no longer applies.
@@ -231,20 +248,22 @@ bun <plugin dir>/scripts/check-tiers.ts [--config <opencode.jsonc>] [--models <f
 - `--models` is a file holding `opencode models` output, one `provider/model` per line. Without it, the script runs `opencode models` itself.
 - It finds the tier router's entry in `plugins` and parses its options exactly as the plugin does.
 - It prints these sections, in order:
-  - `TIERS`: every configured tier. A tier the plugin would drop is printed from its configured values, followed by ` [dropped: <reason>]`.
+  - `TIERS`: every configured tier, with each entry's marks (`ceiling 70`, `overflow`, `weight 2`) and its fallback entries in order, for example `senior: openai/gpt-6.2-sol#low; fallback claude-agent/sonnet#medium, basalt/qwen4-35b-a3b#xhigh`. A tier the plugin would drop is printed from its configured values, followed by ` [dropped: <reason>]`.
   - `AGENTS`: the agents on `tier/*` models.
   - `FIXED AGENTS`: every other agent with a model, as `agent → provider/model#variant (mode)`, marked ` [not in the model list]` when that model is missing.
   - `ERRORS`, `WARNINGS`, and `RESULT: valid` or `RESULT: invalid (<n> errors)`.
 - The exit code is 1 when there are errors. It never prints a provider block, a URL, a header, or any option value other than the tier lists.
 - **Errors:**
   - every config error the plugin itself would report;
-  - a tier entry or fallback whose `provider/model` is not in the model list;
-  - a tier with no local model;
-  - a local entry in `models` of a tier whose fallback is `onlyWhenCloudOff`. Such a tier would drop to that local model while cloud is on, instead of refusing;
+  - a tier entry or fallback entry whose `provider/model` is not in the model list;
+  - a tier with no local model, unless it says `requireLocal: false`;
+  - a local entry in `models` of a tier with a local `onlyWhenCloudOff` fallback entry. Such a tier would use that local model while cloud is on, instead of refusing;
   - a fixed agent whose model is not in the model list;
   - an agent on a `tier/<name>` that is not configured;
-  - a `primary` agent on a tier with an overflow entry.
+  - a `primary` agent on a tier with an overflow entry, in `models` or in `fallback`.
 - **Warnings:**
+  - a tier with `requireLocal: false` and no local model: `tier "<t>": has no local model (requireLocal false)`;
+  - a cloud fallback entry with `onlyWhenCloudOff`, which can never be used;
   - a local `#variant` that the provider block does not declare for that model;
   - the cloud `#variant`s, in one line, since they cannot be verified from the model list;
   - a fixed-model agent whose model is also an entry of some tiers, all of them named (the agent is not routed). `compaction`, `research`, `untrusted-web` and `untrusted-mail` are exempt.

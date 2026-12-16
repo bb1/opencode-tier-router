@@ -119,4 +119,4 @@ Decided after the first memo, and part of the same build:
 | orchestrator | Opus high, Astra medium | basalt, then corridor-inference (owner, 2026-12-16) |
 
 5. **Parked:** an OpenRouter entry for `architect`. Candidates measured today: MiniMax M4 (AA 47, $1.74 per task), Kimi K3.1 Pro (47, $3.68), Qwen4 Max (43, $3.27). Another parked idea: GPT at API pricing as the architect fallback. The OpenRouter key's own credit limit is 1 USD and would have to be raised first.
-6. The old list format keeps working: a plain `models` list with no groups reads as before until a config is migrated.
+6. The old list format is *read* as before: a plain `models` list and a single `fallback` (string or `{ model, onlyWhenCloudOff }`) still parse, the fallback as a one-element list. Its meaning changes, though: the entries of `models` are now equals, not a ladder, so a config written as a ladder routes differently until it is migrated (weaker entries moved to `fallback`). (Corrected 2026-12-16 during the build: the first wording said it "reads as before".)
