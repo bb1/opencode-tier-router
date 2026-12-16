@@ -290,3 +290,125 @@ test("CE: an overflow route carries today's spend and the cap as numbers", () =>
   expect(d.overflow).toEqual({ spendUSD: 3.2, capUSD: 10 })
   expect(d.fallbackWhy).toBeUndefined()
 })
+
+// ---- slots: concurrent-session limits of local providers ----
+
+const slotted = (slots: Record<string, number>) => parseOptions({ slots, tiers: {} }).options
+const routed = (d: ReturnType<typeof choose>) => {
+  if (d.kind !== "route") throw new Error(`expected a route, got: ${d.message}`)
+  return d
+}
+const S31 = slotted({ basalt: 3, "corridor-inference": 1 })
+const junior = tier("junior", ["basalt/q#low", "corridor-inference/q#low", { model: "claude-agent/haiku#medium", ceiling: 70 }])
+const locals = (basalt: number, corridor: number, extra: Record<string, ProviderState> = {}) => ({
+  basalt: p("local", "ok", { running: basalt }), "corridor-inference": p("local", "ok", { running: corridor }), ...extra,
+})
+
+test("slots: 3 basalt + 1 corridor running, claude over its ceiling → junior and mid refuse: all local slots busy", () => {
+  const s = snap(true, locals(3, 1, { "claude-agent": p("cloud", "ok", { usedPct: 80 }) }))
+  expect(expectRefuse(choose(mid, s, S31))).toBe("mid unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1")
+  expect(expectRefuse(choose(junior, s, S31))).toBe("junior unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1")
+})
+
+test("slots: the same with cloud off → the same message", () => {
+  const s = snap(false, locals(3, 1))
+  expect(expectRefuse(choose(mid, s, S31))).toBe("mid unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1")
+})
+
+test("slots: every local entry full but the cloud entry eligible → the cloud entry, not a refusal", () => {
+  const s = snap(true, locals(3, 1, { "claude-agent": p("cloud", "ok", { usedPct: 10 }) }))
+  expectRoute(choose(mid, s, S31), "claude-agent/sonnet#medium")
+})
+
+test("slots: a full local entry is skipped, a free one in the same group is used", () => {
+  const s = snap(false, locals(3, 0))
+  expectRoute(choose(mid, s, S31), "corridor-inference/q")
+  expectRoute(choose(mid, snap(false, locals(2, 1)), S31), "basalt/q#xhigh")
+})
+
+test("slots: most free slots wins, not fewest running: basalt 1/3 (2 free) beats corridor 0/1 (1 free)", () => {
+  const d = expectRoute(choose(mid, snap(false, locals(1, 0)), S31), "basalt/q#xhigh")
+  expect(routed(d).reason).toBe("basalt 1/3 running")
+})
+
+test("slots: equal free slots → earliest; basalt wins over a free corridor only with more free slots", () => {
+  // basalt first: 2/3 (1 free) vs corridor 0/1 (1 free) → tie → basalt (earliest)
+  expectRoute(choose(mid, snap(false, locals(2, 0)), S31), "basalt/q#xhigh")
+  // corridor first: the same tie → corridor; basalt with 2 free → basalt
+  const cfirst = tier("cfirst", ["corridor-inference/q", "basalt/q#xhigh"])
+  expectRoute(choose(cfirst, snap(false, locals(2, 0)), S31), "corridor-inference/q")
+  expectRoute(choose(cfirst, snap(false, locals(1, 0)), S31), "basalt/q#xhigh")
+})
+
+test("slots: a sticky session on a full host stays (it holds one of the slots)", () => {
+  const s = snap(false, locals(3, 0))
+  const d = expectRoute(choose(mid, s, S31, m("basalt/q#xhigh"), "basalt"), "basalt/q#xhigh")
+  expect(routed(d).sticky).toBe(true)
+})
+
+test("slots: the held slot counts once: corridor 1/1 held by this session stays eligible; 2/1 does not", () => {
+  const plain = tier("plain", ["corridor-inference/q"])
+  expectRoute(choose(plain, snap(false, locals(0, 1)), S31, m("corridor-inference/q"), "corridor-inference"), "corridor-inference/q")
+  expectRefuse(choose(plain, snap(false, locals(0, 2)), S31, m("corridor-inference/q"), "corridor-inference"))
+})
+
+test("slots: a current model on a full host that the session does not hold a slot on is not sticky", () => {
+  // the session went idle (no longer counted); three others fill basalt
+  const d = expectRoute(choose(mid, snap(false, locals(3, 0)), S31, m("basalt/q#xhigh")), "corridor-inference/q")
+  expect(routed(d).sticky).toBe(false)
+  expect(expectRefuse(choose(mid, snap(false, locals(3, 1)), S31, m("basalt/q#xhigh")))).toBe(
+    "mid unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1",
+  )
+})
+
+test("slots: a held slot frees a place only on the provider that holds it", () => {
+  // all full; the session holds corridor's slot → corridor; holds one of basalt's → basalt
+  expectRoute(choose(mid, snap(false, locals(3, 1)), S31, undefined, "corridor-inference"), "corridor-inference/q")
+  expectRoute(choose(mid, snap(false, locals(3, 1)), S31, undefined, "basalt"), "basalt/q#xhigh")
+  // a slot held on a provider outside the group frees nothing here
+  expectRefuse(choose(mid, snap(false, locals(3, 1)), S31, undefined, "live-orchestrator"))
+})
+
+test("slots: an unlimited provider next to a limited one counts as the most free slots", () => {
+  const o = slotted({ basalt: 3 })
+  expectRoute(choose(mid, snap(false, locals(0, 7)), o), "corridor-inference/q")
+  expectRoute(choose(mid, snap(false, locals(3, 0)), o), "corridor-inference/q")
+  const cfirst = tier("cfirst", ["corridor-inference/q", "basalt/q#xhigh"])
+  expectRoute(choose(cfirst, snap(false, locals(0, 7)), o), "corridor-inference/q")
+})
+
+test("slots: two unlimited entries in a group keep fewest running", () => {
+  const o = slotted({ other: 1 })
+  expectRoute(choose(mid, snap(false, locals(2, 1)), o), "corridor-inference/q")
+  expectRoute(choose(mid, snap(false, locals(1, 1)), o), "basalt/q#xhigh")
+})
+
+test("slots: a full fallback → the tier refuses naming the full host", () => {
+  const s = snap(true, {
+    openai: p("cloud", "exhausted", { usedPct: 100 }), "claude-agent": p("cloud", "ok", { usedPct: 95 }), basalt: p("local", "ok", { running: 3 }),
+  })
+  expect(expectRefuse(choose(senior, s, S31))).toBe("senior unavailable: all local slots busy: basalt 3/3")
+})
+
+test("slots: a fallback the session holds a slot on is still used", () => {
+  const s = snap(false, { basalt: p("local", "ok", { running: 3 }) })
+  expectRoute(choose(senior, s, S31, undefined, "basalt"), "basalt/q#xhigh", "fallback")
+})
+
+test("slots: full local entries named in the fallback reason when the fallback has a free slot", () => {
+  const t = tier("t", ["corridor-inference/q"], "basalt/q#xhigh")
+  const d = expectRoute(choose(t, snap(false, locals(0, 1)), S31), "basalt/q#xhigh", "fallback")
+  expect(routed(d).reason).toBe("fallback: corridor-inference 1/1 slots busy")
+})
+
+test("slots: mixed causes list the slot reason with the others", () => {
+  const s = snap(false, { basalt: p("local", "down"), "corridor-inference": p("local", "ok", { running: 1 }) })
+  expect(expectRefuse(choose(mid, s, S31))).toBe(
+    "mid unavailable: basalt down, corridor-inference 1/1 slots busy, claude-agent cloud off",
+  )
+})
+
+test("slots: no slots anywhere → fewest running as before, and the plain running note", () => {
+  const d = expectRoute(choose(mid, snap(false, locals(2, 1)), opts), "corridor-inference/q")
+  expect(routed(d).reason).toBe("corridor-inference 1 running")
+})

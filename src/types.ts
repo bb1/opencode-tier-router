@@ -11,6 +11,8 @@ export type Options = {
   overflow: { provider: string; dailyCapUSD: number }
   cooldownMinutes: number
   codexHome: string
+  /** Concurrent-session limit per local provider; a provider not listed is unlimited. */
+  slots: Record<string, number>
   tiers: Record<string, Tier>
 }
 /**
@@ -61,3 +63,7 @@ export const sameModel = (a: ModelRef, b: ModelRef): boolean =>
 /** "provider/id#variant", or "provider/id" without a variant. */
 export const formatModel = (m: ModelRef): string =>
   m.variant === undefined ? `${m.providerID}/${m.id}` : `${m.providerID}/${m.id}#${m.variant}`
+
+/** The provider's concurrent-session limit, or undefined when it has none (unlimited). */
+export const slotsOf = (opts: Pick<Options, "slots">, providerID: string): number | undefined =>
+  opts.slots !== undefined && Object.hasOwn(opts.slots, providerID) ? opts.slots[providerID] : undefined

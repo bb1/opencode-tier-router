@@ -100,3 +100,10 @@ test("A4: after the tiers, a line `managed sessions: N`; warnings still come las
   expect(managed).toBe("managed sessions: 3")
   expect(out.endsWith("managed sessions: 3\n\nwarnings:\n  x")).toBe(true)
 })
+
+test("slots: a provider with slots shows running N/M, one without shows running N", () => {
+  const { options: o } = parseOptions({ slots: { basalt: 3 }, tiers: {} })
+  const out = formatStatus(snap, o, [], 0)
+  expect(out).toMatch(/^basalt\s+ok\s+running 2\/3$/m)
+  expect(out).toMatch(/^corridor-inference\s+ok\s+running 0$/m)
+})

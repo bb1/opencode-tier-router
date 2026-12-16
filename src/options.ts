@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve, sep } from "node:path"
-import { formatModel, isCloud, type Entry, type Fallback, type ModelRef, type Options, type Tier } from "./types.ts"
+import { formatModel, isCloud, TIER_PROVIDER, type Entry, type Fallback, type ModelRef, type Options, type Tier } from "./types.ts"
 
 /** Splits "provider/id#variant" on the first "/" and the last "#". Throws when there is no "/". */
 export function parseModel(s: string): ModelRef {
@@ -69,6 +69,7 @@ export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { op
     overflow: { ...DEFAULTS.overflow },
     cooldownMinutes: DEFAULTS.cooldownMinutes,
     codexHome: defaultCodexHome(env.home),
+    slots: {},
     tiers: {},
   }
   if (!isRecord(raw)) {
@@ -91,6 +92,7 @@ export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { op
     } else options.codexHome = raw.codexHome
   }
   if (raw.overflow !== undefined) parseOverflow(raw.overflow, options, errors)
+  if (raw.slots !== undefined) options.slots = parseSlots(raw.slots, errors)
 
   if (!isRecord(raw.tiers)) {
     errors.push("\"tiers\" must be an object of tier name to tier")
@@ -116,6 +118,29 @@ function parseOverflow(raw: unknown, options: Options, errors: string[]): void {
     if (isNonNegative(raw.dailyCapUSD)) options.overflow.dailyCapUSD = raw.dailyCapUSD
     else errors.push("\"overflow.dailyCapUSD\" must be a number >= 0")
   }
+}
+
+/**
+ * `{ "<local provider>": <whole number >= 1> }`. A key on a cloud provider (or the tier placeholder)
+ * or with any other value is an error, and that key is ignored. Keys are stored as own properties,
+ * so `__proto__` or `constructor` are plain provider names.
+ */
+function parseSlots(raw: unknown, errors: string[]): Record<string, number> {
+  if (!isRecord(raw)) {
+    errors.push("\"slots\" must be an object of local provider to a whole number >= 1; ignored")
+    return {}
+  }
+  const kept: [string, number][] = []
+  for (const [providerID, value] of Object.entries(raw)) {
+    if (isCloud(providerID) || providerID === TIER_PROVIDER) {
+      errors.push(`"slots.${providerID}": only local providers have slots; ignored`)
+    } else if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+      errors.push(`"slots.${providerID}" must be a whole number >= 1; ignored`)
+    } else {
+      kept.push([providerID, value])
+    }
+  }
+  return Object.fromEntries(kept)
 }
 
 function parseTier(name: string, raw: unknown, overflowProvider: string, errors: string[]): Tier | undefined {

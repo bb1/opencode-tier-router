@@ -1,10 +1,11 @@
 import { choose, formatReset } from "./policy.ts"
-import { formatModel, type Options, type ProviderState, type Snapshot } from "./types.ts"
+import { formatModel, slotsOf, type Options, type ProviderState, type Snapshot } from "./types.ts"
 
 /**
  * The router's status as plain text, in this order: `cloud: on` or `cloud: off`;
  * one line per provider in snapshot order
- * (`name  state  used%  resets <time>  running N  spend $x of $cap today`,
+ * (`name  state  used%  resets <time>  running N  spend $x of $cap today`, `running N/M` for a
+ * provider with M slots,
  * each part only when known, plus the detail when the state is not ok); a blank
  * line; one line per tier with the model `choose` picks now (no current model)
  * and why, or why it is unavailable; a blank line and `managed sessions: N`; then
@@ -16,7 +17,7 @@ export function formatStatus(snap: Snapshot, opts: Options, errors: string[], ma
   const stateWidth = Math.max(0, ...providers.map(([, st]) => st.state.length))
   const lines = [`cloud: ${snap.cloud ? "on" : "off"}`]
   for (const [name, st] of providers) {
-    lines.push([name.padEnd(nameWidth), st.state.padEnd(stateWidth), ...providerParts(st, snap.at, opts)].join("  ").trimEnd())
+    lines.push([name.padEnd(nameWidth), st.state.padEnd(stateWidth), ...providerParts(name, st, snap.at, opts)].join("  ").trimEnd())
   }
 
   lines.push("")
@@ -36,11 +37,12 @@ export function formatStatus(snap: Snapshot, opts: Options, errors: string[], ma
   return lines.join("\n")
 }
 
-function providerParts(st: ProviderState, at: number, opts: Options): string[] {
+function providerParts(name: string, st: ProviderState, at: number, opts: Options): string[] {
   const parts: string[] = []
   if (st.usedPct !== undefined) parts.push(Number.isFinite(st.usedPct) ? `${Math.round(st.usedPct)}%` : "?%")
   if (st.resetsAt !== undefined) parts.push(`resets ${formatReset(st.resetsAt, at)}`)
-  parts.push(`running ${st.running}`)
+  const slots = slotsOf(opts, name)
+  parts.push(slots === undefined ? `running ${st.running}` : `running ${st.running}/${slots}`)
   if (st.spendTodayUSD !== undefined) {
     const spend = Number.isFinite(st.spendTodayUSD) ? `$${st.spendTodayUSD.toFixed(2)}` : "$?"
     parts.push(`spend ${spend} of $${opts.overflow.dailyCapUSD} today`)

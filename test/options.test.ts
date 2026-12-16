@@ -143,3 +143,54 @@ test("B2: neighbours of the forbidden directories are accepted", () => {
     expect(options.codexHome).toBe(ok)
   }
 })
+
+// ---- slots: concurrent-session limits of local providers ----
+
+test("slots: default is {} (every provider unlimited)", () => {
+  const { options, errors } = parseOptions({ tiers: {} })
+  expect(errors).toEqual([])
+  expect(options.slots).toEqual({})
+})
+
+test("slots: whole numbers >= 1 on local providers are kept", () => {
+  const { options, errors } = parseOptions({ slots: { basalt: 3, "corridor-inference": 1 }, tiers: {} })
+  expect(errors).toEqual([])
+  expect(options.slots).toEqual({ basalt: 3, "corridor-inference": 1 })
+})
+
+test("slots: a non-object is an error and the default stays", () => {
+  for (const bad of [3, "basalt", [1], null]) {
+    const { options, errors } = parseOptions({ slots: bad, tiers: {} })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('"slots"')
+    expect(options.slots).toEqual({})
+  }
+})
+
+test("slots: a cloud provider is an error and only that key is ignored", () => {
+  const { options, errors } = parseOptions({ slots: { basalt: 2, openai: 3, "claude-agent": 1, openrouter: 1 }, tiers: {} })
+  expect(errors).toHaveLength(3)
+  expect(errors[0]).toContain('"slots.openai"')
+  expect(errors[0]).toContain("local")
+  expect(options.slots).toEqual({ basalt: 2 })
+})
+
+test("slots: the tier placeholder provider is an error", () => {
+  const { options, errors } = parseOptions({ slots: { tier: 1 }, tiers: {} })
+  expect(errors).toHaveLength(1)
+  expect(options.slots).toEqual({})
+})
+
+test("slots: a value that is not a whole number >= 1 is an error and that key is ignored", () => {
+  const { options, errors } = parseOptions({ slots: { a: 0, b: -1, c: 1.5, d: "2", e: Number.NaN, f: Infinity, g: null, basalt: 1 }, tiers: {} })
+  expect(errors).toHaveLength(7)
+  for (const e of errors) expect(e).toContain("whole number >= 1")
+  expect(options.slots).toEqual({ basalt: 1 })
+})
+
+test("slots: a reserved key such as __proto__ or constructor is stored as an own key", () => {
+  const { options, errors } = parseOptions(JSON.parse('{"slots":{"__proto__":2,"constructor":1},"tiers":{}}'))
+  expect(errors).toEqual([])
+  expect(Object.hasOwn(options.slots, "__proto__")).toBe(true)
+  expect(Object.hasOwn(options.slots, "constructor")).toBe(true)
+})

@@ -126,6 +126,11 @@ export class LimitBoard {
     this.sessions.set(sessionID, providerID)
   }
 
+  /** The provider the session counts as running on, or undefined when it is not counted. */
+  counted(sessionID: string): string | undefined {
+    return this.sessions.get(sessionID)
+  }
+
   /** The session no longer counts as running. Unknown sessions are ignored. */
   finished(sessionID: string): void {
     this.sessions.delete(sessionID)

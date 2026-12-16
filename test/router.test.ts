@@ -89,6 +89,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
       started(sessionID, providerID) { calls.started.push([sessionID, providerID]); counted.set(sessionID, providerID) },
       finished(sessionID) { calls.finished.push(sessionID); counted.delete(sessionID) },
       recount: (snap) => snap, // running counts come from `providers` in these tests
+      counted: (sessionID) => counted.get(sessionID),
     },
     now: () => NOW,
     log: (line) => void calls.logs.push(line),
@@ -966,4 +967,56 @@ test("CE: a release resolves with kind released, whether the session is primary,
 test("A5: a session the router does not manage resolves with undefined", async () => {
   const { router } = setup("openai/sol#medium")
   expect(await router.onPrompt(S)).toBeUndefined()
+})
+
+// ---- slots ----
+
+const SLOTTED = (() => {
+  const { options, errors } = parseOptions({ slots: { "corridor-inference": 1 }, tiers: { plain: { models: ["corridor-inference/q"] } } })
+  if (errors.length > 0) throw new Error(errors.join("; "))
+  return options
+})()
+
+test("slots: the router passes the provider the session holds a slot on, so a sticky session on a full host stays", async () => {
+  const { router, env, calls } = setup("tier/plain", { options: SLOTTED })
+  env.providers = { "corridor-inference": p("local", "ok", { running: 0 }) }
+  expect((await router.onPrompt(S))?.kind).toBe("routed")
+  env.providers = { "corridor-inference": p("local", "ok", { running: 1 }) } // this session
+  const second = await router.onPrompt(S)
+  expect(second?.kind === "routed" && second.sticky).toBe(true)
+  expect(calls.started).toEqual([[S, "corridor-inference"], [S, "corridor-inference"]])
+})
+
+test("slots: once the session went idle its slot is free for others; a full host then refuses it", async () => {
+  const { router, env } = setup("tier/plain", { options: SLOTTED })
+  env.providers = { "corridor-inference": p("local", "ok", { running: 0 }) }
+  await router.onPrompt(S)
+  router.onIdle(S)
+  env.providers = { "corridor-inference": p("local", "ok", { running: 1 }) } // another session took the slot
+  const err = await router.onPrompt(S).catch((e: unknown) => e)
+  expect(err).toBeInstanceOf(RouterRefusal)
+  expect((err as Error).message).toBe("plain unavailable: all local slots busy: corridor-inference 1/1")
+})
+
+test("slots: with the real board, a second session on a 1-slot host is refused until the first is idle", async () => {
+  const board = new LimitBoard({
+    sources: [], probes: [{ providerID: "corridor-inference", alive: async () => true }],
+    hasLogin: async () => false, now: () => NOW,
+  })
+  const models = new Map<string, ModelRef>()
+  const deps: RouterDeps = {
+    async getSession(id) { return { id, parentID: "parent", model: models.get(id) ?? m("tier/plain") } },
+    async switchModel(id, model) { models.set(id, model) },
+    async removeSession() {},
+    async hasHistory() { return true },
+    registry: { async refresh() {}, missing: () => false },
+    store: { async get() { return undefined }, async set() {}, async remove() {} },
+    board, now: () => NOW, log: () => {},
+  }
+  const router = createRouter(() => SLOTTED, deps)
+  expect((await router.onPrompt("a"))?.kind).toBe("routed")
+  const err = await router.onPrompt("b").catch((e: unknown) => e)
+  expect((err as Error).message).toBe("plain unavailable: all local slots busy: corridor-inference 1/1")
+  router.onIdle("a")
+  expect((await router.onPrompt("b"))?.kind).toBe("routed")
 })

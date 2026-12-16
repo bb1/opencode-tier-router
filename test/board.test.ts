@@ -423,3 +423,14 @@ test("D1: windows and the key's credit figures reach the provider state; a mark 
   b.markExhausted("claude-agent", T0 + 60 * SEC, "quota error")
   expect((await b.snapshot(true)).providers["claude-agent"]!).toMatchObject({ state: "exhausted", windows })
 })
+
+test("counted(): the provider a session counts as running on, undefined once finished or never started", () => {
+  const { b } = board()
+  expect(b.counted("s1")).toBeUndefined()
+  b.started("s1", "basalt")
+  expect(b.counted("s1")).toBe("basalt")
+  b.started("s1", "corridor-inference")
+  expect(b.counted("s1")).toBe("corridor-inference")
+  b.finished("s1")
+  expect(b.counted("s1")).toBeUndefined()
+})

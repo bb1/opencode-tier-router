@@ -20,7 +20,7 @@ export type RouterDeps = {
    */
   registry: { refresh(): Promise<void>; missing(tier: string): boolean }
   store: { get(key: string): Promise<unknown>; set(key: string, v: unknown): Promise<void>; remove(key: string): Promise<void> }
-  board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "started" | "finished">
+  board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "started" | "finished" | "counted">
   now: () => number
   /** One complete log line. Never given a secret. */
   log: (line: string) => void
@@ -202,8 +202,10 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     const tier = options.tiers[tierName]!
     // Only the providers this tier names are read. Running counts as of now, and `started` with no
     // await in between: sessions routed at the same time see each other and spread over a local group.
+    // `held`: the provider this session already counts as running on (a slot it holds), read with the counts.
     const snap = deps.board.recount(await deps.board.snapshot(on, providersOf(tier)))
-    const decision = choose(tier, snap, { ...options, cloud: on }, current)
+    const held = deps.board.counted(sessionID)
+    const decision = choose(tier, snap, { ...options, cloud: on }, current, held)
     if (decision.kind === "refuse") throw new RouterRefusal(decision.message)
     deps.board.started(sessionID, decision.model.providerID)
 
