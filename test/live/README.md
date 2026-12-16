@@ -220,3 +220,40 @@ Code at `cf7e54a` (`feat: per-provider slots for local entries`, `feat: running 
 - Refused children: the orchestrator session has 4 child sessions in `session_v2` (a, b, c, e). The refused D and F were removed.
 - Server log: no `level=ERROR` line; no `running count expired` line (no turn ran 120 minutes).
 - Not checked live: the expiry itself (it needs a turn counted for over `maxRunningMinutes`; unit tests cover it with an injected clock).
+
+## Tier semantics, 2026-12-16 (branch `feat/tier-semantics`)
+
+Code: `src/` at `51600c0` (`feat: wiring, check and consumption follow the fallback list`); `eb088df` changed only docs. OpenCode 2.5.1, isolated instance, `--standalone`. `scripts/isolated.sh` was not changed.
+
+**Fake cloud providers.** Checks (a) and (b) need cloud entries that are eligible, with readings the test controls, and no real cloud login may be read. Two pieces outside the repo did that; neither is released:
+
+- **A plugin copy**, `$LIVE/plugin-fake`: `src/`, `skills/` and `package.json` copied from the checkout, `node_modules` symlinked. Only `src/index.ts` differs. Its three cloud limit sources are replaced by fakes that read `{ "<provider>": <reading> }` from the file named in `TIER_ROUTER_FAKE_USAGE` (cache 1 s). Its login check is "the provider has a reading in that file". The real Claude, ChatGPT and OpenRouter sources and the Claude credential check are never constructed or called. This follows the precedent of Step 5's `plugin-failclosed` copy.
+- **A config helper**, `$LIVE/helpers/tiers.ts`. It rewrites the config that `isolated.sh` wrote:
+  - providers `claude-agent` (models `opus`, `sonnet`) and `openai` (model `astra`) are copies of the `live-orchestrator` block, so model calls on them go to the local host, which `--closed-local` leaves open;
+  - two tiers, and one subagent per tier:
+    - `pair`: `models: ["claude-agent/opus", "openai/astra"]`, `requireLocal: false`;
+    - `ladder`: `models: ["basalt/qwen4-35b-a3b#low"]`, `fallback: [{ "model": "claude-agent/sonnet", "ceiling": 70 }, "corridor-inference/qwen4-35b-a3b"]`.
+  - It prints no provider block.
+
+`RUN` = `opencode run --standalone --archived --auto --print-logs -m live-orchestrator/qwen4-35b-a3b#low`. Each run was one orchestrator prompt with numbered steps, under `strace -f -qq -e trace=connect`. Routing lines were read from the orchestrator's answer and from `session_part` in `opencode.db`. Router records were read from `kv`.
+
+| # | Setup | Steps | Observed | Result |
+|---|---|---|---|---|
+| a | `isolated.sh $LIVE/a --cloud-on --plugin $LIVE/plugin-fake`, helper; readings: claude-agent 60%, openai 20% | 1. `router_status`; 2. subagent `pair`; 3. bash: replace the readings with claude-agent 10%, openai 50%, `sleep 3`; 4. `router_status`; 5. subagent `pair`, new session | Status 1: `pair → openai/astra (openai 20% used)`. Dispatch 1: `[router] pair → openai/astra (openai 20% used)`; reply `A`. Status 2: `pair → claude-agent/opus (claude-agent 10% used)`. Dispatch 2: `[router] pair → claude-agent/opus (claude-agent 10% used)`; reply `B`. The equal with more headroom served each new session; the first entry was not preferred. | PASS |
+| b | `isolated.sh $LIVE/b --cloud-on --closed-local --plugin $LIVE/plugin-fake`, helper; readings: claude-agent 40% | 1. `router_status`; 2. subagent `ladder`; 3. bash: claude-agent to 75%, `sleep 3`; 4. `router_status`; 5. subagent `ladder`, new session | Status 1: `ladder → claude-agent/sonnet (fallback: basalt down)`. Dispatch 1, tool result line 1: `[router] ladder → claude-agent/sonnet (fallback: basalt down)`; the child replied `A` through the fake provider. Record `{"tier":"ladder","current":{"providerID":"claude-agent","id":"sonnet"},"via":"fallback"}`. Status 2: `ladder: unavailable (basalt down, fallback claude-agent/sonnet 75% used > ceiling 70%, fallback corridor-inference/qwen4-35b-a3b down)`. Dispatch 2: the tool error is `ladder unavailable: basalt down, fallback claude-agent/sonnet 75% used > ceiling 70%, fallback corridor-inference/qwen4-35b-a3b down`. The cloud fallback was used below its ceiling and skipped above it, and the list was walked in order. | PASS |
+| c | `isolated.sh $LIVE/c` (defaults: `cloud: false`, the plugin from the checkout), helper | 1. `router_status`; 2. subagent `pair` | Status: `cloud: off`; `pair: unavailable (cloud off and the tier has no local model — switch cloud on with /router cloud on)`. Dispatch: the tool error is the same text, `pair unavailable: cloud off and the tier has no local model — switch cloud on with /router cloud on`. `session_v2` holds only the orchestrator session: the refused child was removed. | PASS |
+
+**Connections** (`connect()`; destinations classified by address range, no address recorded):
+
+| Run | loopback | local hosts (tailnet / private) | port 443 | DNS | cloud hosts |
+|---|---|---|---|---|---|
+| a | 7 | 11 / 1 | 0 | 0 | 0 |
+| b | 9 | 8 / 0 | 4, all to `opencode.ai` addresses (OpenCode's model catalog) | 1 | 0 |
+| c | 7 | 6 / 1 | 4, all to `opencode.ai` addresses | 1 | 0 |
+
+"Cloud hosts" covers `api.openai.com`, `chatgpt.com`, `auth.openai.com`, `claude.ai`, `api.anthropic.com` and `openrouter.ai`, each resolved with `getent ahosts` at run time.
+
+- The server log had no `level=ERROR` line in any run.
+- In (c) the real plugin had a cloud entry on `claude-agent` with a Claude Code login present on the machine. Cloud was off, so neither was read.
+
+Not checked live: an overflow fallback entry against the daily cap, and the `onlyWhenCloudOff` walk past a flagged entry to the next one. The unit tests in `test/policy.test.ts` cover both.
