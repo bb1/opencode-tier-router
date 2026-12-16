@@ -99,3 +99,24 @@ The plugin registers the primary agent `orchestrator` on `tier/orchestrator` thr
 ## Left to the builder
 
 Exact thresholds beyond the defaults, wording of recommendations, the choice between extending `router_status` and a sibling tool, and the shape of the typed board facts.
+
+## Addendum 2026-12-16: tier list semantics (owner decisions)
+
+Decided after the first memo, and part of the same build:
+
+1. **Every entry in `models` is an equal.** The router picks the member with the most headroom (ceiling minus the provider's fullest window); local members are balanced by free slots. A blocked or over-ceiling member is skipped. `weight` per member is optional, default 1.
+2. **`fallback` is an ordered list**, tried in sequence only when nothing in `models` is usable, and announced as a fallback. It may hold cloud entries. Entries of clearly different quality belong in `fallback`, not in `models`.
+3. **A tier may opt out of the local-model rule** (`"requireLocal": false`); `check-tiers` accepts it. With cloud off such a tier refuses.
+4. **Target tier lists:**
+
+| Tier | `models` (equals) | `fallback` (in order) |
+|---|---|---|
+| junior | basalt, corridor | none |
+| mid | basalt, corridor | `openai/gpt-6.2-sol#low` |
+| senior | `openai/gpt-6.2-sol#low` | `claude-agent/sonnet#medium`, then basalt |
+| principal | Opus high, Astra medium | basalt, only when cloud is off |
+| architect | Fable medium, Astra high | **none** (owner: try without, the weekly buffer is the safety margin); `requireLocal: false` |
+| orchestrator | Opus high, Astra medium | basalt |
+
+5. **Parked:** an OpenRouter entry for `architect`. Candidates measured today: MiniMax M4 (AA 47, $1.74 per task), Kimi K3.1 Pro (47, $3.68), Qwen4 Max (43, $3.27). Another parked idea: GPT at API pricing as the architect fallback. The OpenRouter key's own credit limit is 1 USD and would have to be raised first.
+6. The old list format keeps working: a plain `models` list with no groups reads as before until a config is migrated.
