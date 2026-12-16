@@ -1,11 +1,16 @@
 export type ModelRef = { providerID: string; id: string; variant?: string }
-export type Entry = { model: ModelRef; ceiling: number; overflow: boolean }
-export type Fallback = { model: ModelRef; onlyWhenCloudOff: boolean }
+/** An equal in a tier's `models`. `weight` (> 0, default 1) scales a cloud entry's headroom. */
+export type Entry = { model: ModelRef; ceiling: number; overflow: boolean; weight: number }
+/** One step of a tier's ordered fallback list; local or cloud. `ceiling` as for an entry (default 100). */
+export type Fallback = { model: ModelRef; onlyWhenCloudOff: boolean; ceiling: number }
 /**
- * `dropped`: entries of `models` the model registry check left out because the registry does
- * not list them. Set only by that check, and only when there are any.
+ * `fallback`: ordered, tried only when nothing in `models` is eligible; empty when there is none.
+ * `requireLocal`: whether the tier must hold a local model (default true); a tier with `false`
+ * and no local model refuses while cloud is off.
+ * `dropped`: entries of `models` or `fallback` the model registry check left out because the
+ * registry does not list them. Set only by that check, and only when there are any.
  */
-export type Tier = { name: string; models: Entry[]; fallback?: Fallback; dropped?: ModelRef[] }
+export type Tier = { name: string; models: Entry[]; fallback: Fallback[]; requireLocal: boolean; dropped?: ModelRef[] }
 export type Options = {
   cloud: boolean
   overflow: { provider: string; dailyCapUSD: number }

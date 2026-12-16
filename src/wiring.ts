@@ -2,7 +2,8 @@
  * Small pieces of the OpenCode wiring that need no OpenCode to run, kept here
  * so `index.ts` stays adaptation only and these stay unit-tested.
  */
-import { formatModel, isCloud, TIER_PROVIDER, type Entry, type ModelRef, type OverflowSpend, type Tier } from "./types.ts"
+import { hasLocalModel } from "./options.ts"
+import { formatModel, TIER_PROVIDER, type Entry, type ModelRef, type OverflowSpend, type Tier } from "./types.ts"
 
 /**
  * Keeps entries and fallbacks whose provider and model id are in the registry
@@ -31,19 +32,16 @@ export function validateTiers(
       else errors.push(`${where}: "${formatModel(entry.model)}" ${why}; entry skipped`)
       if (why !== undefined && entry.model.providerID !== TIER_PROVIDER) dropped.push(entry.model)
     }
-    let fallback = tier.fallback
-    if (fallback) {
-      const why = problem(fallback.model)
-      if (why !== undefined) {
-        errors.push(`${where}: fallback "${formatModel(fallback.model)}" ${why}; fallback skipped`)
-        fallback = undefined
-      }
-    }
-    if (!models.some((e) => !isCloud(e.model.providerID)) && fallback === undefined) {
+    const fallback = tier.fallback.filter((fb) => {
+      const why = problem(fb.model)
+      if (why !== undefined) errors.push(`${where}: fallback "${formatModel(fb.model)}" ${why}; fallback skipped`)
+      return why === undefined
+    })
+    if (!hasLocalModel(models, fallback)) {
       errors.push(`${where}: has no local model left in "models" or "fallback"; tier dropped`)
       continue
     }
-    const kept: Tier = fallback ? { name: tier.name, models, fallback } : { name: tier.name, models }
+    const kept: Tier = { name: tier.name, models, fallback, requireLocal: tier.requireLocal }
     out[name] = dropped.length > 0 ? { ...kept, dropped } : kept
   }
   return { tiers: out, errors }
@@ -54,7 +52,7 @@ export function providersIn(tiers: Record<string, Tier>): Set<string> {
   const ids = new Set<string>()
   for (const tier of Object.values(tiers)) {
     for (const e of tier.models) ids.add(e.model.providerID)
-    if (tier.fallback) ids.add(tier.fallback.model.providerID)
+    if (tier.fallback[0]) ids.add(tier.fallback[0].model.providerID)
   }
   return ids
 }

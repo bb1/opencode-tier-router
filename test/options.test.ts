@@ -14,10 +14,12 @@ test("defaults", () => {
   expect(options.overflow).toEqual({ provider: "openrouter", dailyCapUSD: 10 })
   expect(options.cooldownMinutes).toBe(15)
   expect(options.codexHome.endsWith("/.local/share/opencode-tier-router/codex")).toBe(true)
-  expect(options.tiers.mid!.models[0]).toEqual({ model: { providerID: "basalt", id: "q", variant: "xhigh" }, ceiling: 100, overflow: false })
+  expect(options.tiers.mid!.models[0]).toEqual({ model: { providerID: "basalt", id: "q", variant: "xhigh" }, ceiling: 100, overflow: false, weight: 1 })
+  expect(options.tiers.mid!.fallback).toEqual([])
+  expect(options.tiers.mid!.requireLocal).toBe(true)
 })
 
-test("string and object fallback", () => {
+test("string and object fallback (each a one-element list)", () => {
   const { options } = parseOptions({
     tiers: {
       senior: { models: [{ model: "openai/a#medium", ceiling: 90 }], fallback: "basalt/q#xhigh" },
@@ -25,8 +27,8 @@ test("string and object fallback", () => {
     },
   })
   expect(options.tiers.senior!.models[0]!.ceiling).toBe(90)
-  expect(options.tiers.senior!.fallback).toEqual({ model: { providerID: "basalt", id: "q", variant: "xhigh" }, onlyWhenCloudOff: false })
-  expect(options.tiers.principal!.fallback!.onlyWhenCloudOff).toBe(true)
+  expect(options.tiers.senior!.fallback).toEqual([{ model: { providerID: "basalt", id: "q", variant: "xhigh" }, onlyWhenCloudOff: false, ceiling: 100 }])
+  expect(options.tiers.principal!.fallback[0]!.onlyWhenCloudOff).toBe(true)
 })
 
 test("a tier without a local model is an error and is dropped", () => {
@@ -35,9 +37,10 @@ test("a tier without a local model is an error and is dropped", () => {
   expect(options.tiers.senior).toBeUndefined()
 })
 
-test("a cloud fallback is an error", () => {
-  const { errors } = parseOptions({ tiers: { senior: { models: ["basalt/q"], fallback: "openai/a" } } })
-  expect(errors[0]).toContain("fallback")
+test("a cloud fallback is accepted (it used to be an error)", () => {
+  const { options, errors } = parseOptions({ tiers: { senior: { models: ["basalt/q"], fallback: "openai/a" } } })
+  expect(errors).toEqual([])
+  expect(options.tiers.senior!.fallback.map((f) => f.model.providerID)).toEqual(["openai"])
 })
 
 test("garbage input yields no tiers and an error, never throws", () => {
@@ -59,7 +62,7 @@ test("a local fallback alone keeps a tier; overflow entries are marked", () => {
   })
   expect(errors).toEqual([])
   expect(options.tiers.principal!.name).toBe("principal")
-  expect(options.tiers.principal!.models[0]).toEqual({ model: { providerID: "openrouter", id: "openai/x" }, ceiling: 100, overflow: true })
+  expect(options.tiers.principal!.models[0]).toEqual({ model: { providerID: "openrouter", id: "openai/x" }, ceiling: 100, overflow: true, weight: 1 })
 })
 
 test("bad settings are errors and keep their defaults", () => {
@@ -84,7 +87,7 @@ test("explicit settings override defaults", () => {
 test("A1: a plain string on the overflow provider is an overflow entry", () => {
   const { options, errors } = parseOptions({ tiers: { principal: { models: ["basalt/q", "openrouter/openai/astra"] } } })
   expect(errors).toEqual([])
-  expect(options.tiers.principal!.models[1]).toEqual({ model: { providerID: "openrouter", id: "openai/astra" }, ceiling: 100, overflow: true })
+  expect(options.tiers.principal!.models[1]).toEqual({ model: { providerID: "openrouter", id: "openai/astra" }, ceiling: 100, overflow: true, weight: 1 })
   expect(options.tiers.principal!.models[0]!.overflow).toBe(false)
 })
 
@@ -202,6 +205,121 @@ test("maxRunningMinutes: default 120; a whole number >= 1 is kept", () => {
   const { options, errors } = parseOptions({ maxRunningMinutes: 30, tiers: {} })
   expect(errors).toEqual([])
   expect(options.maxRunningMinutes).toBe(30)
+})
+
+// ---- tier semantics: weights, an ordered fallback list, requireLocal ----
+
+const B = { providerID: "basalt", id: "q" }
+const SOL = { providerID: "openai", id: "sol", variant: "low" }
+const SONNET = { providerID: "claude-agent", id: "sonnet", variant: "medium" }
+
+test("TS: weight 2 parses to weight 2; an entry without weight has weight 1", () => {
+  const { options, errors } = parseOptions({ tiers: { p: { models: [{ model: "openai/sol#low", weight: 2 }, "claude-agent/opus#high", { model: "basalt/q" }] } } })
+  expect(errors).toEqual([])
+  expect(options.tiers.p!.models.map((e) => e.weight)).toEqual([2, 1, 1])
+})
+
+test("TS: weight 0, -1 or \"2\" is an error naming the entry, and the entry is skipped", () => {
+  for (const bad of [0, -1, "2", Number.NaN, Infinity, null]) {
+    const { options, errors } = parseOptions({ tiers: { p: { models: ["basalt/q", { model: "openai/sol#low", weight: bad }] } } })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('tier "p": models[1]')
+    expect(errors[0]).toContain('"weight" must be a number > 0')
+    expect(errors[0]).toContain("entry skipped")
+    expect(options.tiers.p!.models.map((e) => e.model.providerID)).toEqual(["basalt"])
+  }
+})
+
+test("TS: the old single fallback as a string parses to a one-element list", () => {
+  const { options, errors } = parseOptions({ tiers: { s: { models: ["openai/sol#low"], fallback: "basalt/q" } } })
+  expect(errors).toEqual([])
+  expect(options.tiers.s!.fallback).toEqual([{ model: B, onlyWhenCloudOff: false, ceiling: 100 }])
+})
+
+test("TS: the old single fallback object { model, onlyWhenCloudOff } parses to a one-element list", () => {
+  const { options, errors } = parseOptions({ tiers: { s: { models: ["openai/sol#low"], fallback: { model: "basalt/q", onlyWhenCloudOff: true } } } })
+  expect(errors).toEqual([])
+  expect(options.tiers.s!.fallback).toEqual([{ model: B, onlyWhenCloudOff: true, ceiling: 100 }])
+})
+
+test("TS: a fallback list of strings and objects parses in order; cloud entries are allowed", () => {
+  const { options, errors } = parseOptions({
+    tiers: { s: { models: ["openai/sol#low"], fallback: [{ model: "claude-agent/sonnet#medium", ceiling: 70 }, "basalt/q", { model: "openai/sol#low" }] } },
+  })
+  expect(errors).toEqual([])
+  expect(options.tiers.s!.fallback).toEqual([
+    { model: SONNET, onlyWhenCloudOff: false, ceiling: 70 },
+    { model: B, onlyWhenCloudOff: false, ceiling: 100 },
+    { model: SOL, onlyWhenCloudOff: false, ceiling: 100 },
+  ])
+})
+
+test("TS: an invalid fallback element is an error naming fallback[i]; it is skipped and the rest kept", () => {
+  const { options, errors } = parseOptions({
+    tiers: {
+      s: {
+        models: ["openai/sol#low"],
+        fallback: [{ model: "claude-agent/sonnet#medium", ceiling: 150 }, "basalt/q", { model: "basalt/r", onlyWhenCloudOff: "yes" }, 7, "nomodel", { model: "basalt/z", ceiling: -1 }],
+      },
+    },
+  })
+  expect(errors).toHaveLength(5)
+  expect(errors[0]).toContain('tier "s": fallback[0]')
+  expect(errors[0]).toContain('"ceiling" must be a number from 0 to 100')
+  expect(errors[1]).toContain('tier "s": fallback[2]')
+  expect(errors[1]).toContain('"onlyWhenCloudOff" must be true or false')
+  expect(errors[2]).toContain('tier "s": fallback[3]')
+  expect(errors[3]).toContain('tier "s": fallback[4]')
+  expect(errors[4]).toContain('tier "s": fallback[5]')
+  expect(options.tiers.s!.fallback).toEqual([{ model: B, onlyWhenCloudOff: false, ceiling: 100 }])
+})
+
+test("TS: a fallback that is neither a model, an object nor a list is an error", () => {
+  const { options, errors } = parseOptions({ tiers: { s: { models: ["basalt/q"], fallback: 7 } } })
+  expect(errors).toHaveLength(1)
+  expect(errors[0]).toContain('tier "s": fallback')
+  expect(options.tiers.s!.fallback).toEqual([])
+})
+
+test("TS: no fallback parses to an empty list", () => {
+  const { options } = parseOptions({ tiers: { mid: { models: ["basalt/q"] }, e: { models: ["basalt/q"], fallback: [] } } })
+  expect(options.tiers.mid!.fallback).toEqual([])
+  expect(options.tiers.e!.fallback).toEqual([])
+})
+
+test("TS: requireLocal defaults to true; false is accepted", () => {
+  const { options, errors } = parseOptions({ tiers: { mid: { models: ["basalt/q"] }, arch: { models: ["openai/sol#low"], requireLocal: false } } })
+  expect(errors).toEqual([])
+  expect(options.tiers.mid!.requireLocal).toBe(true)
+  expect(options.tiers.arch!.requireLocal).toBe(false)
+})
+
+test("TS: a requireLocal that is not true or false is an error and is ignored (default true)", () => {
+  const { options, errors } = parseOptions({ tiers: { mid: { models: ["basalt/q"], requireLocal: "no" }, arch: { models: ["openai/sol#low"], requireLocal: 0 } } })
+  expect(errors).toContain('tier "mid": "requireLocal" must be true or false; ignored')
+  expect(options.tiers.mid!.requireLocal).toBe(true)
+  // ignored → the default applies, so a tier without a local model is dropped
+  expect(errors).toContain('tier "arch": "requireLocal" must be true or false; ignored')
+  expect(errors).toContain('tier "arch": has no local model in "models" or "fallback"; tier dropped')
+  expect(options.tiers.arch).toBeUndefined()
+})
+
+test("TS: a tier with no local model in models or fallback is dropped unless requireLocal is false", () => {
+  const raw = { models: ["claude-agent/fable#medium", "openai/astra#high"], fallback: ["claude-agent/sonnet#medium"] }
+  const strict = parseOptions({ tiers: { arch: raw } })
+  expect(strict.errors).toEqual(['tier "arch": has no local model in "models" or "fallback"; tier dropped'])
+  expect(strict.options.tiers.arch).toBeUndefined()
+  const loose = parseOptions({ tiers: { arch: { ...raw, requireLocal: false } } })
+  expect(loose.errors).toEqual([])
+  expect(loose.options.tiers.arch!.models.map((e) => e.model.providerID)).toEqual(["claude-agent", "openai"])
+  expect(loose.options.tiers.arch!.fallback.map((f) => f.model.providerID)).toEqual(["claude-agent"])
+})
+
+test("TS: a local model anywhere in the fallback list keeps the tier", () => {
+  const { options, errors } = parseOptions({ tiers: { s: { models: ["openai/sol#low"], fallback: ["claude-agent/sonnet#medium", "basalt/q"] } } })
+  expect(errors).toEqual([])
+  expect(options.tiers.s!.requireLocal).toBe(true)
+  expect(options.tiers.s!.fallback).toHaveLength(2)
 })
 
 test("maxRunningMinutes: anything else is an error and the default stays", () => {

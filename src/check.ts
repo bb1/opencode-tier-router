@@ -92,9 +92,10 @@ function tierLine(t: Tier): string {
     return marks.length > 0 ? `${formatModel(e.model)} (${marks.join(", ")})` : formatModel(e.model)
   })
   const head = `${t.name}: ${entries.length > 0 ? entries.join(", ") : "(no entries)"}`
-  if (!t.fallback) return head
-  const condition = t.fallback.onlyWhenCloudOff ? " (only when cloud is off)" : ""
-  return `${head}; fallback ${formatModel(t.fallback.model)}${condition}`
+  const fb = t.fallback[0]
+  if (!fb) return head
+  const condition = fb.onlyWhenCloudOff ? " (only when cloud is off)" : ""
+  return `${head}; fallback ${formatModel(fb.model)}${condition}`
 }
 
 /**
@@ -131,7 +132,7 @@ export function checkTiers(config: unknown, models: readonly string[], env?: Opt
     result.tiers.push(tier ? tierLine(tier) : droppedLine(name, rawTiers[name], dropReason(name, parsed.errors), options.overflow.provider))
   }
   for (const tier of Object.values(options.tiers)) {
-    if (tier.fallback?.onlyWhenCloudOff) {
+    if (tier.fallback[0]?.onlyWhenCloudOff) {
       for (const e of tier.models) {
         if (!isCloud(e.model.providerID)) {
           result.errors.push(`tier "${tier.name}": local entry "${formatModel(e.model)}" in "models" defeats the onlyWhenCloudOff fallback`)
@@ -140,7 +141,7 @@ export function checkTiers(config: unknown, models: readonly string[], env?: Opt
     }
     const checks: [string, ModelRef][] = [
       ...tier.models.map((e): [string, ModelRef] => ["entry", e.model]),
-      ...(tier.fallback ? [["fallback", tier.fallback.model] as [string, ModelRef]] : []),
+      ...(tier.fallback[0] ? [["fallback", tier.fallback[0].model] as [string, ModelRef]] : []),
     ]
     for (const [kind, m] of checks) {
       const where = `tier "${tier.name}": ${kind} "${formatModel(m)}"`

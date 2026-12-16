@@ -50,7 +50,7 @@ test("a tier keeping a local fallback survives the loss of every entry", () => {
   const tiers = tiersOf({ senior: { models: ["openai/gone"], fallback: "basalt/q" } })
   const out = validateTiers(tiers, registry("basalt/q"))
   expect(out.tiers.senior!.models).toEqual([])
-  expect(out.tiers.senior!.fallback!.model).toEqual({ providerID: "basalt", id: "q" })
+  expect(out.tiers.senior!.fallback[0]!.model).toEqual({ providerID: "basalt", id: "q" })
 })
 
 test("an entry on the tier provider itself is dropped even though the registry lists it", () => {

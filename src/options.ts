@@ -61,7 +61,8 @@ const isNonNegative = (v: unknown): v is number => typeof v === "number" && Numb
 /**
  * Parses plugin options. Never throws: each bad setting or entry adds one string
  * to `errors` and is skipped (settings fall back to their default). A tier left
- * without a local model, in `models` or as `fallback`, is dropped.
+ * without a local model, in `models` or in `fallback`, is dropped unless it says
+ * `requireLocal: false`.
  */
 export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { options: Options; errors: string[] } {
   const errors: string[] = []
@@ -165,15 +166,23 @@ function parseTier(name: string, raw: unknown, overflowProvider: string, errors:
   } else if (raw.models !== undefined) {
     errors.push(`${where}: "models" must be a list`)
   }
-  const fallback = raw.fallback === undefined ? undefined : parseFallback(raw.fallback, `${where}: fallback`, errors)
+  const fallback = raw.fallback === undefined ? [] : parseFallbacks(raw.fallback, `${where}: fallback`, errors)
+  let requireLocal = true
+  if (raw.requireLocal !== undefined) {
+    if (typeof raw.requireLocal === "boolean") requireLocal = raw.requireLocal
+    else errors.push(`${where}: "requireLocal" must be true or false; ignored`)
+  }
 
-  const hasLocal = models.some((e) => !isCloud(e.model.providerID)) || fallback !== undefined
-  if (!hasLocal) {
+  if (requireLocal && !hasLocalModel(models, fallback)) {
     errors.push(`${where}: has no local model in "models" or "fallback"; tier dropped`)
     return undefined
   }
-  return fallback ? { name, models, fallback } : { name, models }
+  return { name, models, fallback, requireLocal }
 }
+
+/** Whether any entry of `models` or of the fallback list is on a local provider. */
+export const hasLocalModel = (models: readonly Entry[], fallback: readonly Fallback[]): boolean =>
+  models.some((e) => !isCloud(e.model.providerID)) || fallback.some((f) => !isCloud(f.model.providerID))
 
 /**
  * Every entry on the overflow provider is an overflow entry, flag or not: money is
@@ -182,17 +191,19 @@ function parseTier(name: string, raw: unknown, overflowProvider: string, errors:
 function parseEntry(raw: unknown, where: string, overflowProvider: string, errors: string[]): Entry | undefined {
   if (typeof raw === "string") {
     const model = tryParseModel(raw, where, errors)
-    return model && { model, ceiling: 100, overflow: model.providerID === overflowProvider }
+    return model && { model, ceiling: 100, overflow: model.providerID === overflowProvider, weight: 1 }
   }
   if (!isRecord(raw) || typeof raw.model !== "string") {
-    errors.push(`${where}: must be a model string or { model, ceiling?, overflow? }; entry skipped`)
+    errors.push(`${where}: must be a model string or { model, ceiling?, overflow?, weight? }; entry skipped`)
     return undefined
   }
   const model = tryParseModel(raw.model, where, errors)
   if (!model) return undefined
-  const ceiling = raw.ceiling ?? 100
-  if (!isNonNegative(ceiling) || ceiling > 100) {
-    errors.push(`${where}: "ceiling" must be a number from 0 to 100; entry skipped`)
+  const ceiling = parseCeiling(raw, where, errors, "entry")
+  if (ceiling === undefined) return undefined
+  const weight = raw.weight === undefined ? 1 : raw.weight
+  if (typeof weight !== "number" || !Number.isFinite(weight) || weight <= 0) {
+    errors.push(`${where}: "weight" must be a number > 0; entry skipped`)
     return undefined
   }
   const flag = raw.overflow ?? false
@@ -205,34 +216,54 @@ function parseEntry(raw: unknown, where: string, overflowProvider: string, error
     errors.push(`${where}: "${formatModel(model)}" has "overflow": true, but only "${overflowProvider}" entries are overflow; entry skipped`)
     return undefined
   }
-  return { model, ceiling, overflow }
+  return { model, ceiling, overflow, weight }
 }
 
-/** Returns only a local fallback; a cloud or malformed one is reported and skipped. */
+/** `ceiling` of an entry or fallback object: 0–100, default 100; else an error and undefined. */
+function parseCeiling(raw: Record<string, unknown>, where: string, errors: string[], what: "entry" | "fallback"): number | undefined {
+  const ceiling = raw.ceiling ?? 100
+  if (!isNonNegative(ceiling) || ceiling > 100) {
+    errors.push(`${where}: "ceiling" must be a number from 0 to 100; ${what} skipped`)
+    return undefined
+  }
+  return ceiling
+}
+
+/**
+ * The ordered fallback list. The old single forms (a model string, `{ model, onlyWhenCloudOff }`)
+ * give a one-element list. In a list each element is parsed on its own; a malformed one is
+ * reported as `fallback[i]` and skipped. Fallbacks may be local or cloud.
+ */
+function parseFallbacks(raw: unknown, where: string, errors: string[]): Fallback[] {
+  if (!Array.isArray(raw)) {
+    const one = parseFallback(raw, where, errors)
+    return one ? [one] : []
+  }
+  return raw.flatMap((value, i) => {
+    const one = parseFallback(value, `${where}[${i}]`, errors)
+    return one ? [one] : []
+  })
+}
+
 function parseFallback(raw: unknown, where: string, errors: string[]): Fallback | undefined {
-  let spec: string
-  let onlyWhenCloudOff = false
   if (typeof raw === "string") {
-    spec = raw
-  } else if (isRecord(raw) && typeof raw.model === "string") {
-    spec = raw.model
-    const flag = raw.onlyWhenCloudOff ?? false
-    if (typeof flag !== "boolean") {
-      errors.push(`${where}: "onlyWhenCloudOff" must be true or false; fallback skipped`)
-      return undefined
-    }
-    onlyWhenCloudOff = flag
-  } else {
-    errors.push(`${where}: must be a model string or { model, onlyWhenCloudOff? }; fallback skipped`)
+    const model = tryParseModel(raw, where, errors)
+    return model && { model, onlyWhenCloudOff: false, ceiling: 100 }
+  }
+  if (!isRecord(raw) || typeof raw.model !== "string") {
+    errors.push(`${where}: must be a model string or { model, ceiling?, onlyWhenCloudOff? }; fallback skipped`)
     return undefined
   }
-  const model = tryParseModel(spec, where, errors)
+  const model = tryParseModel(raw.model, where, errors)
   if (!model) return undefined
-  if (isCloud(model.providerID)) {
-    errors.push(`${where}: "${formatModel(model)}" is a cloud model; the fallback must be local; fallback skipped`)
+  const flag = raw.onlyWhenCloudOff ?? false
+  if (typeof flag !== "boolean") {
+    errors.push(`${where}: "onlyWhenCloudOff" must be true or false; fallback skipped`)
     return undefined
   }
-  return { model, onlyWhenCloudOff }
+  const ceiling = parseCeiling(raw, where, errors, "fallback")
+  if (ceiling === undefined) return undefined
+  return { model, onlyWhenCloudOff: flag, ceiling }
 }
 
 function tryParseModel(s: string, where: string, errors: string[]): ModelRef | undefined {

@@ -94,9 +94,10 @@ export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: Mode
   ]
   const blocked = fallbackCause(tier, snap, opts, held)
   const fallbackBlocked = blocked?.cause
-  if (tier.fallback && blocked === undefined) {
+  const first = tier.fallback[0]
+  if (first && blocked === undefined) {
     const why = skips.length > 0 ? skips.join(", ") : "no models"
-    return { kind: "route", model: tier.fallback.model, via: "fallback", reason: `fallback: ${why}`, sticky: false, fallbackWhy: why }
+    return { kind: "route", model: first.model, via: "fallback", reason: `fallback: ${why}`, sticky: false, fallbackWhy: why }
   }
   const busy = allLocalBusy(tier, verdicts, blocked)
   if (busy !== undefined) return { kind: "refuse", message: `${tier.name} unavailable: all local slots busy: ${busy.join(", ")}` }
@@ -120,9 +121,10 @@ function allLocalBusy(tier: Tier, verdicts: Verdict[], fallback: { busy?: string
     hosts.set(entry.model.providerID, v.busy)
   }
   if ((tier.dropped ?? []).some((model) => !isCloud(model.providerID))) return undefined
-  if (tier.fallback) {
+  const first = tier.fallback[0]
+  if (first) {
     if (fallback?.busy === undefined) return undefined
-    if (!hosts.has(tier.fallback.model.providerID)) hosts.set(tier.fallback.model.providerID, fallback.busy)
+    if (!hosts.has(first.model.providerID)) hosts.set(first.model.providerID, fallback.busy)
   }
   return hosts.size > 0 ? [...hosts].map(([id, busy]) => `${id} ${busy}`) : undefined
 }
@@ -226,9 +228,13 @@ function usageCause(u: Usage, ceiling: number, st: ProviderState, at: number): s
  * when its slots are all taken and nothing else blocks it.
  */
 function fallbackCause(tier: Tier, snap: Snapshot, opts: Options, held: string | undefined): { cause: string; busy?: string } | undefined {
-  const fb = tier.fallback
+  const fb = tier.fallback[0]
   if (!fb) return undefined
   const name = `fallback ${formatModel(fb.model)}`
+  if (isCloud(fb.model.providerID)) {
+    const v = judge({ model: fb.model, ceiling: fb.ceiling, overflow: false, weight: 1 }, snap, opts, held)
+    return v.ok ? undefined : { cause: `${name} ${v.cause}` }
+  }
   const st = snap.providers[fb.model.providerID]
   if (!st) return { cause: `${name} no data` }
   if (st.state !== "ok") return { cause: `${name} ${st.state}` }

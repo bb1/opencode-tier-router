@@ -328,7 +328,7 @@ const noop = () => {}
 /** The providers a tier names, in its entries and its fallback. */
 function providersOf(tier: Tier): Set<string> {
   const ids = new Set(tier.models.map((e) => e.model.providerID))
-  if (tier.fallback) ids.add(tier.fallback.model.providerID)
+  if (tier.fallback[0]) ids.add(tier.fallback[0].model.providerID)
   return ids
 }
 
