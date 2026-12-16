@@ -63,6 +63,10 @@ export const CLOUD_PROVIDERS = ["claude-agent", "openai", "openrouter"] as const
 export const isCloud = (providerID: string): boolean =>
   (CLOUD_PROVIDERS as readonly string[]).includes(providerID)
 
+/** Whether any entry of `models` or of the fallback list is on a local provider. */
+export const hasLocalModel = (models: readonly Entry[], fallback: readonly Fallback[]): boolean =>
+  models.some((e) => !isCloud(e.model.providerID)) || fallback.some((f) => !isCloud(f.model.providerID))
+
 /** Provider, id and variant all equal. */
 export const sameModel = (a: ModelRef, b: ModelRef): boolean =>
   a.providerID === b.providerID && a.id === b.id && a.variant === b.variant

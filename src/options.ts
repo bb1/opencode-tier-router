@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve, sep } from "node:path"
-import { formatModel, isCloud, TIER_PROVIDER, type Entry, type Fallback, type ModelRef, type Options, type Tier } from "./types.ts"
+import { formatModel, hasLocalModel, isCloud, TIER_PROVIDER, type Entry, type Fallback, type ModelRef, type Options, type Tier } from "./types.ts"
 
 /** Splits "provider/id#variant" on the first "/" and the last "#". Throws when there is no "/". */
 export function parseModel(s: string): ModelRef {
@@ -179,10 +179,6 @@ function parseTier(name: string, raw: unknown, overflowProvider: string, errors:
   }
   return { name, models, fallback, requireLocal }
 }
-
-/** Whether any entry of `models` or of the fallback list is on a local provider. */
-export const hasLocalModel = (models: readonly Entry[], fallback: readonly Fallback[]): boolean =>
-  models.some((e) => !isCloud(e.model.providerID)) || fallback.some((f) => !isCloud(f.model.providerID))
 
 /**
  * Every entry on the overflow provider is an overflow entry, flag or not: money is

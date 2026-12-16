@@ -79,14 +79,15 @@ const ORCH = { models: [{ model: "claude-agent/opus#high", ceiling: 90 }, { mode
 
 test("runway: the picked entry crosses its ceiling before the reset → when, how long before the reset, and what comes next", () => {
   const opts = options({ orchestrator: ORCH })
-  const r = buildReport(snap({ "claude-agent": cloud([win("weekly", 60, 0.5, WEEK)]), openai: cloud([win("weekly", 10, 0.5, WEEK)]), basalt: p("local", "ok") }), opts)
+  // equals: opus has more headroom (90 − 60) than sol (90 − 70), so opus is picked
+  const r = buildReport(snap({ "claude-agent": cloud([win("weekly", 60, 0.5, WEEK)]), openai: cloud([win("weekly", 70, 0.5, WEEK)]), basalt: p("local", "ok") }), opts)
   const t = tierOf(r, "orchestrator")
   expect(t).toMatchObject({ status: "cloud", model: "claude-agent/opus#high", runwayMs: 0.25 * WEEK, crossesAt: NOW + 0.25 * WEEK, beforeReset: true, next: "openai/sol#medium" })
   expect(t.text).toBe("claude-agent/opus#high now; leaves claude-agent (weekly, ceiling 90) in ~1d 18h at this pace, 1d 18h before the reset; then openai/sol#medium")
 })
 
 test("runway: a pace that does not reach the ceiling before the reset → the provider lasts to its reset", () => {
-  const r = buildReport(snap({ "claude-agent": cloud([win("weekly", 21, 0.25, WEEK)]), openai: cloud([win("weekly", 10, 0.5, WEEK)]), basalt: p("local", "ok") }), options({ orchestrator: ORCH }))
+  const r = buildReport(snap({ "claude-agent": cloud([win("weekly", 21, 0.25, WEEK)]), openai: cloud([win("weekly", 80, 0.5, WEEK)]), basalt: p("local", "ok") }), options({ orchestrator: ORCH }))
   const t = tierOf(r, "orchestrator")
   expect(t.text).toBe("claude-agent/opus#high now; claude-agent lasts to its reset at this pace")
   expect(t.beforeReset).toBe(false)
@@ -94,7 +95,7 @@ test("runway: a pace that does not reach the ceiling before the reset → the pr
 })
 
 test("runway: the earliest crossing over the provider's windows counts (a 5-hour window before the weekly one)", () => {
-  const r = buildReport(snap({ "claude-agent": cloud([win("5-hour", 50, 0.5, H5), win("weekly", 30, 0.5, WEEK)]), openai: cloud([win("weekly", 10, 0.5, WEEK)]), basalt: p("local", "ok") }), options({ orchestrator: ORCH }))
+  const r = buildReport(snap({ "claude-agent": cloud([win("5-hour", 50, 0.5, H5), win("weekly", 30, 0.5, WEEK)]), openai: cloud([win("weekly", 60, 0.5, WEEK)]), basalt: p("local", "ok") }), options({ orchestrator: ORCH }))
   const t = tierOf(r, "orchestrator")
   // 5-hour: 90% at start + 1.8 × 2.5 h = now + 2 h, before its reset (now + 2.5 h); weekly: 90% after its reset
   expect(t.crossesAt).toBeCloseTo(NOW + 2 * H, 3)
@@ -104,11 +105,12 @@ test("runway: the earliest crossing over the provider's windows counts (a 5-hour
 
 test("runway: a scoped cap counts only for a matching model; crossing it moves to another model of the same provider", () => {
   const arch = options({
-    architect: { models: ["claude-agent/claude-fable-5-2#medium", "claude-agent/opus#high", "openai/astra#high"], fallback: { model: "basalt/q#xhigh", onlyWhenCloudOff: true } },
+    // equals: fable's weight makes it the pick ((100 − 80) × 5 = 100 > opus 80 > astra 5)
+    architect: { models: [{ model: "claude-agent/claude-fable-5-2#medium", weight: 5 }, "claude-agent/opus#high", "openai/astra#high"], fallback: { model: "basalt/q#xhigh", onlyWhenCloudOff: true } },
     principal: { models: ["claude-agent/opus#high"], fallback: { model: "basalt/q#xhigh", onlyWhenCloudOff: true } },
   })
   const claude = cloud([win("weekly", 20, 0.5, WEEK), win("fable cap", 80, 0.5, WEEK, { scope: "fable" })])
-  const r = buildReport(snap({ "claude-agent": claude, openai: cloud([win("weekly", 10, 0.5, WEEK)]), basalt: p("local", "ok") }), arch)
+  const r = buildReport(snap({ "claude-agent": claude, openai: cloud([win("weekly", 95, 0.5, WEEK)]), basalt: p("local", "ok") }), arch)
   const a = tierOf(r, "architect")
   expect(a).toMatchObject({ model: "claude-agent/claude-fable-5-2#medium", crossesAt: NOW + 0.125 * WEEK, beforeReset: true, next: "claude-agent/opus#high" })
   expect(a.text).toContain("leaves claude-agent (fable cap, at 100%)")
@@ -198,7 +200,7 @@ test("cloud off (config): the first line says so; only local providers and the t
 })
 
 test("the report object carries the facts for --json: providers with windows, tiers with runwayMs, crossesAt, beforeReset, next", () => {
-  const r = buildReport(snap({ "claude-agent": cloud([win("weekly", 60, 0.5, WEEK)]), openai: cloud([win("weekly", 10, 0.5, WEEK)]), basalt: p("local", "ok") }), options({ orchestrator: ORCH }))
+  const r = buildReport(snap({ "claude-agent": cloud([win("weekly", 60, 0.5, WEEK)]), openai: cloud([win("weekly", 70, 0.5, WEEK)]), basalt: p("local", "ok") }), options({ orchestrator: ORCH }))
   const json = JSON.parse(JSON.stringify(r))
   expect(json.cloud).toBe(true)
   expect(json.providers.find((x: any) => x.id === "claude-agent").windows[0]).toMatchObject({ name: "weekly", usedPct: 60, elapsed: 0.5, pace: 1.2 })

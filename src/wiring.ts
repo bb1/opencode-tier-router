@@ -2,8 +2,7 @@
  * Small pieces of the OpenCode wiring that need no OpenCode to run, kept here
  * so `index.ts` stays adaptation only and these stay unit-tested.
  */
-import { hasLocalModel } from "./options.ts"
-import { formatModel, TIER_PROVIDER, type Entry, type ModelRef, type OverflowSpend, type Tier } from "./types.ts"
+import { formatModel, hasLocalModel, TIER_PROVIDER, type Entry, type ModelRef, type OverflowSpend, type Tier } from "./types.ts"
 
 /**
  * Keeps entries and fallbacks whose provider and model id are in the registry

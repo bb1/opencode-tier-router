@@ -1,10 +1,12 @@
 import {
   formatModel,
+  hasLocalModel,
   isCloud,
   sameModel,
   slotsOf,
   type Decision,
   type Entry,
+  type Fallback,
   type ModelRef,
   type Options,
   type OverflowSpend,
@@ -39,21 +41,30 @@ function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
 /**
  * Picks the model that serves `tier` now. Pure: the only time input is `snap.at`.
  * 1. eligibility per entry (see `judge`);
- * 2. `current`, if it is an eligible, non-overflow entry of `models`, wins ("sticky");
- *    a session on its fallback or on a paid overflow entry is not sticky;
- * 3. else walk `models` in order; consecutive local entries form one group, in which
- *    the eligible entry with the most free slots wins (a provider without `slots` counts as
- *    unlimited, the most); among unlimited ones the fewest running sessions; earliest on ties;
- * 4. else the tier's local fallback, when its provider is ok, has a free slot and its condition holds;
- * 5. else refuse, naming every skipped provider with its cause and reset time; when every local
- *    entry and the fallback were skipped only because their slots are taken, the message is
- *    `<tier> unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1`.
+ * 2. `current`, if it is an eligible, non-overflow entry of `models`, wins ("sticky"), even when
+ *    another entry has more headroom or a local entry is free again; a session on a fallback
+ *    entry or on a paid overflow entry is not sticky;
+ * 3. else the entries of `models` are equals, ranked:
+ *    a. eligible local entries first (locals cost nothing): the one with the most free slots
+ *       (a provider without `slots` counts as unlimited, the most); among unlimited ones the
+ *       fewest running sessions; earliest on ties;
+ *    b. else eligible cloud entries that are not overflow, by `headroom` (most first); on equal
+ *       headroom a known reading beats an unknown one, then the earliest entry;
+ *    c. else eligible overflow entries, ranked the same way;
+ * 4. else the fallback list, in order: the first entry that is eligible as an entry would be
+ *    (its own `ceiling`; overflow by provider) and whose `onlyWhenCloudOff` condition holds;
+ *    its reason names why `models` (and any earlier fallback entry) was not usable;
+ * 5. else refuse, naming every skipped provider and fallback entry with its cause and reset time:
+ *    - with cloud off and no local model in the tier (`requireLocal: false`):
+ *      `<tier> unavailable: cloud off and the tier has no local model — switch cloud on with /router cloud on`;
+ *    - when every local entry and local fallback entry was skipped only because their slots are
+ *      taken: `<tier> unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1`.
  * Slots: a local provider with `slots` is eligible only while fewer sessions than that run on it.
  * `held` is the provider this session already counts as running on: that slot is its own, so
  * it is left out of the count there (a sticky session on a full host stays).
  * Entries the registry check dropped (`tier.dropped`) are named in the fallback reason and the
  * refusal as `<model> not in the model registry`; a dropped cloud entry still makes the tier
- * cloud-configured, so an `onlyWhenCloudOff` fallback is not used while cloud is on.
+ * cloud-configured, so an `onlyWhenCloudOff` fallback entry is not used while cloud is on.
  */
 export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: ModelRef, held?: string): Decision {
   const verdicts = tier.models.map((entry) => judge(entry, snap, opts, held))
@@ -68,51 +79,102 @@ export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: Mode
     if (i >= 0 && verdicts[i].ok && !tier.models[i].overflow) return route(i, true)
   }
 
+  const eligible = tier.models.flatMap((_, i) => (verdicts[i].ok ? [i] : []))
   const local = (i: number) => !isCloud(tier.models[i].model.providerID)
   const running = (i: number) => snap.providers[tier.models[i].model.providerID]?.running ?? 0
   const free = (i: number) => slotView(tier.models[i].model.providerID, snap, opts, held).free
-  const better = (j: number, best: number) =>
+  const roomier = (j: number, best: number) =>
     free(j) > free(best) || (free(j) === Infinity && free(best) === Infinity && running(j) < running(best))
-  for (let i = 0; i < tier.models.length; ) {
-    if (!local(i)) {
-      if (verdicts[i].ok) return route(i)
-      i++
-      continue
-    }
-    let best = -1
-    let j = i
-    for (; j < tier.models.length && local(j); j++) {
-      if (verdicts[j].ok && (best < 0 || better(j, best))) best = j
-    }
+  const firstBest = (ids: number[], better: (j: number, best: number) => boolean): number =>
+    ids.reduce((best, j) => (best < 0 || better(j, best) ? j : best), -1)
+
+  const bestLocal = firstBest(eligible.filter(local), roomier)
+  if (bestLocal >= 0) return route(bestLocal)
+
+  const st = (i: number) => snap.providers[tier.models[i].model.providerID]!
+  const room = (i: number) => headroom(tier.models[i], st(i))
+  const known = (i: number) => st(i).state !== "unknown"
+  const moreHeadroom = (j: number, best: number) => room(j) > room(best) || (room(j) === room(best) && known(j) && !known(best))
+  for (const overflow of [false, true]) {
+    const best = firstBest(eligible.filter((i) => !local(i) && tier.models[i].overflow === overflow), moreHeadroom)
     if (best >= 0) return route(best)
-    i = j
   }
 
   const skips = [
     ...new Set(verdicts.flatMap((v, i) => (v.ok ? [] : [`${tier.models[i].model.providerID} ${v.cause}`]))),
     ...(tier.dropped ?? []).map((model) => `${formatModel(model)} not in the model registry`),
   ]
-  const blocked = fallbackCause(tier, snap, opts, held)
-  const fallbackBlocked = blocked?.cause
-  const first = tier.fallback[0]
-  if (first && blocked === undefined) {
-    const why = skips.length > 0 ? skips.join(", ") : "no models"
-    return { kind: "route", model: first.model, via: "fallback", reason: `fallback: ${why}`, sticky: false, fallbackWhy: why }
+  const fallbackSkips: FallbackSkip[] = []
+  for (const fb of tier.fallback) {
+    const v = judgeFallback(tier, fb, snap, opts, held)
+    if (!v.ok) {
+      fallbackSkips.push(v)
+      continue
+    }
+    const causes = [...skips, ...fallbackSkips.map((f) => f.cause)]
+    const why = causes.length > 0 ? causes.join(", ") : "no models"
+    const d: Decision = { kind: "route", model: fb.model, via: "fallback", reason: `fallback: ${why}`, sticky: false, fallbackWhy: why }
+    return v.overflow ? { ...d, overflow: v.overflow } : d
   }
-  const busy = allLocalBusy(tier, verdicts, blocked)
+
+  if (!snap.cloud && !hasLocalModel(tier.models, tier.fallback) && !(tier.dropped ?? []).some((model) => !isCloud(model.providerID))) {
+    return { kind: "refuse", message: `${tier.name} unavailable: ${CLOUD_OFF_NO_LOCAL}` }
+  }
+  const busy = allLocalBusy(tier, verdicts, fallbackSkips)
   if (busy !== undefined) return { kind: "refuse", message: `${tier.name} unavailable: all local slots busy: ${busy.join(", ")}` }
-  const causes = fallbackBlocked === undefined ? skips : [...skips, fallbackBlocked]
+  const causes = [...skips, ...fallbackSkips.map((f) => f.cause)]
   const message = `${tier.name} unavailable: ${causes.length > 0 ? causes.join(", ") : "no models"}`
-  return { kind: "refuse", message: onlyDroppedCloud(tier, fallbackBlocked) ? message + DROPPED_REMEDY : message }
+  return { kind: "refuse", message: onlyDroppedCloud(tier, fallbackSkips) ? message + DROPPED_REMEDY : message }
 }
 
 /**
- * When the tier refuses only because local slots are taken: every local entry of `models` and the
- * fallback (if any) were skipped for their slots, and no local entry was dropped by the registry
- * check. Then the full hosts, once each, as "basalt 3/3"; else undefined. Cloud entries are not
- * named: they were not eligible, and the orchestrator's answer to a full host is to retry later.
+ * How much room a cloud entry has: `(ceiling − effective used %) × weight`, where the effective
+ * use is the provider's fullest window together with the per-model caps that match the model.
+ * Unknown usage (eligible only with ceiling 100), a missing provider or an unreadable value
+ * count as 0. Never negative. Used to rank eligible cloud entries; locals rank by slots instead.
  */
-function allLocalBusy(tier: Tier, verdicts: Verdict[], fallback: { busy?: string } | undefined): string[] | undefined {
+export function headroom(entry: Entry, st: ProviderState | undefined): number {
+  if (st === undefined || st.state === "unknown") return 0
+  const room = (entry.ceiling - effectiveUsage(entry.model, st).pct) * entry.weight
+  return Number.isFinite(room) && room > 0 ? room : 0
+}
+
+/** A fallback entry that cannot be used: its cause as named in reasons, and `busy` ("3/3") only for full slots. */
+type FallbackSkip = { ok: false; model: ModelRef; cause: string; busy?: string }
+
+/**
+ * A fallback entry viewed as an entry of `models` (its own `ceiling`; overflow when it is on the
+ * overflow provider; weight 1), plus its `onlyWhenCloudOff` condition: such an entry is not used
+ * while cloud is on and the tier is cloud-configured (a cloud entry, in `models` or the fallback
+ * list, has a login, or a cloud entry was dropped by the registry check). A provider that is down
+ * or has no data is named for that first; full slots only when nothing else blocks the entry.
+ */
+function judgeFallback(tier: Tier, fb: Fallback, snap: Snapshot, opts: Options, held: string | undefined): Extract<Verdict, { ok: true }> | FallbackSkip {
+  const name = `fallback ${formatModel(fb.model)}`
+  const entry: Entry = { model: fb.model, ceiling: fb.ceiling, overflow: fb.model.providerID === opts.overflow.provider, weight: 1 }
+  const v = judge(entry, snap, opts, held)
+  if (!v.ok && v.busy === undefined) return { ok: false, model: fb.model, cause: `${name} ${v.cause}` }
+  if (fb.onlyWhenCloudOff && snap.cloud && cloudConfigured(tier, snap)) return { ok: false, model: fb.model, cause: `${name} ${ONLY_WHEN_CLOUD_OFF}` }
+  if (!v.ok) return { ok: false, model: fb.model, cause: `${name} ${v.cause}`, ...(v.busy === undefined ? {} : { busy: v.busy }) }
+  return v
+}
+
+/** A cloud entry of the tier (in `models` or the fallback list) has a login, or one was dropped by the registry check. */
+function cloudConfigured(tier: Tier, snap: Snapshot): boolean {
+  const models = [...tier.models.map((e) => e.model), ...tier.fallback.map((f) => f.model)]
+  const anyCloudLogin = models.some((m) => isCloud(m.providerID) && snap.providers[m.providerID]?.hasLogin === true)
+  // A cloud entry the registry does not list is still configured cloud: its login is never read.
+  return anyCloudLogin || (tier.dropped ?? []).some((model) => isCloud(model.providerID))
+}
+
+/**
+ * When the tier refuses only because local slots are taken: every local entry of `models` and every
+ * local fallback entry were skipped for their slots, and no local entry was dropped by the registry
+ * check. Then the full hosts, once each, as "basalt 3/3"; else undefined. Cloud entries (in `models`
+ * or the fallback list) are not named: they were not eligible, and the orchestrator's answer to a
+ * full host is to retry later.
+ */
+function allLocalBusy(tier: Tier, verdicts: Verdict[], fallbackSkips: FallbackSkip[]): string[] | undefined {
   const hosts = new Map<string, string>()
   for (const [i, entry] of tier.models.entries()) {
     if (isCloud(entry.model.providerID)) continue
@@ -121,25 +183,27 @@ function allLocalBusy(tier: Tier, verdicts: Verdict[], fallback: { busy?: string
     hosts.set(entry.model.providerID, v.busy)
   }
   if ((tier.dropped ?? []).some((model) => !isCloud(model.providerID))) return undefined
-  const first = tier.fallback[0]
-  if (first) {
-    if (fallback?.busy === undefined) return undefined
-    if (!hosts.has(first.model.providerID)) hosts.set(first.model.providerID, fallback.busy)
+  for (const fb of fallbackSkips) {
+    if (isCloud(fb.model.providerID)) continue
+    if (fb.busy === undefined) return undefined
+    if (!hosts.has(fb.model.providerID)) hosts.set(fb.model.providerID, fb.busy)
   }
   return hosts.size > 0 ? [...hosts].map(([id, busy]) => `${id} ${busy}`) : undefined
 }
 
 const ONLY_WHEN_CLOUD_OFF = "only when cloud is off"
 const DROPPED_REMEDY = " — remove or correct the entry, or switch cloud off with /router cloud off"
+const CLOUD_OFF_NO_LOCAL = "cloud off and the tier has no local model — switch cloud on with /router cloud on"
 
 /**
- * The tier refuses only because cloud is on: its `onlyWhenCloudOff` fallback is blocked, and every
- * cloud entry it was configured with was dropped by the registry check. Then the refusal says how
- * to resolve it.
+ * The tier refuses only because cloud is on: an `onlyWhenCloudOff` fallback entry is blocked, the
+ * tier keeps no cloud entry (in `models` or the fallback list), and a cloud entry it was configured
+ * with was dropped by the registry check. Then the refusal says how to resolve it.
  */
-function onlyDroppedCloud(tier: Tier, fallbackBlocked: string | undefined): boolean {
-  return fallbackBlocked !== undefined && fallbackBlocked.endsWith(ONLY_WHEN_CLOUD_OFF) &&
+function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
+  return fallbackSkips.some((f) => f.cause.endsWith(ONLY_WHEN_CLOUD_OFF)) &&
     !tier.models.some((e) => isCloud(e.model.providerID)) &&
+    !tier.fallback.some((f) => isCloud(f.model.providerID)) &&
     (tier.dropped ?? []).some((model) => isCloud(model.providerID))
 }
 
@@ -221,32 +285,6 @@ function usageCause(u: Usage, ceiling: number, st: ProviderState, at: number): s
   const reset = (lead: string) => (u.scope === undefined ? resetSuffix(st, at, lead) : "")
   if (u.pct >= 100) return `${usageText(u)}${reset(" until")}`
   return `${usageText(u)} > ceiling ${ceiling}%${reset(", resets")}`
-}
-
-/**
- * Why the fallback cannot be used, or undefined when it can (or there is none). `busy` ("3/3") only
- * when its slots are all taken and nothing else blocks it.
- */
-function fallbackCause(tier: Tier, snap: Snapshot, opts: Options, held: string | undefined): { cause: string; busy?: string } | undefined {
-  const fb = tier.fallback[0]
-  if (!fb) return undefined
-  const name = `fallback ${formatModel(fb.model)}`
-  if (isCloud(fb.model.providerID)) {
-    const v = judge({ model: fb.model, ceiling: fb.ceiling, overflow: false, weight: 1 }, snap, opts, held)
-    return v.ok ? undefined : { cause: `${name} ${v.cause}` }
-  }
-  const st = snap.providers[fb.model.providerID]
-  if (!st) return { cause: `${name} no data` }
-  if (st.state !== "ok") return { cause: `${name} ${st.state}` }
-  const anyCloudLogin = tier.models.some(
-    (e) => isCloud(e.model.providerID) && snap.providers[e.model.providerID]?.hasLogin === true,
-  )
-  // A cloud entry the registry does not list is still configured cloud: its login is never read.
-  const droppedCloud = (tier.dropped ?? []).some((model) => isCloud(model.providerID))
-  if (fb.onlyWhenCloudOff && snap.cloud && (anyCloudLogin || droppedCloud)) return { cause: `${name} ${ONLY_WHEN_CLOUD_OFF}` }
-  const busy = slotsBusy(st, slotView(fb.model.providerID, snap, opts, held))
-  if (busy && !busy.ok) return { cause: `${name} ${busy.cause}`, ...(busy.busy === undefined ? {} : { busy: busy.busy }) }
-  return undefined
 }
 
 function resetSuffix(st: ProviderState, at: number, lead: string): string {
