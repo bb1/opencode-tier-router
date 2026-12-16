@@ -112,14 +112,14 @@ Each answered. The routing line (`[router] senior → openai/gpt-6.2-sol#medium 
 | `senior` tier: `claude-agent/sonnet#medium` (ceiling 70) added after the OpenAI entry, before the local fallback. | `opencode.jsonc.bak-2026-12-15-4` |
 | Pinned plugin copy moved to `v0.1.0-rc3`. `~/.agents/skills/update-agent-models` and `~/.agents/skills/provider-consumption` are links into it; the old `update-agent-models` directory is in `~/.local/share/opencode-tier-router/replaced/`. | |
 
-## Phase 3: not done
+## Phase 3: done 2026-12-16
 
-Waits until no orchestrator is running:
+Backup: `opencode.jsonc.bak-2026-12-16`. Only this session was running.
 
-- Delete `junior-2`, `junior-cloud`, `mid-2`, `mid-claude`, `principal-gpt`, `architect-gpt`, `qa-2`, `qa-cloud`.
-- Reword the role descriptions that mention a provider or one of those agents, and rewrite the agent comment block.
-
-Until then the roster offers both the role agents (routed) and the provider-specific agents (fixed model). The descriptions of some role agents still name a fixed model that no longer applies.
+- Deleted `architect-gpt`, `junior-2`, `junior-cloud`, `mid-2`, `mid-claude`, `principal-gpt`, `qa-2`, `qa-cloud`.
+- Rewrote the agent comment block to describe roles and tiers; corrected the Qwen4 effort comments (medium is declared); updated the rollback comment.
+- Checked: `check-tiers` valid with no errors; one dispatch per role agent switched to the intended model; no plugin error in the server log.
+- Merged `feat/tier-router` into `main` and tagged `v0.1.0`; the pinned copy is at `v0.1.0`.
 
 ## Updating the plugin
 
