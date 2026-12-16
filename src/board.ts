@@ -36,6 +36,7 @@ export class LimitBoard {
   private readonly hasLogin: (providerID: string) => Promise<boolean>
   private readonly now: () => number
   private readonly active: (providerID: string) => boolean
+  private readonly quiet: (providerID: string, at: number) => boolean
   private readonly minMarkMs: number
   private readonly maxRunningMs: number
   private readonly log: (line: string) => void
@@ -54,6 +55,8 @@ export class LimitBoard {
   constructor(deps: {
     sources: LimitSource[]; probes: LocalProbe[]; hasLogin: (providerID: string) => Promise<boolean>; now: () => number
     active?: (providerID: string) => boolean
+    /** A provider it answers true for is inside its quiet window: not probed, reads down "quiet hours". */
+    quiet?: (providerID: string, at: number) => boolean
     minMarkMs?: number
     maxRunningMs?: number
     log?: (line: string) => void
@@ -63,6 +66,7 @@ export class LimitBoard {
     this.hasLogin = deps.hasLogin
     this.now = deps.now
     this.active = deps.active ?? (() => true)
+    this.quiet = deps.quiet ?? (() => false)
     this.minMarkMs = deps.minMarkMs ?? DEFAULT_MIN_MARK_MS
     this.maxRunningMs = deps.maxRunningMs ?? DEFAULT_MAX_RUNNING_MS
     this.log = deps.log ?? (() => {})
@@ -168,6 +172,7 @@ export class LimitBoard {
   }
 
   private async localState(probe: LocalProbe, at: number): Promise<Omit<ProviderState, "running">> {
+    if (this.quiet(probe.providerID, at)) return { kind: "local", state: "down", hasLogin: true, detail: "quiet hours" }
     const cell = this.cell(this.probed, probe.providerID)
     const fresh = cell.value !== undefined && at < cell.expiresAt
     const probed = fresh ? cell.value! : await this.refresh<Probed>(cell, at, async () => {

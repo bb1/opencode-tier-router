@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import { describeError, LimitBoard, type LimitSource, type LocalProbe } from "./board.ts"
 import { parseOptions } from "./options.ts"
+import { quietWindow } from "./quiet.ts"
 import { createRouter, RouterFault, RouterRefusal, type PromptOutcome, type RetryEvent, type RouterDeps } from "./router.ts"
 import { claudeHasLogin, claudeSource } from "./sources/claude.ts"
 import { loadCodexToken, nodeCodexFs } from "./sources/codex-auth.ts"
@@ -151,6 +152,7 @@ export default Plugin.define({
       hasLogin,
       now: Date.now,
       active: (providerID) => inUse.has(providerID),
+      quiet: (providerID, at) => quietWindow(providerID, at, options.quietHours) !== undefined,
       minMarkMs: parsed.options.cooldownMinutes * 60_000,
       maxRunningMs: parsed.options.maxRunningMinutes * 60_000,
       log: (line) => console.error(line),

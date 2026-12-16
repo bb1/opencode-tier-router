@@ -330,3 +330,40 @@ test("maxRunningMinutes: anything else is an error and the default stays", () =>
     expect(options.maxRunningMinutes).toBe(120)
   }
 })
+
+// ---- quietHours: per-provider local-time windows during which the provider is not touched ----
+
+test("quietHours: default is {}", () => {
+  const { options, errors } = parseOptions({ tiers: {} })
+  expect(errors).toEqual([])
+  expect(options.quietHours).toEqual({})
+})
+
+test("quietHours: valid windows are kept as given, midnight-crossing included", () => {
+  const { options, errors } = parseOptions({ quietHours: { "corridor-inference": "22:50-01:00", basalt: "09:00-17:00" }, tiers: {} })
+  expect(errors).toEqual([])
+  expect(options.quietHours).toEqual({ "corridor-inference": "22:50-01:00", basalt: "09:00-17:00" })
+})
+
+test("quietHours: malformed windows are reported per provider and skipped", () => {
+  for (const bad of ["25:00-26:00", "22:50", "22:50-01:00-02:00", "22:60-23:00", "24:00-23:00", 5, null]) {
+    const { options, errors } = parseOptions({ quietHours: { "corridor-inference": bad }, tiers: {} })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain("quietHours")
+    expect(options.quietHours).toEqual({})
+  }
+})
+
+test("quietHours: a window that starts and ends at the same time is an error", () => {
+  const { options, errors } = parseOptions({ quietHours: { "corridor-inference": "22:50-22:50" }, tiers: {} })
+  expect(errors).toHaveLength(1)
+  expect(errors[0]).toContain("quietHours")
+  expect(options.quietHours).toEqual({})
+})
+
+test("quietHours: a non-object map is an error and ignored", () => {
+  const { options, errors } = parseOptions({ quietHours: "22:50-01:00", tiers: {} })
+  expect(errors).toHaveLength(1)
+  expect(errors[0]).toContain("quietHours")
+  expect(options.quietHours).toEqual({})
+})

@@ -33,7 +33,7 @@ class FakeProbe implements LocalProbe {
   }
 }
 
-function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number } = {}) {
+function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number; quiet?: (providerID: string, at: number) => boolean } = {}) {
   const clock = opts.clock ?? new Clock()
   const loginCalls: string[] = []
   const b = new LimitBoard({
@@ -42,6 +42,7 @@ function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (
     hasLogin: async (p) => { loginCalls.push(p); return opts.login ? opts.login(p) : true },
     now: clock.now,
     ...(opts.minMarkMs === undefined ? {} : { minMarkMs: opts.minMarkMs }),
+    ...(opts.quiet === undefined ? {} : { quiet: opts.quiet }),
   })
   return { b, clock, loginCalls }
 }
@@ -498,4 +499,39 @@ test("expiry: a session finished before the limit is not logged", async () => {
   clock.advance(200 * MIN)
   await b.snapshot(false)
   expect(logs).toEqual([])
+})
+
+// ---- quiet hours: a provider inside its window is never contacted ----
+
+test("quiet hours: a quiet provider is not probed and reads down with detail \"quiet hours\"", async () => {
+  const probe = new FakeProbe("corridor-inference", true)
+  const { b } = board({ probes: [probe], quiet: () => true })
+  const snap = await b.snapshot(false)
+  expect(probe.calls).toBe(0)
+  expect(snap.providers["corridor-inference"]).toEqual({ kind: "local", state: "down", hasLogin: true, running: 0, detail: "quiet hours" })
+})
+
+test("quiet hours: outside the window the provider is probed as usual", async () => {
+  const probe = new FakeProbe("corridor-inference", true)
+  const inWindow = { at: false }
+  const { b } = board({ probes: [probe], quiet: () => inWindow.at })
+  inWindow.at = true
+  await b.snapshot(false)
+  expect(probe.calls).toBe(0)
+  inWindow.at = false
+  const snap = await b.snapshot(false)
+  expect(probe.calls).toBe(1)
+  expect(snap.providers["corridor-inference"]!.state).toBe("ok")
+})
+
+test("quiet hours: the quiet answer is not cached as a probe result", async () => {
+  const probe = new FakeProbe("corridor-inference", true)
+  let quiet = true
+  const { b } = board({ probes: [probe], quiet: () => quiet })
+  await b.snapshot(false)
+  expect(probe.calls).toBe(0)
+  quiet = false
+  const snap = await b.snapshot(false) // probes now, no stale quiet cell to serve
+  expect(probe.calls).toBe(1)
+  expect(snap.providers["corridor-inference"]!.detail).toBe("alive")
 })

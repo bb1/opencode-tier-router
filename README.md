@@ -76,6 +76,7 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
 | `overflow.dailyCapUSD` | `10` | Overflow entries are skipped once today's spend reaches this. |
 | `cooldownMinutes` | `15` | How long a provider stays marked exhausted after a quota error that states no wait. |
 | `slots` | `{}` | Concurrent-session limit per local provider, for example `{ "basalt": 3, "corridor-inference": 1 }`. A provider not listed is unlimited. See "Slots" below. |
+| `quietHours` | `{}` | Per-provider local-time windows `"HH:MM-HH:MM"` (may cross midnight), for example `{ "corridor-inference": "22:50-01:00" }`. Inside a window the plugin does not touch the provider's host at all: no liveness probes, no assignments; a session on it moves away at its next prompt. A turn already in flight when the window opens still reaches the host until it ends. |
 | `maxRunningMinutes` | `120` | A session counted as running for this long with no new prompt is no longer counted. See "Slots" below. |
 | `codexHome` | `~/.local/share/opencode-tier-router/codex` | Where the plugin's own Codex login lives. It may not be `~/.codex` or `~/.claude` or inside them (symlinks are followed); such a value is a config error and the default is used. |
 | `tiers.<name>.models` | — | The tier's real models. They are equals: the one with the most headroom serves (see "Policy"). |

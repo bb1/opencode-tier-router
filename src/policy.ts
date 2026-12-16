@@ -14,6 +14,7 @@ import {
   type Snapshot,
   type Tier,
 } from "./types.ts"
+import { quietWindow } from "./quiet.ts"
 
 /** `busy` ("3/3") only when a local provider was skipped because every one of its slots is taken. */
 type Verdict = { ok: true; note: string; overflow?: OverflowSpend } | { ok: false; cause: string; busy?: string }
@@ -209,6 +210,8 @@ function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
 
 /**
  * Entry eligibility (rule 1, as amended by the ledger ruling for Task 2):
+ * - quiet hours: a provider inside its `quietHours` window is skipped with `quiet hours <window>`,
+ *   before anything else — a session sticky on it is re-routed at its next prompt;
  * - absent from `snap.providers`: not eligible ("no data");
  * - local: state is "ok", and with `slots` fewer sessions running there than slots (not counting
  *   the one `held` by this session);
@@ -221,6 +224,8 @@ function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
  */
 function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undefined): Verdict {
   const providerID = entry.model.providerID
+  const quiet = quietWindow(providerID, snap.at, opts.quietHours ?? {})
+  if (quiet !== undefined) return skip(`quiet hours ${quiet}`)
   const st = snap.providers[providerID]
   if (!isCloud(providerID)) {
     if (!st) return skip("no data")

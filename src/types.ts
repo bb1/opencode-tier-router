@@ -20,6 +20,12 @@ export type Options = {
   codexHome: string
   /** Concurrent-session limit per local provider; a provider not listed is unlimited. */
   slots: Record<string, number>
+  /**
+   * Per-provider local-time windows "HH:MM-HH:MM" (may cross midnight) during which nothing
+   * touches the provider's host: no probes, no assignments; a session on it leaves at its next
+   * prompt. See src/quiet.ts.
+   */
+  quietHours: Record<string, string>
   tiers: Record<string, Tier>
 }
 /**

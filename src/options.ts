@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve, sep } from "node:path"
+import { parseQuietHours } from "./quiet.ts"
 import { formatModel, hasLocalModel, isCloud, TIER_PROVIDER, type Entry, type Fallback, type ModelRef, type Options, type Tier } from "./types.ts"
 
 /** Splits "provider/id#variant" on the first "/" and the last "#". Throws when there is no "/". */
@@ -73,6 +74,7 @@ export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { op
     maxRunningMinutes: DEFAULTS.maxRunningMinutes,
     codexHome: defaultCodexHome(env.home),
     slots: {},
+    quietHours: {},
     tiers: {},
   }
   if (!isRecord(raw)) {
@@ -101,6 +103,7 @@ export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { op
   }
   if (raw.overflow !== undefined) parseOverflow(raw.overflow, options, errors)
   if (raw.slots !== undefined) options.slots = parseSlots(raw.slots, errors)
+  if (raw.quietHours !== undefined) options.quietHours = parseQuietHours(raw.quietHours, errors)
 
   if (!isRecord(raw.tiers)) {
     errors.push("\"tiers\" must be an object of tier name to tier")

@@ -588,3 +588,54 @@ test("headroom: (ceiling − used) × weight; unknown usage counts 0; never nega
   // a matching per-model cap counts
   expect(headroom({ ...e(100), model: m("claude-agent/claude-fable-5-2#medium") }, p("cloud", "ok", { usedPct: 10, scoped: { fable: 60 } }))).toBe(40)
 })
+
+// ---- quiet hours: a provider in its window is never assigned and never contacted ----
+
+/** Local wall-clock "HH:MM" at `at` offset by `offsetMin` minutes — TZ-independent windows. */
+const hhmm = (at: number, offsetMin: number): string => {
+  const t = new Date(at + offsetMin * 60_000)
+  return `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`
+}
+const optsQuiet = (providerID: string, window: string) =>
+  parseOptions({ quietHours: { [providerID]: window }, tiers: {} }).options
+
+test("quiet hours: a quiet local provider is skipped even when it would win the balance", () => {
+  const opts = optsQuiet("corridor-inference", `${hhmm(AT, -30)}-${hhmm(AT, 30)}`)
+  // corridor would normally win mid (0 running vs basalt 1); quiet, basalt takes it
+  const s = snap(true, { basalt: p("local", "ok", { running: 1 }), "corridor-inference": p("local", "ok"), "claude-agent": p("cloud", "ok", { usedPct: 10 }) })
+  expectRoute(choose(mid, s, opts), "basalt/q#xhigh")
+})
+
+test("quiet hours: outside the window the provider routes as usual", () => {
+  const opts = optsQuiet("corridor-inference", `${hhmm(AT, 12 * 60)}-${hhmm(AT, 13 * 60)}`) // far from AT
+  const s = snap(true, { basalt: p("local", "ok", { running: 1 }), "corridor-inference": p("local", "ok"), "claude-agent": p("cloud", "ok", { usedPct: 10 }) })
+  expectRoute(choose(mid, s, opts), "corridor-inference/q")
+})
+
+test("quiet hours: a sticky session on a quiet provider is re-routed, not sticky", () => {
+  const opts = optsQuiet("corridor-inference", `${hhmm(AT, -30)}-${hhmm(AT, 30)}`)
+  const s = snap(true, { basalt: p("local", "ok"), "corridor-inference": p("local", "ok", { running: 1 }) })
+  const d = choose(mid, s, opts, m("corridor-inference/q"), "corridor-inference")
+  expect(d0(d)).toBe("route")
+  if (d.kind !== "route") return
+  expect(d.model).toEqual(m("basalt/q#xhigh"))
+  expect(d.sticky).toBe(false)
+})
+const d0 = (d: { kind: string }) => d.kind
+
+test("quiet hours: the fallback walk skips a quiet entry and routes to the next", () => {
+  const opts = optsQuiet("corridor-inference", `${hhmm(AT, -30)}-${hhmm(AT, 30)}`)
+  const t = tier("q", [{ model: "openai/sol#low", ceiling: 90 }], ["corridor-inference/q", "basalt/q"])
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: 95 }), "corridor-inference": p("local", "ok"), basalt: p("local", "ok") })
+  expectRoute(choose(t, s, opts), "basalt/q", "fallback")
+})
+
+test("quiet hours: a refusal names the quiet provider with its window", () => {
+  const window = `${hhmm(AT, -30)}-${hhmm(AT, 30)}`
+  const opts = optsQuiet("corridor-inference", window)
+  const s = snap(true, { "corridor-inference": p("local", "ok", { running: 1 }) })
+  const msg = expectRefuse(choose(tier("q", ["corridor-inference/q"]), s, opts))
+  expect(msg).toContain("corridor-inference")
+  expect(msg).toContain("quiet hours")
+  expect(msg).not.toContain("slots busy")
+})
