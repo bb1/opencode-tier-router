@@ -236,3 +236,20 @@ test("the script: cloud off → only local lines and tiers, exit 0; a config wit
     rmSync(dir, { recursive: true, force: true })
   }
 }, 20_000)
+
+// ---- tier semantics: a cloud fallback ----
+
+test("TS: a tier on a cloud fallback shows `on fallback <model> now` with why, and the entry it falls back from", () => {
+  const five = win("5-hour", 95, 0.5, H5)
+  const opts = options({ senior: { models: [{ model: "openai/sol#low", ceiling: 90 }], fallback: [{ model: "claude-agent/sonnet#medium", ceiling: 70 }, "basalt/q"] } })
+  const r = buildReport(snap({ openai: cloud([five]), "claude-agent": cloud([win("weekly", 30, 0.5, WEEK)]), basalt: p("local", "ok") }), opts)
+  const t = tierOf(r, "senior")
+  expect(t).toMatchObject({ status: "fallback", model: "claude-agent/sonnet#medium", backAt: five.resetsAt })
+  expect(t.text).toBe(`on fallback claude-agent/sonnet#medium now: openai 95% used > ceiling 90%, resets ${formatReset(five.resetsAt!, NOW)}; back at ${formatReset(five.resetsAt!, NOW)}`)
+})
+
+test("TS: unknown usage makes a cloud fallback entry with a ceiling unusable, and the report says so", () => {
+  const opts = options({ senior: { models: ["basalt/q"], fallback: [{ model: "claude-agent/sonnet#medium", ceiling: 70 }] } })
+  const r = buildReport(snap({ "claude-agent": p("cloud", "unknown", { detail: "claude usage: HTTP 500" }), basalt: p("local", "ok") }), opts)
+  expect(tierOf(r, "senior").text).toBe("basalt/q now; local, no limit; usage unknown for claude-agent, so unusable: claude-agent/sonnet#medium (ceiling 70)")
+})

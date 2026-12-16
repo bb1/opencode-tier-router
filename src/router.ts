@@ -325,10 +325,10 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
 
 const noop = () => {}
 
-/** The providers a tier names, in its entries and its fallback. */
+/** The providers a tier names, in its entries and its fallback list. */
 function providersOf(tier: Tier): Set<string> {
   const ids = new Set(tier.models.map((e) => e.model.providerID))
-  if (tier.fallback[0]) ids.add(tier.fallback[0].model.providerID)
+  for (const f of tier.fallback) ids.add(f.model.providerID)
   return ids
 }
 

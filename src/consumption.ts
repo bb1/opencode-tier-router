@@ -118,8 +118,9 @@ function backAtOf(entry: Entry, snap: Snapshot): number | undefined {
 
 function tierView(tier: Tier, snap: Snapshot, opts: Options): TierView {
   const now = snap.at
+  // Entries of `models` and of the fallback list alike: both are judged with their ceiling.
   const unusable = snap.cloud
-    ? tier.models
+    ? [...tier.models, ...tier.fallback]
       .filter((e) => isCloud(e.model.providerID) && e.ceiling < 100)
       .filter((e) => {
         const st = snap.providers[e.model.providerID]

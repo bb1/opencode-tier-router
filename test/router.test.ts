@@ -1020,3 +1020,24 @@ test("slots: with the real board, a second session on a 1-slot host is refused u
   router.onIdle("a")
   expect((await router.onPrompt("b"))?.kind).toBe("routed")
 })
+
+// ---- tier semantics: the fallback list ----
+
+test("TS: routing reads every provider of the tier's fallback list, not only the first", async () => {
+  const { sources, probed, deps, models } = countingBoard()
+  const senior = { models: [{ model: "openai/sol#medium", ceiling: 90 }], fallback: [{ model: "claude-agent/sonnet#medium", ceiling: 70 }, "basalt/q", "corridor-inference/q"] }
+  const router = createRouter(() => makeOptions({ senior }), deps)
+  await router.onPrompt("senior")
+  expect(models.get("senior")).toEqual(m("openai/sol#medium"))
+  expect([sources.claude.calls, sources.openai.calls]).toEqual([1, 1])
+  expect(probed.sort()).toEqual(["basalt", "corridor-inference"])
+})
+
+test("TS: a route to a cloud fallback entry says `fallback:` and is stored as a fallback (not sticky)", async () => {
+  const senior = { models: [{ model: "openai/sol#medium", ceiling: 90 }], fallback: [{ model: "claude-agent/sonnet#medium", ceiling: 70 }, "basalt/q#xhigh"] }
+  const { router, env, kv } = setup("tier/senior", { options: makeOptions({ senior }) })
+  env.providers = { ...allUp(), openai: p("cloud", "exhausted") }
+  expect(await router.onPrompt(S)).toMatchObject({ kind: "routed", via: "fallback", model: m("claude-agent/sonnet#medium"), sticky: false, fallbackWhy: "openai exhausted" })
+  expect(router.takeRoutingLine(S)).toBe("[router] senior → claude-agent/sonnet#medium (fallback: openai exhausted)")
+  expect(kv.get(KEY)).toEqual({ tier: "senior", current: m("claude-agent/sonnet#medium"), via: "fallback" })
+})

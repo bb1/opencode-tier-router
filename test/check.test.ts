@@ -243,3 +243,58 @@ test("a local entry in models of a tier whose fallback is onlyWhenCloudOff is an
   }), MODELS, ENV)
   expect(r.errors).toEqual(['tier "leaky": local entry "beta/r#x" in "models" defeats the onlyWhenCloudOff fallback'])
 })
+
+// ---- tier semantics: weights, the fallback list, requireLocal ----
+
+test("TS: each fallback entry is printed in order with its marks; weights are shown", () => {
+  const r = checkTiers(config({
+    tiers: {
+      senior: { models: [{ model: "openai/sol#low", weight: 2 }, "claude-agent/opus#high"], fallback: [{ model: "claude-agent/opus#medium", ceiling: 70 }, "alpha/q", { model: "beta/r", onlyWhenCloudOff: true }] },
+    },
+    agents: {},
+  }), MODELS, ENV)
+  expect(r.tiers).toEqual([
+    "senior: openai/sol#low (weight 2), claude-agent/opus#high; fallback claude-agent/opus#medium (ceiling 70), alpha/q, beta/r (only when cloud is off)",
+  ])
+})
+
+test("TS: every fallback entry is checked against the model list", () => {
+  const r = checkTiers(config({ tiers: { senior: { models: ["openai/sol"], fallback: ["claude-agent/gone", "alpha/q", "beta/missing"] } }, agents: {} }), MODELS, ENV)
+  expect(r.errors).toEqual([
+    'tier "senior": fallback "claude-agent/gone" is not in the model list',
+    'tier "senior": fallback "beta/missing" is not in the model list',
+  ])
+})
+
+test("TS: a tier with requireLocal false and no local model is a warning, not an error", () => {
+  const r = checkTiers(config({ tiers: { mid: { models: ["alpha/q"] }, architect: { models: ["claude-agent/opus", "openai/sol"], requireLocal: false } }, agents: {} }), MODELS, ENV)
+  expect(r.errors).toEqual([])
+  expect(r.warnings).toEqual(['tier "architect": has no local model (requireLocal false)'])
+  expect(formatCheck(r).endsWith("RESULT: valid")).toBe(true)
+})
+
+test("TS: a dropped tier prints its fallback list as configured", () => {
+  const r = checkTiers(config({ tiers: { cloudy: { models: ["openai/sol"], fallback: [{ model: "claude-agent/opus", ceiling: 70 }, { model: "openai/sol", onlyWhenCloudOff: true }] } }, agents: {} }), MODELS, ENV)
+  expect(r.tiers).toEqual([
+    'cloudy: openai/sol; fallback claude-agent/opus (ceiling 70), openai/sol (only when cloud is off) [dropped: has no local model in "models" or "fallback"]',
+  ])
+})
+
+test("TS: the onlyWhenCloudOff error also names a local entry in models when the flagged fallback is later in the list", () => {
+  const r = checkTiers(config({ tiers: { leaky: { models: ["openai/sol", "beta/r"], fallback: ["claude-agent/opus", { model: "alpha/q", onlyWhenCloudOff: true }] } }, agents: {} }), MODELS, ENV)
+  expect(r.errors).toEqual(['tier "leaky": local entry "beta/r" in "models" defeats the onlyWhenCloudOff fallback'])
+})
+
+test("TS: a primary agent on a tier with an overflow fallback entry is an error", () => {
+  const r = checkTiers(config({
+    tiers: { top: { models: ["openai/sol"], fallback: ["openrouter/vendor/astra", "alpha/q"] } },
+    agents: { boss: { mode: "primary", model: "tier/top" } },
+  }), MODELS, ENV)
+  expect(r.errors).toEqual(['agent "boss": primary agent on tier "top", which has an overflow entry (no in-session notice when it spends)'])
+})
+
+test("TS: a cloud fallback entry with onlyWhenCloudOff is a warning: it can never be used", () => {
+  const r = checkTiers(config({ tiers: { t: { models: ["alpha/q"], fallback: [{ model: "openai/sol", onlyWhenCloudOff: true }] } }, agents: {} }), MODELS, ENV)
+  expect(r.errors).toEqual([])
+  expect(r.warnings).toEqual(['tier "t": fallback "openai/sol" is a cloud model with onlyWhenCloudOff, so it is never used'])
+})

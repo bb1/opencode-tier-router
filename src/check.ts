@@ -5,7 +5,7 @@
  * the tier lists.
  */
 import { parseOptions, parseModel, type OptionsEnv } from "./options.ts"
-import { formatModel, isCloud, TIER_PROVIDER, type ModelRef, type Options, type Tier } from "./types.ts"
+import { formatModel, hasLocalModel, isCloud, TIER_PROVIDER, type ModelRef, type Options, type Tier } from "./types.ts"
 
 export type CheckResult = { tiers: string[]; agents: string[]; fixedAgents: string[]; errors: string[]; warnings: string[] }
 
@@ -58,7 +58,19 @@ function rawEntry(v: unknown, overflowProvider: string): string {
   }
   const ceiling = isRecord(v) && typeof v.ceiling === "number" && v.ceiling < 100 ? [`ceiling ${v.ceiling}`] : []
   const overflow = provider === overflowProvider || (isRecord(v) && v.overflow === true) ? ["overflow"] : []
-  const marks = [...ceiling, ...overflow]
+  const weight = isRecord(v) && typeof v.weight === "number" && v.weight !== 1 ? [`weight ${v.weight}`] : []
+  const marks = [...ceiling, ...overflow, ...weight]
+  return marks.length > 0 ? `${spec} (${marks.join(", ")})` : spec
+}
+
+/** A configured fallback entry as written, with its marks; for a tier the plugin dropped. */
+function rawFallback(v: unknown): string | undefined {
+  const spec = typeof v === "string" ? v : isRecord(v) && typeof v.model === "string" ? v.model : undefined
+  if (spec === undefined) return undefined
+  const marks = [
+    ...(isRecord(v) && typeof v.ceiling === "number" && v.ceiling < 100 ? [`ceiling ${v.ceiling}`] : []),
+    ...(isRecord(v) && v.onlyWhenCloudOff === true ? ["only when cloud is off"] : []),
+  ]
   return marks.length > 0 ? `${spec} (${marks.join(", ")})` : spec
 }
 
@@ -68,11 +80,10 @@ function droppedLine(name: string, raw: unknown, reason: string, overflowProvide
   if (!isRecord(raw)) return `${name}: (not a tier object)${suffix}`
   const entries = Array.isArray(raw.models) ? raw.models.map((v) => rawEntry(v, overflowProvider)) : []
   let line = `${name}: ${entries.length > 0 ? entries.join(", ") : "(no entries)"}`
-  const fb = raw.fallback
-  const fbSpec = typeof fb === "string" ? fb : isRecord(fb) && typeof fb.model === "string" ? fb.model : undefined
-  if (fbSpec !== undefined) {
-    line += `; fallback ${fbSpec}${isRecord(fb) && fb.onlyWhenCloudOff === true ? " (only when cloud is off)" : ""}`
-  }
+  const fallback = (Array.isArray(raw.fallback) ? raw.fallback : raw.fallback === undefined ? [] : [raw.fallback])
+    .map(rawFallback)
+    .filter((s): s is string => s !== undefined)
+  if (fallback.length > 0) line += `; fallback ${fallback.join(", ")}`
   return line + suffix
 }
 
@@ -86,29 +97,36 @@ function dropReason(name: string, errors: readonly string[]): string {
 
 const quoteList = (names: readonly string[]): string => names.map((n) => `"${n}"`).join(", ")
 
-function tierLine(t: Tier): string {
-  const entries = t.models.map((e) => {
-    const marks = [...(e.ceiling < 100 ? [`ceiling ${e.ceiling}`] : []), ...(e.overflow ? ["overflow"] : [])]
-    return marks.length > 0 ? `${formatModel(e.model)} (${marks.join(", ")})` : formatModel(e.model)
-  })
+const withMarks = (m: ModelRef, marks: string[]): string => (marks.length > 0 ? `${formatModel(m)} (${marks.join(", ")})` : formatModel(m))
+
+function tierLine(t: Tier, overflowProvider: string): string {
+  const entries = t.models.map((e) =>
+    withMarks(e.model, [...(e.ceiling < 100 ? [`ceiling ${e.ceiling}`] : []), ...(e.overflow ? ["overflow"] : []), ...(e.weight !== 1 ? [`weight ${e.weight}`] : [])]),
+  )
   const head = `${t.name}: ${entries.length > 0 ? entries.join(", ") : "(no entries)"}`
-  const fb = t.fallback[0]
-  if (!fb) return head
-  const condition = fb.onlyWhenCloudOff ? " (only when cloud is off)" : ""
-  return `${head}; fallback ${formatModel(fb.model)}${condition}`
+  if (t.fallback.length === 0) return head
+  const fallback = t.fallback.map((f) =>
+    withMarks(f.model, [
+      ...(f.ceiling < 100 ? [`ceiling ${f.ceiling}`] : []),
+      ...(f.model.providerID === overflowProvider ? ["overflow"] : []),
+      ...(f.onlyWhenCloudOff ? ["only when cloud is off"] : []),
+    ]),
+  )
+  return `${head}; fallback ${fallback.join(", ")}`
 }
 
 /**
  * TIERS lists every configured tier; one the plugin drops is printed from its configured values with
  * ` [dropped: <reason>]`. FIXED AGENTS lists every agent with a model not on `tier/*`.
- * Errors: every `parseOptions` error (which includes a tier without any local model); an entry or
- * fallback whose `provider/model` is not in `models`; a local entry in `models` of a tier whose fallback
- * is `onlyWhenCloudOff`; an agent on an unknown or dropped `tier/<name>`; a primary agent on a tier
- * with an overflow entry; a fixed agent whose model is not in `models`; no tier router entry, or more
- * than one.
- * Warnings: a local variant its provider block does not declare (when it declares any for the model);
- * the cloud variants, in one line; a fixed-model agent whose model is an entry of some tiers (all
- * named), except four agents.
+ * Errors: every `parseOptions` error (which includes a tier without any local model unless it says
+ * `requireLocal: false`); an entry or fallback entry whose `provider/model` is not in `models`; a local
+ * entry in `models` of a tier with a local `onlyWhenCloudOff` fallback entry; an agent on an unknown or
+ * dropped `tier/<name>`; a primary agent on a tier with an overflow entry (in `models` or the fallback
+ * list); a fixed agent whose model is not in `models`; no tier router entry, or more than one.
+ * Warnings: a tier with `requireLocal: false` and no local model; a cloud fallback entry with
+ * `onlyWhenCloudOff` (never usable); a local variant its provider block does not declare (when it
+ * declares any for the model); the cloud variants, in one line; a fixed-model agent whose model is an
+ * entry of some tiers (all named), except four agents.
  */
 export function checkTiers(config: unknown, models: readonly string[], env?: OptionsEnv): CheckResult {
   const result: CheckResult = { tiers: [], agents: [], fixedAgents: [], errors: [], warnings: [] }
@@ -129,19 +147,25 @@ export function checkTiers(config: unknown, models: readonly string[], env?: Opt
   const tiersOf = new Map<string, string[]>() // provider/model of an entry → every tier naming it
   for (const name of Object.keys(rawTiers)) {
     const tier = Object.hasOwn(options.tiers, name) ? options.tiers[name] : undefined
-    result.tiers.push(tier ? tierLine(tier) : droppedLine(name, rawTiers[name], dropReason(name, parsed.errors), options.overflow.provider))
+    result.tiers.push(tier ? tierLine(tier, options.overflow.provider) : droppedLine(name, rawTiers[name], dropReason(name, parsed.errors), options.overflow.provider))
   }
   for (const tier of Object.values(options.tiers)) {
-    if (tier.fallback[0]?.onlyWhenCloudOff) {
+    if (!hasLocalModel(tier.models, tier.fallback)) result.warnings.push(`tier "${tier.name}": has no local model (requireLocal false)`)
+    if (tier.fallback.some((f) => f.onlyWhenCloudOff && !isCloud(f.model.providerID))) {
       for (const e of tier.models) {
         if (!isCloud(e.model.providerID)) {
           result.errors.push(`tier "${tier.name}": local entry "${formatModel(e.model)}" in "models" defeats the onlyWhenCloudOff fallback`)
         }
       }
     }
+    for (const f of tier.fallback) {
+      if (f.onlyWhenCloudOff && isCloud(f.model.providerID)) {
+        result.warnings.push(`tier "${tier.name}": fallback "${formatModel(f.model)}" is a cloud model with onlyWhenCloudOff, so it is never used`)
+      }
+    }
     const checks: [string, ModelRef][] = [
       ...tier.models.map((e): [string, ModelRef] => ["entry", e.model]),
-      ...(tier.fallback[0] ? [["fallback", tier.fallback[0].model] as [string, ModelRef]] : []),
+      ...tier.fallback.map((f): [string, ModelRef] => ["fallback", f.model]),
     ]
     for (const [kind, m] of checks) {
       const where = `tier "${tier.name}": ${kind} "${formatModel(m)}"`
@@ -184,7 +208,7 @@ export function checkTiers(config: unknown, models: readonly string[], env?: Opt
             ? `agent "${name}": model tier/${model.id} names a tier that was dropped (see above)`
             : `agent "${name}": model tier/${model.id} is not a configured tier`,
         )
-      } else if (mode === "primary" && tier.models.some((e) => e.overflow)) {
+      } else if (mode === "primary" && (tier.models.some((e) => e.overflow) || tier.fallback.some((f) => f.model.providerID === options.overflow.provider))) {
         result.errors.push(`agent "${name}": primary agent on tier "${tier.name}", which has an overflow entry (no in-session notice when it spends)`)
       }
       continue

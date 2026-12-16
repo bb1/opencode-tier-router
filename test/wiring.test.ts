@@ -148,3 +148,34 @@ test("contextEntry, overflow route", () => {
         "Mention the cost if the user asks for long or repeated work.",
     )
 })
+
+// ---- tier semantics: the fallback list ----
+
+test("TS: a fallback entry not in the registry is dropped on its own; the next one is kept and the dropped one named", () => {
+  const tiers = tiersOf({ senior: { models: ["openai/sol"], fallback: ["claude-agent/gone#medium", "basalt/q"] } })
+  const out = validateTiers(tiers, registry("openai/sol", "basalt/q"))
+  expect(out.errors).toEqual(['tier "senior": fallback "claude-agent/gone#medium" is not in the model registry; fallback skipped'])
+  expect(out.tiers.senior!.fallback.map((f) => f.model.providerID)).toEqual(["basalt"])
+  expect(out.tiers.senior!.dropped).toEqual([{ providerID: "claude-agent", id: "gone", variant: "medium" }])
+})
+
+test("TS: a tier with requireLocal false and no local model survives the registry check", () => {
+  const tiers = tiersOf({ architect: { models: ["claude-agent/fable#medium", "openai/gone#high"], requireLocal: false } })
+  const out = validateTiers(tiers, registry("claude-agent/fable"))
+  expect(out.errors).toEqual(['tier "architect": "openai/gone#high" is not in the model registry; entry skipped'])
+  expect(out.tiers.architect).toMatchObject({ requireLocal: false, fallback: [], dropped: [{ providerID: "openai", id: "gone", variant: "high" }] })
+  expect(out.tiers.architect!.models.map((e) => e.model.id)).toEqual(["fable"])
+})
+
+test("TS: providersIn includes every provider of the fallback list", () => {
+  const tiers = tiersOf({ senior: { models: ["openai/sol"], fallback: ["claude-agent/sonnet", "basalt/q", "corridor/q"] } })
+  expect([...providersIn(tiers)]).toEqual(["openai", "claude-agent", "basalt", "corridor"])
+})
+
+test("TS: contextEntry on a cloud fallback says `the fallback`, not `the local fallback`", () => {
+  expect(contextEntry({ tier: "senior", model: { providerID: "claude-agent", id: "sonnet", variant: "medium" }, via: "fallback", fallbackWhy: "openai exhausted" }))
+    .toBe(
+      'This session uses tier "senior", currently served by the fallback claude-agent/sonnet#medium because openai exhausted. ' +
+        "Answers may be weaker than usual for this tier; say so when it matters.",
+    )
+})
