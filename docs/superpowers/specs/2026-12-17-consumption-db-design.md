@@ -26,3 +26,11 @@ Persist every provider reading the router takes (state, used %, windows, reset t
 ## Left to the builder
 
 Exact throttle internals; whether `router_status` gains a one-line "history: N rows, oldest …" (proposal: no, keep the tool output stable); index choices (proposal: `(provider, window, ts_ms)`).
+
+## Revision 1 (architect review, 2026-12-17)
+
+- Lifecycle events are emitted from the **actual transitions** via an injected `onEvent` hook on the board (mark set, mark expiry, early clearance) and from the router (quota error; successful inference completion). Prompt admission and idle are **not** success. The wrapper observes readings only.
+- Every write and the lazy open are gated on the **runtime** cloud switch (including `/router cloud off` mid-run); while off, no file is created.
+- `describeError` does not remove arbitrary keys or emails: persist **allowlisted fields only** (timestamps, provider ids, window names, percentages, state enums, reset times, fixed event kinds) — no free-text detail. File mode 0600.
+- SQLite lock waits bounded (default 1 s); open failures and lock contention degrade to a no-op/skip recorder, tested with real contention.
+- Rows carry `read_at_ms` so cached observations are distinguishable from fresh ones; a reset-time change counts as a throttle-breaking change.

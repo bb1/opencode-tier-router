@@ -32,3 +32,11 @@ Corridor's `:5805` is the seppia engine port (infra-inventory `hosts/gpu-101/lla
 ## Left to the builder
 
 Exact URL config shape beyond the option above; whether `waiting` counts as busy when `running` is false (proposal: yes — the queue is full either way); log wording.
+
+## Revision 1 (architect review, 2026-12-17)
+
+- `router.ts` recounts right before `choose`; the host reading therefore lives on the state (`hostBusy`) and is merged into `running` by **every** recount (`max(hostBusy, internal)`), never overwritten once.
+- The quiet gate covers **every** request path: the board probe, the host-status fetch, and `scripts/consumption.ts` (which builds its own ungated board today). The gate is re-checked immediately before each fetch and before each assignment of its result; a fetch crossing the window boundary is discarded. Delayed-resolution boundary tests required.
+- Structural validation, not just parse success: wrong-shaped JSON (array vs object, wrong field types) falls back to internal counts.
+- Residual uncertainty is documented, not promised away: aggregate host counts cannot establish ownership; `max()` never under-admits relative to either source alone, but the `held` exclusion can in principle erase an external occupant for one cycle. Refusals and status keep the `(host)` / `(sessions)` attribution.
+- Cloud-off suppresses cloud traffic only — local probes and host-status fetches still run.
