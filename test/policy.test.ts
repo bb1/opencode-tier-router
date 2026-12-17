@@ -331,11 +331,13 @@ test("slots: fewest running wins, so both hosts stay busy: corridor 0/1 beats ba
   expect(routed(d).reason).toBe("corridor-inference 0/1 running")
 })
 
-test("slots: equal running → the more free slots; still equal → the earliest entry", () => {
-  // 1 running each → tie broken by free slots: basalt has 2 free, corridor none
+test("slots: equal running → the earliest entry, slots play no part in ranking", () => {
+  // 1 running each → tie → earliest (basalt listed first); free-slot counts are irrelevant
   expectRoute(choose(mid, snap(false, locals(1, 1)), S31), "basalt/q#xhigh")
-  // 0 running each → basalt still has more free slots
+  // 0 running each → earliest again
   expectRoute(choose(mid, snap(false, locals(0, 0)), S31), "basalt/q#xhigh")
+  // basalt 2/3 still has a free slot, but corridor is emptier — running decides, not free slots
+  expectRoute(choose(mid, snap(false, locals(2, 0)), S31), "corridor-inference/q")
   // equal caps and equal running → the earliest entry decides
   const equal = slotted({ basalt: 1, "corridor-inference": 1 })
   const cfirst = tier("cfirst", ["corridor-inference/q", "basalt/q#xhigh"])
@@ -348,13 +350,13 @@ test("slots: an unlimited provider is balanced by running count, not automatical
   expectRoute(choose(mid, snap(false, locals(0, 7)), o), "basalt/q#xhigh")
   // a full basalt is skipped, the unlimited corridor serves
   expectRoute(choose(mid, snap(false, locals(3, 0)), o), "corridor-inference/q")
-  // equal running → the unlimited provider wins the free-slots tie
-  expectRoute(choose(mid, snap(false, locals(1, 1)), o), "corridor-inference/q")
+  // equal running → the earliest entry, unlimited or not
+  expectRoute(choose(mid, snap(false, locals(1, 1)), o), "basalt/q#xhigh")
 })
 
-test("slots: balance ranks by the session's view: the slot this session holds makes its host look emptier", () => {
-  // basalt shows 1 running but this session holds it → 0 others; tie 0-0 → more free → basalt
-  expectRoute(choose(mid, snap(false, locals(1, 0)), S31, undefined, "basalt"), "basalt/q#xhigh")
+test("slots: balance ranks by the merged running count: a held slot does not skew it", () => {
+  // basalt shows 1 running (this session holds it) vs corridor 0 → the emptier host serves
+  expectRoute(choose(mid, snap(false, locals(1, 0)), S31, undefined, "basalt"), "corridor-inference/q")
 })
 
 test("slots: a sticky session on a full host stays (it holds one of the slots)", () => {
