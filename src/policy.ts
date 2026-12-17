@@ -37,7 +37,8 @@ function slotView(providerID: string, snap: Snapshot, opts: Options, held: strin
 function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
   if (view.slots === undefined || view.others < view.slots) return undefined
   const busy = `${st.running}/${view.slots}`
-  return { ok: false, cause: `${busy} slots busy`, busy }
+  const src = st.source === undefined ? "" : ` (${st.source})`
+  return { ok: false, cause: `${busy} slots busy${src}`, busy }
 }
 
 /**

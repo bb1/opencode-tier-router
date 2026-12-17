@@ -54,6 +54,10 @@ export type ProviderState = {
   creditLimitUSD?: number // the OpenRouter key's own credit limit, when it has one
   creditRemainingUSD?: number
   running: number
+  /** The host-reported busy count for this snapshot, when the provider has a host status source; merged into `running` by max(). */
+  hostBusy?: number
+  /** Where `running` came from: the host's reading (`"host"`) or the router's session count (`"sessions"`). */
+  source?: "host" | "sessions"
   detail: string
   /** When the reading or probe behind this state was taken. */
   readAtMs?: number

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { describeError, LimitBoard, type LimitSource, type LocalProbe, type SourceReading } from "../src/board.ts"
+import type { HostStatusSource } from "../src/hoststatus.ts"
 
 const T0 = Date.parse("2026-12-15T12:00:00Z")
 const SEC = 1_000
@@ -33,7 +34,19 @@ class FakeProbe implements LocalProbe {
   }
 }
 
-function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number; quiet?: (providerID: string, at: number) => boolean } = {}) {
+/** A host busy source whose answer is settable; counts busy() calls. */
+class FakeHostStatus implements HostStatusSource {
+  calls = 0
+  throws = false
+  constructor(readonly providerID: string, public answer: number | undefined = undefined) {}
+  async busy(): Promise<number | undefined> {
+    this.calls++
+    if (this.throws) throw new Error("host status endpoint failed")
+    return this.answer
+  }
+}
+
+function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number; quiet?: (providerID: string, at: number) => boolean; hostStatus?: HostStatusSource[] } = {}) {
   const clock = opts.clock ?? new Clock()
   const loginCalls: string[] = []
   const b = new LimitBoard({
@@ -43,6 +56,7 @@ function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (
     now: clock.now,
     ...(opts.minMarkMs === undefined ? {} : { minMarkMs: opts.minMarkMs }),
     ...(opts.quiet === undefined ? {} : { quiet: opts.quiet }),
+    ...(opts.hostStatus === undefined ? {} : { hostStatus: opts.hostStatus }),
   })
   return { b, clock, loginCalls }
 }
@@ -630,4 +644,71 @@ test("a second quota error keeps the first contradiction", async () => {
   const st = (await b.snapshot(true)).providers["openai"]!
   expect(st.contradiction).toEqual({ sinceMs: T0 + 5 * SEC, usedPct: 40 })
   expect(st.usedPct).toBe(50)
+})
+
+// ---- slot truth: host-reported busy counts ----
+
+test("host status: a host reading of 2 with no internal sessions yields running 2, source host", async () => {
+  const host = new FakeHostStatus("basalt", 2)
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host] })
+  const st = (await b.snapshot(false)).providers["basalt"]!
+  expect(st.running).toBe(2)
+  expect(st.source).toBe("host")
+  expect(st.hostBusy).toBe(2)
+  expect(host.calls).toBe(1)
+})
+
+test("host status: the merged count is the max of host and internal (host 0, 2 internal → 2)", async () => {
+  const host = new FakeHostStatus("basalt", 0)
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host] })
+  b.started("s1", "basalt")
+  b.started("s2", "basalt")
+  const st = (await b.snapshot(false)).providers["basalt"]!
+  expect(st.running).toBe(2)
+  expect(st.source).toBe("host")
+})
+
+test("host status: a host reading of undefined falls back to the internal count and reports sessions", async () => {
+  const host = new FakeHostStatus("basalt", undefined)
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host] })
+  b.started("s1", "basalt")
+  const st = (await b.snapshot(false)).providers["basalt"]!
+  expect(st.running).toBe(1)
+  expect(st.source).toBe("sessions")
+  expect(st.hostBusy).toBeUndefined()
+})
+
+test("host status: recount() re-applies the host merge instead of overwriting with the internal count", async () => {
+  const host = new FakeHostStatus("basalt", 3)
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host] })
+  const snap = await b.snapshot(false)
+  expect(snap.providers["basalt"]!.running).toBe(3)
+  // router.ts recounts right before choose; the host reading must survive that recount
+  const again = b.recount(snap)
+  expect(again.providers["basalt"]!.running).toBe(3)
+  expect(again.providers["basalt"]!.source).toBe("host")
+})
+
+test("host status: inside quiet hours busy() is never called", async () => {
+  const host = new FakeHostStatus("basalt", 2)
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host], quiet: () => true })
+  await b.snapshot(false)
+  expect(host.calls).toBe(0)
+})
+
+test("host status: a throwing busy() falls back to the internal count and reports sessions", async () => {
+  const host = new FakeHostStatus("basalt", undefined)
+  host.throws = true
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host] })
+  b.started("s1", "basalt")
+  const st = (await b.snapshot(false)).providers["basalt"]!
+  expect(st.running).toBe(1)
+  expect(st.source).toBe("sessions")
+})
+
+test("host status: a provider without a host source carries no source attribution", async () => {
+  const { b } = board({ probes: [new FakeProbe("basalt", true)] })
+  const st = (await b.snapshot(false)).providers["basalt"]!
+  expect(st.source).toBeUndefined()
+  expect(st.hostBusy).toBeUndefined()
 })

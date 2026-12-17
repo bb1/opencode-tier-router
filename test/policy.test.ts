@@ -408,6 +408,11 @@ test("slots: mixed causes list the slot reason with the others", () => {
   )
 })
 
+test("host status: a host-reported full cap names the host source in the skip cause", () => {
+  const s = snap(false, { basalt: p("local", "down"), "corridor-inference": p("local", "ok", { running: 1, hostBusy: 1, source: "host" }) })
+  expect(expectRefuse(choose(mid, s, S31))).toContain("corridor-inference 1/1 slots busy (host)")
+})
+
 test("slots: no slots anywhere → fewest running as before, and the plain running note", () => {
   const d = expectRoute(choose(mid, snap(false, locals(2, 1)), opts), "corridor-inference/q")
   expect(routed(d).reason).toBe("corridor-inference 1 running")

@@ -1,4 +1,5 @@
 import type { ProviderState, Snapshot, UsageWindow } from "./types.ts"
+import type { HostStatusSource } from "./hoststatus.ts"
 
 /** What a cloud limit source reports for its provider. */
 export type SourceReading = {
@@ -33,6 +34,7 @@ type Counted = { providerID: string; markedAt: number }
 export class LimitBoard {
   private readonly sources: LimitSource[]
   private readonly probes: LocalProbe[]
+  private readonly hostStatus: HostStatusSource[]
   private readonly hasLogin: (providerID: string) => Promise<boolean>
   private readonly now: () => number
   private readonly active: (providerID: string) => boolean
@@ -55,6 +57,8 @@ export class LimitBoard {
    */
   constructor(deps: {
     sources: LimitSource[]; probes: LocalProbe[]; hasLogin: (providerID: string) => Promise<boolean>; now: () => number
+    /** Host busy sources for local providers; merged into the running count on every recount. */
+    hostStatus?: HostStatusSource[]
     active?: (providerID: string) => boolean
     /** A provider it answers true for is inside its quiet window: not probed, reads down "quiet hours". */
     quiet?: (providerID: string, at: number) => boolean
@@ -64,6 +68,7 @@ export class LimitBoard {
   }) {
     this.sources = deps.sources
     this.probes = deps.probes
+    this.hostStatus = deps.hostStatus ?? []
     this.hasLogin = deps.hasLogin
     this.now = deps.now
     this.active = deps.active ?? (() => true)
@@ -124,7 +129,16 @@ export class LimitBoard {
     const running = new Map<string, number>()
     for (const { providerID } of this.sessions.values()) running.set(providerID, (running.get(providerID) ?? 0) + 1)
     const providers: Record<string, ProviderState> = {}
-    for (const [id, st] of Object.entries(snap.providers)) providers[id] = { ...st, running: running.get(id) ?? 0 }
+    for (const [id, st] of Object.entries(snap.providers)) {
+      const internal = running.get(id) ?? 0
+      const hostBusy = st.hostBusy
+      const hasHost = this.hostStatus.some((h) => h.providerID === id)
+      providers[id] = {
+        ...st,
+        running: hostBusy !== undefined ? Math.max(hostBusy, internal) : internal,
+        ...(hasHost ? { source: hostBusy !== undefined ? ("host" as const) : ("sessions" as const) } : {}),
+      }
+    }
     return { ...snap, providers }
   }
 
@@ -194,6 +208,7 @@ export class LimitBoard {
 
   private async localState(probe: LocalProbe, at: number): Promise<Omit<ProviderState, "running">> {
     if (this.quiet(probe.providerID, at)) return { kind: "local", state: "down", hasLogin: true, detail: "quiet hours" }
+    const hostBusy = this.readHostBusy(probe.providerID) // the host's own busy count, read in parallel with the liveness probe
     const cell = this.cell(this.probed, probe.providerID)
     const fresh = cell.value !== undefined && at < cell.expiresAt
     const probed = fresh ? cell.value! : await this.refresh<Probed>(cell, at, async () => {
@@ -204,8 +219,23 @@ export class LimitBoard {
         return [{ alive: false, detail: describeError(err) }, PROBE_TTL_MS]
       }
     })
-    if (!probed.alive) return { kind: "local", state: "down", hasLogin: true, detail: probed.detail, readAtMs: cell.readAt }
-    return this.withMark(probe.providerID, at, { kind: "local", state: "ok", hasLogin: true, detail: probed.detail, readAtMs: cell.readAt })
+    const busy = await hostBusy
+    const st: Omit<ProviderState, "running"> = !probed.alive
+      ? { kind: "local", state: "down", hasLogin: true, detail: probed.detail, readAtMs: cell.readAt }
+      : this.withMark(probe.providerID, at, { kind: "local", state: "ok", hasLogin: true, detail: probed.detail, readAtMs: cell.readAt })
+    if (busy !== undefined) st.hostBusy = busy
+    return st
+  }
+
+  /** The provider's host busy count, or undefined when it has no host source, the read fails, or it is quiet. */
+  private async readHostBusy(providerID: string): Promise<number | undefined> {
+    const src = this.hostStatus.find((h) => h.providerID === providerID)
+    if (src === undefined) return undefined
+    try {
+      return await src.busy()
+    } catch {
+      return undefined
+    }
   }
 
   private async cloudState(source: LimitSource, at: number): Promise<Omit<ProviderState, "running">> {
