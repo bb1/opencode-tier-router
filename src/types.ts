@@ -53,6 +53,8 @@ export type ProviderState = {
   prev?: { usedPct: number; readAtMs: number }
   /** When the exhaustion mark that overrides this state was set. */
   markedAtMs?: number
+  /** A quota error contradicted a healthy reading of this provider; trust stays unverified until real work succeeds. */
+  contradiction?: { sinceMs: number; usedPct: number }
 }
 export type Snapshot = { at: number; cloud: boolean; providers: Record<string, ProviderState> }
 /** Today's overflow spend and the daily cap, in USD. */

@@ -581,3 +581,53 @@ test("a local probe state carries readAtMs", async () => {
   const s = await b.snapshot(false)
   expect(s.providers["basalt"]!.readAtMs).toBe(T0)
 })
+
+// ---- contradiction lifecycle: a quota error against a healthy reading ----
+
+test("a quota error with a fresh reading under 80 sets the contradiction; success clears it", async () => {
+  const src = new FakeSource("openai", 60 * SEC, { state: "ok", usedPct: 40, detail: "a" })
+  const { b } = board({ sources: [src] })
+  await b.snapshot(true) // read at T0
+  b.noteQuotaError("openai", T0 + 5 * SEC)
+  const marked = (await b.snapshot(true)).providers["openai"]!
+  expect(marked.contradiction).toEqual({ sinceMs: T0 + 5 * SEC, usedPct: 40 })
+  b.noteSuccess("openai")
+  expect((await b.snapshot(true)).providers["openai"]!.contradiction).toBeUndefined()
+})
+
+test("a quota error over 80, with no reading, or on an unknown provider sets nothing", async () => {
+  const src = new FakeSource("openai", 600 * SEC, { state: "ok", usedPct: 84, detail: "a" })
+  const { b } = board({ sources: [src] })
+  await b.snapshot(true)
+  b.noteQuotaError("openai", T0 + 5 * SEC)
+  expect((await b.snapshot(true)).providers["openai"]!.contradiction).toBeUndefined()
+
+  const other = new FakeSource("claude-agent", 600 * SEC, { state: "ok", usedPct: 40, detail: "a" })
+  const { b: b2 } = board({ sources: [other] })
+  b2.noteQuotaError("claude-agent", T0) // no reading yet
+  b.noteQuotaError("openai", T0) // unknown provider
+  const s = await b2.snapshot(true)
+  expect(s.providers["claude-agent"]!.contradiction).toBeUndefined()
+})
+
+test("a stale reading sets no contradiction", async () => {
+  const src = new FakeSource("openai", 600 * SEC, { state: "ok", usedPct: 40, detail: "a" })
+  const { b, clock } = board({ sources: [src] })
+  await b.snapshot(true) // read at T0
+  b.noteQuotaError("openai", T0 + 11 * 60 * SEC) // 11 min later: stale
+  expect((await b.snapshot(true)).providers["openai"]!.contradiction).toBeUndefined()
+})
+
+test("a second quota error keeps the first contradiction", async () => {
+  const src = new FakeSource("openai", 60 * SEC, { state: "ok", usedPct: 40, detail: "a" })
+  const { b, clock } = board({ sources: [src] })
+  await b.snapshot(true) // read 40% at T0
+  b.noteQuotaError("openai", T0 + 5 * SEC)
+  clock.advance(61 * SEC)
+  src.answer({ state: "ok", usedPct: 50, detail: "b" })
+  await b.snapshot(true) // re-reads 50% at T0+61s
+  b.noteQuotaError("openai", T0 + 61 * SEC) // would qualify, but one already stands
+  const st = (await b.snapshot(true)).providers["openai"]!
+  expect(st.contradiction).toEqual({ sinceMs: T0 + 5 * SEC, usedPct: 40 })
+  expect(st.usedPct).toBe(50)
+})

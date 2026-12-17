@@ -20,7 +20,7 @@ export type RouterDeps = {
    */
   registry: { refresh(): Promise<void>; missing(tier: string): boolean }
   store: { get(key: string): Promise<unknown>; set(key: string, v: unknown): Promise<void>; remove(key: string): Promise<void> }
-  board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "started" | "finished" | "counted">
+  board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "noteQuotaError" | "started" | "finished" | "counted">
   now: () => number
   /** One complete log line. Never given a secret. */
   log: (line: string) => void
@@ -276,6 +276,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
         }
         if (!isQuotaError(e.error)) return
         veto(e.decision) // first, so a failure below cannot leave the retry enabled
+        deps.board.noteQuotaError(e.model.providerID, deps.now()) // a healthy reading would contradict this error
         const wait = Math.min(positiveMs(e.error.retryAfterMs) ?? getOptions().cooldownMinutes * 60_000, MAX_MARK_MS)
         const status = e.error.status === undefined ? "" : ` (${e.error.status})`
         deps.board.markExhausted(e.model.providerID, deps.now() + wait, `quota error${status} on ${formatModel(e.model)}`)

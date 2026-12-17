@@ -43,6 +43,7 @@ export class LimitBoard {
   private readonly readings = new Map<string, Cell<SourceReading>>()
   private readonly probed = new Map<string, Cell<Probed>>()
   private readonly marks = new Map<string, Mark>()
+  private readonly contradictions = new Map<string, { sinceMs: number; usedPct: number }>()
   private readonly sessions = new Map<string, Counted>() // sessionID → where it runs
 
   /**
@@ -146,6 +147,26 @@ export class LimitBoard {
     this.sessions.set(sessionID, { providerID, markedAt: this.now() })
   }
 
+  /**
+   * A quota error contradicts the provider's reading when the reading is fresh (within 10 minutes)
+   * and showed headroom (under 80%). The first contradiction per provider wins; `noteSuccess`
+   * clears it. A provider with no reading yet, a stale one, or one over 80% records nothing.
+   */
+  noteQuotaError(providerID: string, at: number): void {
+    if (this.contradictions.has(providerID)) return
+    const cell = this.readings.get(providerID)
+    if (cell === undefined || cell.value === undefined) return
+    if (at - cell.readAt > 10 * 60_000) return
+    const pct = cell.value.usedPct
+    if (pct === undefined || !(pct < 80)) return
+    this.contradictions.set(providerID, { sinceMs: at, usedPct: pct })
+  }
+
+  /** Real work succeeded on the provider: any unverified recovery is confirmed. */
+  noteSuccess(providerID: string): void {
+    this.contradictions.delete(providerID)
+  }
+
   /** The provider the session counts as running on, or undefined when it is not counted (or expired). */
   counted(sessionID: string): string | undefined {
     this.expire()
@@ -212,6 +233,8 @@ export class LimitBoard {
     if (reading.usedPct !== undefined) st.usedPct = reading.usedPct
     const prev = cell.previous
     if (prev !== undefined && prev.value.usedPct !== undefined) st.prev = { usedPct: prev.value.usedPct, readAtMs: prev.readAt }
+    const contradiction = this.contradictions.get(source.providerID)
+    if (contradiction !== undefined) st.contradiction = { ...contradiction }
     if (reading.scoped !== undefined) st.scoped = reading.scoped
     if (reading.resetsAt !== undefined) st.resetsAt = reading.resetsAt
     if (reading.spendTodayUSD !== undefined) st.spendTodayUSD = reading.spendTodayUSD

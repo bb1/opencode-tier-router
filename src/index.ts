@@ -243,6 +243,14 @@ export default Plugin.define({
         console.error(LOG, "retry hook failed:", describeError(err))
       }
     })
+    // A 2xx from a provider is real model work on it: confirms any unverified recovery.
+    await ctx.session.hook("http.response", (event) => {
+      try {
+        if (event.response.ok) board.noteSuccess(event.model.providerID)
+      } catch {
+        // never throws
+      }
+    })
 
     // 7. The routing line, in front of a subagent's result.
     await ctx.tool.hook("execute.after", (event) => {

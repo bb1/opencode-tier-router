@@ -47,6 +47,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
     started: [] as [string, string][],
     finished: [] as string[],
     marked: [] as [string, number, string][],
+    contradicted: [] as string[],
     removed: [] as string[],
     history: [] as [string, string | undefined][],
     refresh: 0,
@@ -86,6 +87,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
         return { at: NOW, cloud, providers: env.queue.shift() ?? env.providers }
       },
       markExhausted(providerID, untilMs, detail) { calls.marked.push([providerID, untilMs, detail]) },
+      noteQuotaError(providerID) { calls.contradicted.push(providerID) },
       started(sessionID, providerID) { calls.started.push([sessionID, providerID]); counted.set(sessionID, providerID) },
       finished(sessionID) { calls.finished.push(sessionID); counted.delete(sessionID) },
       recount: (snap) => snap, // running counts come from `providers` in these tests
@@ -284,6 +286,7 @@ test("onRetry quota on openai → markExhausted(\"openai\", now + 15 min, …); 
   expect(until).toBe(NOW + 15 * 60_000)
   expect(detail).toContain("openai/sol#medium")
   expect(detail).not.toContain("ChatGPT user") // nothing from the provider's message text
+  expect(calls.contradicted).toEqual(["openai"]) // the quota error is recorded as a contradiction
 })
 
 test("onRetry plain 429 → decision untouched; markExhausted not called", () => {
