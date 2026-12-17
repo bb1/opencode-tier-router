@@ -144,7 +144,7 @@ Local hosts serve a limited number of sessions at once. `slots` sets that limit 
 ```
 
 - A local entry, or a local fallback entry, is eligible only while fewer sessions than its provider's slots run there. A provider not listed is unlimited.
-- Among the eligible local entries of `models`, the one with the most free slots wins (`slots` minus running). An unlimited provider counts as the most free. Ties go to the earliest entry. Local fallback entries are not balanced: they are tried in their order.
+- Among the eligible local entries of `models`, the one with the fewest running sessions wins, so the local hosts stay balanced instead of one filling up before the next gets used; a session's own held slot does not count against its host. A tie goes to more free slots (`slots` minus running; an unlimited provider counts as the most free), then to the earliest entry. Local fallback entries are not balanced: they are tried in their order.
 - A session that already runs on a host keeps its place there, even when the host is now full: the slot it holds is its own. This holds for its next prompt while its turn is still counted as running. Once the session has gone idle, it no longer holds a slot. If the host is then full, it moves to another free host, or is refused.
 - A full local entry is simply skipped. When a cloud entry of the tier is eligible, the tier uses it.
 - When every local entry of the tier, and every local fallback entry, are skipped only because their slots are taken, the tier refuses with:

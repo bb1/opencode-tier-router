@@ -326,18 +326,35 @@ test("slots: a full local entry is skipped, a free one in the same group is used
   expectRoute(choose(mid, snap(false, locals(2, 1)), S31), "basalt/q#xhigh")
 })
 
-test("slots: most free slots wins, not fewest running: basalt 1/3 (2 free) beats corridor 0/1 (1 free)", () => {
-  const d = expectRoute(choose(mid, snap(false, locals(1, 0)), S31), "basalt/q#xhigh")
-  expect(routed(d).reason).toBe("basalt 1/3 running")
+test("slots: fewest running wins, so both hosts stay busy: corridor 0/1 beats basalt 1/3", () => {
+  const d = expectRoute(choose(mid, snap(false, locals(1, 0)), S31), "corridor-inference/q")
+  expect(routed(d).reason).toBe("corridor-inference 0/1 running")
 })
 
-test("slots: equal free slots → earliest; basalt wins over a free corridor only with more free slots", () => {
-  // basalt first: 2/3 (1 free) vs corridor 0/1 (1 free) → tie → basalt (earliest)
-  expectRoute(choose(mid, snap(false, locals(2, 0)), S31), "basalt/q#xhigh")
-  // corridor first: the same tie → corridor; basalt with 2 free → basalt
+test("slots: equal running → the more free slots; still equal → the earliest entry", () => {
+  // 1 running each → tie broken by free slots: basalt has 2 free, corridor none
+  expectRoute(choose(mid, snap(false, locals(1, 1)), S31), "basalt/q#xhigh")
+  // 0 running each → basalt still has more free slots
+  expectRoute(choose(mid, snap(false, locals(0, 0)), S31), "basalt/q#xhigh")
+  // equal caps and equal running → the earliest entry decides
+  const equal = slotted({ basalt: 1, "corridor-inference": 1 })
   const cfirst = tier("cfirst", ["corridor-inference/q", "basalt/q#xhigh"])
-  expectRoute(choose(cfirst, snap(false, locals(2, 0)), S31), "corridor-inference/q")
-  expectRoute(choose(cfirst, snap(false, locals(1, 0)), S31), "basalt/q#xhigh")
+  expectRoute(choose(cfirst, snap(false, locals(0, 0)), equal), "corridor-inference/q")
+})
+
+test("slots: an unlimited provider is balanced by running count, not automatically first", () => {
+  const o = slotted({ basalt: 3 })
+  // an idle basalt beats a corridor already serving 7
+  expectRoute(choose(mid, snap(false, locals(0, 7)), o), "basalt/q#xhigh")
+  // a full basalt is skipped, the unlimited corridor serves
+  expectRoute(choose(mid, snap(false, locals(3, 0)), o), "corridor-inference/q")
+  // equal running → the unlimited provider wins the free-slots tie
+  expectRoute(choose(mid, snap(false, locals(1, 1)), o), "corridor-inference/q")
+})
+
+test("slots: balance ranks by the session's view: the slot this session holds makes its host look emptier", () => {
+  // basalt shows 1 running but this session holds it → 0 others; tie 0-0 → more free → basalt
+  expectRoute(choose(mid, snap(false, locals(1, 0)), S31, undefined, "basalt"), "basalt/q#xhigh")
 })
 
 test("slots: a sticky session on a full host stays (it holds one of the slots)", () => {
@@ -367,14 +384,6 @@ test("slots: a held slot frees a place only on the provider that holds it", () =
   expectRoute(choose(mid, snap(false, locals(3, 1)), S31, undefined, "basalt"), "basalt/q#xhigh")
   // a slot held on a provider outside the group frees nothing here
   expectRefuse(choose(mid, snap(false, locals(3, 1)), S31, undefined, "live-orchestrator"))
-})
-
-test("slots: an unlimited provider next to a limited one counts as the most free slots", () => {
-  const o = slotted({ basalt: 3 })
-  expectRoute(choose(mid, snap(false, locals(0, 7)), o), "corridor-inference/q")
-  expectRoute(choose(mid, snap(false, locals(3, 0)), o), "corridor-inference/q")
-  const cfirst = tier("cfirst", ["corridor-inference/q", "basalt/q#xhigh"])
-  expectRoute(choose(cfirst, snap(false, locals(0, 7)), o), "corridor-inference/q")
 })
 
 test("slots: two unlimited entries in a group keep fewest running", () => {
@@ -471,7 +480,7 @@ test("equals: an entry over its ceiling is skipped, not ranked last", () => {
 test("mixed tier: an eligible local entry beats any cloud entry", () => {
   const t = tierOf("mid", { models: [{ model: "claude-agent/sonnet#medium", ceiling: 70 }, "openai/sol#low", "basalt/q#xhigh", "corridor-inference/q"] })
   const s = snap(true, { ...locals(2, 0), "claude-agent": p("cloud", "ok", { usedPct: 0 }), openai: p("cloud", "ok", { usedPct: 0 }) })
-  expectRoute(choose(t, s, S31), "basalt/q#xhigh") // 1 free each: earliest local; cloud entries listed first do not matter
+  expectRoute(choose(t, s, S31), "corridor-inference/q") // 0 running beats basalt's 2; cloud entries listed first do not matter
   // with every local full, the cloud entry with the most headroom wins: sonnet 70 − 40 = 30, sol 100 − 50 = 50
   const full = snap(true, { ...locals(3, 1), "claude-agent": p("cloud", "ok", { usedPct: 40 }), openai: p("cloud", "ok", { usedPct: 50 }) })
   expectRoute(choose(t, full, S31), "openai/sol#low")

@@ -48,9 +48,10 @@ function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
  *    another entry has more headroom or a local entry is free again; a session on a fallback
  *    entry or on a paid overflow entry is not sticky;
  * 3. else the entries of `models` are equals, ranked:
- *    a. eligible local entries first (locals cost nothing): the one with the most free slots
- *       (a provider without `slots` counts as unlimited, the most); among unlimited ones the
- *       fewest running sessions; earliest on ties;
+ *    a. eligible local entries first (locals cost nothing): the one with the fewest running
+ *       sessions, as this session sees it (a slot it holds does not count against its host), so
+ *       the local hosts stay balanced instead of filling one before the next; a tie goes to more
+ *       free slots (a provider without `slots` counts as unlimited, the most), then earliest;
  *    b. else eligible cloud entries that are not overflow, by `headroom` (most first); on equal
  *       headroom a known reading beats an unknown one, then the earliest entry;
  *    c. else eligible overflow entries, ranked the same way;
@@ -84,14 +85,16 @@ export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: Mode
 
   const eligible = tier.models.flatMap((_, i) => (verdicts[i].ok ? [i] : []))
   const local = (i: number) => !isCloud(tier.models[i].model.providerID)
-  const running = (i: number) => snap.providers[tier.models[i].model.providerID]?.running ?? 0
-  const free = (i: number) => slotView(tier.models[i].model.providerID, snap, opts, held).free
-  const roomier = (j: number, best: number) =>
-    free(j) > free(best) || (free(j) === Infinity && free(best) === Infinity && running(j) < running(best))
+  const view = (i: number) => slotView(tier.models[i].model.providerID, snap, opts, held)
+  // Balance the local hosts: the emptiest one (as this session sees it — a slot it holds does not
+  // count against its host) serves; a tie goes to more free slots (unlimited is the most), then
+  // to the earliest entry.
+  const emptier = (j: number, best: number) =>
+    view(j).others < view(best).others || (view(j).others === view(best).others && view(j).free > view(best).free)
   const firstBest = (ids: number[], better: (j: number, best: number) => boolean): number =>
     ids.reduce((best, j) => (best < 0 || better(j, best) ? j : best), -1)
 
-  const bestLocal = firstBest(eligible.filter(local), roomier)
+  const bestLocal = firstBest(eligible.filter(local), emptier)
   if (bestLocal >= 0) return route(bestLocal)
 
   const st = (i: number) => snap.providers[tier.models[i].model.providerID]!
