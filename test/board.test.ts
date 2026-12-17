@@ -54,7 +54,7 @@ test("caches a source for its ttl: two snapshots 10 s apart call read once; 181 
   clock.advance(10 * SEC)
   const s2 = await b.snapshot(true)
   expect(claude.calls).toBe(1)
-  expect(s1.providers["claude-agent"]).toEqual({ kind: "cloud", state: "ok", hasLogin: true, usedPct: 10, running: 0, detail: "fine" })
+  expect(s1.providers["claude-agent"]).toEqual({ kind: "cloud", state: "ok", hasLogin: true, usedPct: 10, running: 0, detail: "fine", readAtMs: T0 })
   expect(s2.at).toBe(T0 + 10 * SEC)
   expect(s2.cloud).toBe(true)
   clock.advance(171 * SEC) // 181 s after the first read
@@ -112,7 +112,7 @@ test("markExhausted overrides an \"ok\" reading until untilMs, then the cached r
   expect((await b.snapshot(true)).providers["claude-agent"]!.state).toBe("exhausted")
   clock.advance(1 * SEC) // now === untilMs: the mark has lapsed
   const after = (await b.snapshot(true)).providers["claude-agent"]!
-  expect(after).toEqual({ kind: "cloud", state: "ok", hasLogin: true, usedPct: 55, running: 0, detail: "weekly 55%" })
+  expect(after).toEqual({ kind: "cloud", state: "ok", hasLogin: true, usedPct: 55, running: 0, detail: "weekly 55%", readAtMs: T0 })
   expect(claude.calls).toBe(1) // the cached reading, not a fresh one
 })
 
@@ -296,7 +296,7 @@ test("A3: a mark, then a reading taken after it with state ok → the mark ends 
   clock.advance(29 * SEC) // 30 s after the mark: re-read although the ttl (180 s) has not run out
   const st = (await b.snapshot(true)).providers["claude-agent"]!
   expect(claude.calls).toBe(2)
-  expect(st).toEqual({ kind: "cloud", state: "ok", hasLogin: true, usedPct: 41, running: 0, detail: "5h 41%" })
+  expect(st).toEqual({ kind: "cloud", state: "ok", hasLogin: true, usedPct: 41, running: 0, detail: "5h 41%", readAtMs: T0 + 35 * SEC, prev: { usedPct: 40, readAtMs: T0 } })
   clock.advance(1 * SEC)
   expect((await b.snapshot(true)).providers["claude-agent"]!.state).toBe("ok") // the mark is gone, not just hidden once
 })
@@ -534,4 +534,50 @@ test("quiet hours: the quiet answer is not cached as a probe result", async () =
   const snap = await b.snapshot(false) // probes now, no stale quiet cell to serve
   expect(probe.calls).toBe(1)
   expect(snap.providers["corridor-inference"]!.detail).toBe("alive")
+})
+
+// ---- typed board facts: reading age, previous reading, mark time ----
+
+test("a reading carries readAtMs, and the next one carries the previous in prev", async () => {
+  const src = new FakeSource("openai", 60 * SEC, { state: "ok", usedPct: 10, detail: "a" })
+  const { b, clock } = board({ sources: [src] })
+  const s1 = await b.snapshot(true)
+  expect(s1.providers["openai"]!.readAtMs).toBe(T0)
+  clock.advance(61 * SEC)
+  src.answer({ state: "ok", usedPct: 30, detail: "b" })
+  const s2 = await b.snapshot(true)
+  expect(s2.providers["openai"]!.readAtMs).toBe(T0 + 61 * SEC)
+  expect(s2.providers["openai"]!.prev).toEqual({ usedPct: 10, readAtMs: T0 })
+  expect(s2.providers["openai"]!.usedPct).toBe(30)
+})
+
+test("a cached state keeps its own readAtMs, not the snapshot time", async () => {
+  const src = new FakeSource("openai", 60 * SEC, { state: "ok", usedPct: 10, detail: "a" })
+  const { b, clock } = board({ sources: [src] })
+  await b.snapshot(true)
+  clock.advance(10 * SEC)
+  const s2 = await b.snapshot(true)
+  expect(s2.providers["openai"]!.readAtMs).toBe(T0)
+  expect(s2.providers["openai"]!.prev).toBeUndefined()
+})
+
+test("a mark stamps markedAtMs and the marked state still carries the reading's prev", async () => {
+  const src = new FakeSource("openai", 60 * SEC, { state: "ok", usedPct: 10, detail: "a" })
+  const { b, clock } = board({ sources: [src] })
+  await b.snapshot(true)
+  clock.advance(61 * SEC)
+  src.answer({ state: "ok", usedPct: 30, detail: "b" })
+  b.markExhausted("openai", T0 + 3600 * SEC, "quota error")
+  const s = await b.snapshot(true)
+  const st = s.providers["openai"]!
+  expect(st.state).toBe("exhausted")
+  expect(st.markedAtMs).toBe(T0 + 61 * SEC)
+  expect(st.readAtMs).toBe(T0 + 61 * SEC)
+  expect(st.prev).toEqual({ usedPct: 10, readAtMs: T0 })
+})
+
+test("a local probe state carries readAtMs", async () => {
+  const { b } = board({ probes: [new FakeProbe("basalt", true)] })
+  const s = await b.snapshot(false)
+  expect(s.providers["basalt"]!.readAtMs).toBe(T0)
 })

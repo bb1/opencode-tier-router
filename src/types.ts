@@ -47,6 +47,12 @@ export type ProviderState = {
   creditRemainingUSD?: number
   running: number
   detail: string
+  /** When the reading or probe behind this state was taken. */
+  readAtMs?: number
+  /** The reading this one replaced (cloud only), for pacing projections. */
+  prev?: { usedPct: number; readAtMs: number }
+  /** When the exhaustion mark that overrides this state was set. */
+  markedAtMs?: number
 }
 export type Snapshot = { at: number; cloud: boolean; providers: Record<string, ProviderState> }
 /** Today's overflow spend and the daily cap, in USD. */

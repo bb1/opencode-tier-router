@@ -19,7 +19,7 @@ const ERROR_RETRY_MS = 30_000
 const MAX_ERROR_TEXT = 120
 
 /** A cached value with its read time, expiry and the read currently running, if any. */
-type Cell<T> = { value?: T; readAt: number; expiresAt: number; inflight?: Promise<T> }
+type Cell<T> = { value?: T; readAt: number; expiresAt: number; inflight?: Promise<T>; previous?: { value: T; readAt: number } }
 type Probed = { alive: boolean; detail: string }
 type Mark = { untilMs: number; detail: string; setAt: number }
 /** A session counted as running: where, and when it was last marked (`started`). */
@@ -183,8 +183,8 @@ export class LimitBoard {
         return [{ alive: false, detail: describeError(err) }, PROBE_TTL_MS]
       }
     })
-    if (!probed.alive) return { kind: "local", state: "down", hasLogin: true, detail: probed.detail }
-    return this.withMark(probe.providerID, at, { kind: "local", state: "ok", hasLogin: true, detail: probed.detail })
+    if (!probed.alive) return { kind: "local", state: "down", hasLogin: true, detail: probed.detail, readAtMs: cell.readAt }
+    return this.withMark(probe.providerID, at, { kind: "local", state: "ok", hasLogin: true, detail: probed.detail, readAtMs: cell.readAt })
   }
 
   private async cloudState(source: LimitSource, at: number): Promise<Omit<ProviderState, "running">> {
@@ -208,8 +208,10 @@ export class LimitBoard {
         return [{ state: "unknown", detail: describeError(err) }, ERROR_RETRY_MS]
       }
     })
-    const st: Omit<ProviderState, "running"> = { kind: "cloud", state: reading.state, hasLogin: true, detail: reading.detail }
+    const st: Omit<ProviderState, "running"> = { kind: "cloud", state: reading.state, hasLogin: true, detail: reading.detail, readAtMs: cell.readAt }
     if (reading.usedPct !== undefined) st.usedPct = reading.usedPct
+    const prev = cell.previous
+    if (prev !== undefined && prev.value.usedPct !== undefined) st.prev = { usedPct: prev.value.usedPct, readAtMs: prev.readAt }
     if (reading.scoped !== undefined) st.scoped = reading.scoped
     if (reading.resetsAt !== undefined) st.resetsAt = reading.resetsAt
     if (reading.spendTodayUSD !== undefined) st.spendTodayUSD = reading.spendTodayUSD
@@ -228,7 +230,7 @@ export class LimitBoard {
   private withMark(providerID: string, at: number, st: Omit<ProviderState, "running">): Omit<ProviderState, "running"> {
     const mark = this.marks.get(providerID)
     if (mark === undefined || !(at < mark.untilMs)) return st
-    return { ...st, state: "exhausted", resetsAt: mark.untilMs, detail: mark.detail }
+    return { ...st, state: "exhausted", resetsAt: mark.untilMs, detail: mark.detail, markedAtMs: mark.setAt }
   }
 
   private cell<T>(cells: Map<string, Cell<T>>, providerID: string): Cell<T> {
@@ -244,6 +246,7 @@ export class LimitBoard {
   private refresh<T>(cell: Cell<T>, at: number, load: () => Promise<[T, number]>): Promise<T> {
     if (cell.inflight !== undefined) return cell.inflight
     const inflight = load().then(([value, ttlMs]) => {
+      if (cell.value !== undefined) cell.previous = { value: cell.value, readAt: cell.readAt }
       cell.value = value
       cell.readAt = at
       cell.expiresAt = at + ttlMs
