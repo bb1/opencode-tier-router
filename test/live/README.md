@@ -285,3 +285,10 @@ The host-busy chain was verified end to end against a real local HTTP sink (a th
 - `formatStatus` renders `basalt  ok  running 1/1 (host)`.
 
 The `hostStatus` wiring in `index.ts` (one source per local provider that sets `options.hostStatus`, quiet-gated exactly like the probe, handed to the board) mirrors the already-tested probe wiring and type-checks; the sink above exercises everything downstream of it. The quiet gate is enforced twice: the board skips the fetch while quiet, and `hostStatusSource` re-checks before sending and again after resolution, so a fetch that crosses the window boundary is thrown away. `scripts/consumption.ts` now passes the same quiet predicate into its own board, so a standalone run cannot touch a host inside its window either.
+
+**Real-host verification (same day, 13:35 CET — outside the corridor quiet window).** The plugin's `hostStatusSource` was pointed at the live endpoints and its busy count compared with the raw body, one fetch per host so nothing races:
+
+- basalt `http://100.116.4.29:18080/slots` (kind `slots`): the plugin reads **4**, matching the raw array (6 slots, 4 with `is_processing: true` — a genuinely busy host, this very session among them).
+- corridor-inference `http://192.168.0.101:5805/health` (kind `queue`): the plugin reads **0**, matching the raw `{"waiting":0,"running":false,"max_queue":4}` (idle at check time).
+
+So the `slots` kind is confirmed against a real non-zero reading and the `queue` kind against the real idle shape; the non-zero `queue` path is covered by the unit and sink checks above. Putting `hostStatus` into `~/.config/opencode/opencode.jsonc` — and seeing `(host)` in the live `router_status` — is a release-time step the controller does; the plugin side is verified here.

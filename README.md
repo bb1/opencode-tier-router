@@ -162,6 +162,21 @@ Local hosts serve a limited number of sessions at once. `slots` sets that limit 
 
 - **A single turn longer than `maxRunningMinutes`** is dropped from the count while it still runs. Its host may then take one session more than its slots. Raise `maxRunningMinutes` if your turns run that long.
 
+### Host-reported busy counts
+
+The router's slot count only sees sessions it routed itself; sessions opened directly on a host — another OpenCode instance, a script, a manual client — are invisible to it. `hostStatus` lets a local provider report its own busy count, which the router reads on each snapshot and merges with its own:
+
+```jsonc
+"hostStatus": {
+  "basalt": { "url": "http://100.116.4.29:18080/slots", "kind": "slots" },
+  "corridor-inference": { "url": "http://192.168.0.101:5805/health", "kind": "queue" }
+}
+```
+
+`kind: "slots"` counts entries with `is_processing: true` in a JSON array (a llama.cpp-style `/slots`); `kind: "queue"` reads `running`/`waiting` from an object. On each snapshot the router takes `max(host busy, its own session count)`, so the higher of the two governs and the host's number never raises a provider's `slots` cap — the cap stays policy. The status line and the skip reason show where the count came from: `running 1/1 (host)` vs `(sessions)`.
+
+The reading is fail-open: an unreachable endpoint, a non-2xx, a timeout, or a wrong-shaped body falls back to the router's session count — it never marks the host down and never causes a refusal storm. It is quiet-gated like every other request to the host: nothing is sent during a provider's `quietHours` window, and a fetch that crosses into the window is discarded. One caveat is worth stating plainly: an aggregate count cannot say who owns each busy slot, so while the merge never under-admits relative to either source alone, the held-slot exclusion (a sticky session keeps its own slot) can in principle erase one external occupant for a single cycle; treat the host reading as a strong signal, not ground truth.
+
 ## Local-only operation
 
 `"cloud": false`, or no cloud login, means:
