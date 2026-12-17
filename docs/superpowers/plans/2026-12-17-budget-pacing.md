@@ -37,7 +37,7 @@
 
 **Interfaces:**
 - Consumes: `ProviderState.windows` (`UsageWindow[]`: `name`, `usedPct`, `resetsAt?`, `lengthMs?`), existing `judge()` flow.
-- Produces: no new exports. Internal helper `fiveHourWindow(st: ProviderState): UsageWindow | undefined` — the window with `lengthMs === 5 * 3_600_000`, else `name === "5-hour"`, else undefined. Internal `bufferGate(st, at): { usedPct: number; resetsAt: number } | undefined` — defined when a 5-hour window exists, `usedPct >= 80`, `resetsAt` exists, and `at < resetsAt - 15 * 60_000`.
+- Produces: no new exports. Internal helper `fiveHourWindow(st: ProviderState): UsageWindow | undefined` — the window with `lengthMs === 5 * 3_600_000`, else `name === "5-hour"`, else undefined. Internal `bufferGate(st, at): { usedPct: number; resetsAt?: number } | undefined` — defined when a 5-hour window exists, `usedPct >= 80`, and either `resetsAt` is missing (fail closed: stays buffered) or `at < resetsAt - 15 * 60_000`.
 
 **Rule (exact):** in `judge()`, for cloud entries only, after the `snap.cloud`/`st`/`hasLogin` checks and **before** the usage/ceiling checks: if `bufferGate` is defined → `skip("5h buffer " + usedPct + "% used until " + <local HH:MM of resetsAt>)` (reuse the existing reset-time formatting helper used elsewhere in the refusal text). Last 15 minutes (`at >= resetsAt - 15min`) → no gate; the entry's own ceiling applies. A provider without a 5-hour window (e.g. the overflow provider) is never gated.
 
