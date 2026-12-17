@@ -450,9 +450,9 @@ test("F3: a registry read that hangs is abandoned after 5 s and the previous res
   const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } })
   await f.added.tool.execute({}, {})
   f.ctx.model.list = () => new Promise(() => {})
-  const t0 = Date.now()
+  const t0 = performance.now() // monotonic: the timeouts under test are monotonic too, and a wall-clock step would fake a slow timer
   await f.hooks["session.prompt"]!({ sessionID: "s1" })
-  const took = Date.now() - t0
+  const took = performance.now() - t0
   expect(took).toBeGreaterThanOrEqual(4_900)
   expect(took).toBeLessThan(6_500)
   expect(f.calls.switchModel).toHaveLength(1)
@@ -625,9 +625,9 @@ test("CE: a failing put or remove is logged and never fails the prompt", async (
 test("CE: a put that never answers does not hold the prompt past 2 s", async () => {
   const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } })
   f.ctx.session.instructions.entry.put = () => new Promise(() => {})
-  const t0 = Date.now()
+  const t0 = performance.now() // monotonic, for the same reason as the F3 test above
   await f.hooks["session.prompt"]!({ sessionID: "s1" })
-  expect(Date.now() - t0).toBeLessThan(3_000)
+  expect(performance.now() - t0).toBeLessThan(3_000)
   expect(logged).toContainEqual(["[tier-router]", "context entry failed:", "no answer within 2 s"])
 }, 10_000)
 
