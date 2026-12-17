@@ -198,6 +198,71 @@ test("slots: a reserved key such as __proto__ or constructor is stored as an own
   expect(Object.hasOwn(options.slots, "constructor")).toBe(true)
 })
 
+// ---- hostStatus: per-provider host busy endpoints ----
+
+test("hostStatus: default is {}", () => {
+  const { options, errors } = parseOptions({ tiers: {} })
+  expect(errors).toEqual([])
+  expect(options.hostStatus).toEqual({})
+})
+
+test("hostStatus: valid { url, kind } entries are kept", () => {
+  const { options, errors } = parseOptions({
+    hostStatus: { basalt: { url: "http://100.116.4.29:18080/slots", kind: "slots" }, "corridor-inference": { url: "https://h:5805/health", kind: "queue" } },
+    tiers: {},
+  })
+  expect(errors).toEqual([])
+  expect(options.hostStatus).toEqual({
+    basalt: { url: "http://100.116.4.29:18080/slots", kind: "slots" },
+    "corridor-inference": { url: "https://h:5805/health", kind: "queue" },
+  })
+})
+
+test("hostStatus: a non-object is an error and the default stays", () => {
+  for (const bad of [3, "basalt", [1], null, true]) {
+    const { options, errors } = parseOptions({ hostStatus: bad, tiers: {} })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('"hostStatus"')
+    expect(options.hostStatus).toEqual({})
+  }
+})
+
+test("hostStatus: a url that is not http(s) is an error naming the provider and the entry is skipped", () => {
+  for (const bad of ["ftp://h/x", "ftp://h/x", "/slots", "basalt:18080/slots", "", 3, null]) {
+    const { options, errors } = parseOptions({ hostStatus: { basalt: { url: bad, kind: "slots" } }, tiers: {} })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('"hostStatus.basalt"')
+    expect(options.hostStatus).toEqual({})
+  }
+})
+
+test("hostStatus: an unknown kind is an error naming the provider and the entry is skipped", () => {
+  for (const bad of ["metrics", "SLOTS", "", 1, null, undefined]) {
+    const { options, errors } = parseOptions({ hostStatus: { basalt: { url: "http://h/slots", kind: bad } }, tiers: {} })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('"hostStatus.basalt"')
+    expect(options.hostStatus).toEqual({})
+  }
+})
+
+test("hostStatus: a value missing url or kind is an error naming the provider and skipped", () => {
+  for (const bad of [{}, { kind: "slots" }, { url: "http://h/slots" }, { url: 5, kind: "slots" }, { url: "http://h/slots", kind: 7 }, 3, "x", null]) {
+    const { options, errors } = parseOptions({ hostStatus: { basalt: bad }, tiers: {} })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('"hostStatus.basalt"')
+    expect(options.hostStatus).toEqual({})
+  }
+})
+
+test("hostStatus: one bad entry does not drop the good ones", () => {
+  const { options, errors } = parseOptions({
+    hostStatus: { basalt: { url: "http://h/slots", kind: "slots" }, corridor: { url: "ftp://h", kind: "queue" }, lmstudio: { url: "http://h/s", kind: "nope" } },
+    tiers: {},
+  })
+  expect(errors).toHaveLength(2)
+  expect(options.hostStatus).toEqual({ basalt: { url: "http://h/slots", kind: "slots" } })
+})
+
 // ---- maxRunningMinutes ----
 
 test("maxRunningMinutes: default 120; a whole number >= 1 is kept", () => {

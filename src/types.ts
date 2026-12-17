@@ -11,6 +11,8 @@ export type Fallback = { model: ModelRef; onlyWhenCloudOff: boolean; ceiling: nu
  * registry does not list them. Set only by that check, and only when there are any.
  */
 export type Tier = { name: string; models: Entry[]; fallback: Fallback[]; requireLocal: boolean; dropped?: ModelRef[] }
+/** A local provider's host busy endpoint: where to read it and how to read it. See src/hoststatus.ts. */
+export type HostStatusConfig = { url: string; kind: "slots" | "queue" }
 export type Options = {
   cloud: boolean
   overflow: { provider: string; dailyCapUSD: number }
@@ -20,6 +22,12 @@ export type Options = {
   codexHome: string
   /** Concurrent-session limit per local provider; a provider not listed is unlimited. */
   slots: Record<string, number>
+  /**
+   * Per-provider host busy endpoints, so sessions the router never routed (hermes, manual clients,
+   * other OpenCode instances) count against the slot caps. The host number never raises a cap.
+   * See src/hoststatus.ts.
+   */
+  hostStatus: Record<string, HostStatusConfig>
   /**
    * Per-provider local-time windows "HH:MM-HH:MM" (may cross midnight) during which nothing
    * touches the provider's host: no probes, no assignments; a session on it leaves at its next

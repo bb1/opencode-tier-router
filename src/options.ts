@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve, sep } from "node:path"
 import { parseQuietHours } from "./quiet.ts"
-import { formatModel, hasLocalModel, isCloud, TIER_PROVIDER, type Entry, type Fallback, type ModelRef, type Options, type Tier } from "./types.ts"
+import { formatModel, hasLocalModel, isCloud, TIER_PROVIDER, type Entry, type Fallback, type HostStatusConfig, type ModelRef, type Options, type Tier } from "./types.ts"
 
 /** Splits "provider/id#variant" on the first "/" and the last "#". Throws when there is no "/". */
 export function parseModel(s: string): ModelRef {
@@ -74,6 +74,7 @@ export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { op
     maxRunningMinutes: DEFAULTS.maxRunningMinutes,
     codexHome: defaultCodexHome(env.home),
     slots: {},
+    hostStatus: {},
     quietHours: {},
     tiers: {},
   }
@@ -103,6 +104,7 @@ export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { op
   }
   if (raw.overflow !== undefined) parseOverflow(raw.overflow, options, errors)
   if (raw.slots !== undefined) options.slots = parseSlots(raw.slots, errors)
+  if (raw.hostStatus !== undefined) options.hostStatus = parseHostStatus(raw.hostStatus, errors)
   if (raw.quietHours !== undefined) options.quietHours = parseQuietHours(raw.quietHours, errors)
 
   if (!isRecord(raw.tiers)) {
@@ -152,6 +154,40 @@ function parseSlots(raw: unknown, errors: string[]): Record<string, number> {
     }
   }
   return Object.fromEntries(kept)
+}
+
+/**
+ * `{ "<local provider>": { url, kind } }`. An entry whose `url` is not http(s), whose `kind` is not
+ * "slots" or "queue", or that is not an object at all, is one error naming the provider and is
+ * skipped; the rest are kept. Keys are stored as own properties.
+ */
+function parseHostStatus(raw: unknown, errors: string[]): Record<string, HostStatusConfig> {
+  if (!isRecord(raw)) {
+    errors.push("\"hostStatus\" must be an object of provider to { url, kind }; ignored")
+    return {}
+  }
+  const kept: [string, HostStatusConfig][] = []
+  for (const [providerID, value] of Object.entries(raw)) {
+    const entry = parseHostStatusEntry(providerID, value, errors)
+    if (entry) kept.push([providerID, entry])
+  }
+  return Object.fromEntries(kept)
+}
+
+function parseHostStatusEntry(providerID: string, value: unknown, errors: string[]): HostStatusConfig | undefined {
+  const where = `"hostStatus.${providerID}"`
+  if (!isRecord(value)) {
+    errors.push(`${where}: must be an object { url, kind }; ignored`)
+    return undefined
+  }
+  const { url, kind } = value
+  if (typeof url !== "string" || !/^https?:\/\//.test(url)) {
+    errors.push(`${where}: "url" must start with http:// or https://; ignored`)
+    return undefined
+  }
+  if (kind === "slots" || kind === "queue") return { url, kind }
+  errors.push(`${where}: "kind" must be "slots" or "queue"; ignored`)
+  return undefined
 }
 
 function parseTier(name: string, raw: unknown, overflowProvider: string, errors: string[]): Tier | undefined {
