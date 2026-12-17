@@ -43,7 +43,8 @@ function providerParts(name: string, st: ProviderState, at: number, opts: Option
   if (st.usedPct !== undefined) parts.push(Number.isFinite(st.usedPct) ? `${Math.round(st.usedPct)}%` : "?%")
   if (st.resetsAt !== undefined) parts.push(`resets ${formatReset(st.resetsAt, at)}`)
   const slots = slotsOf(opts, name)
-  parts.push(slots === undefined ? `running ${st.running}` : `running ${st.running}/${slots}`)
+  const src = st.source === undefined ? "" : ` (${st.source})`
+  parts.push(slots === undefined ? `running ${st.running}${src}` : `running ${st.running}/${slots}${src}`)
   if (st.spendTodayUSD !== undefined) {
     const spend = Number.isFinite(st.spendTodayUSD) ? `$${st.spendTodayUSD.toFixed(2)}` : "$?"
     parts.push(`spend ${spend} of $${opts.overflow.dailyCapUSD} today`)

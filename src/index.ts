@@ -15,6 +15,7 @@ import { claudeHasLogin, claudeSource } from "./sources/claude.ts"
 import { loadCodexToken, nodeCodexFs } from "./sources/codex-auth.ts"
 import { bounded, TIMEOUT } from "./sources/bounded.ts"
 import { localProbe } from "./sources/local.ts"
+import { hostStatusSource, type HostStatusSource } from "./hoststatus.ts"
 import { openaiSource } from "./sources/openai.ts"
 import { openRouterSource } from "./sources/openrouter.ts"
 import { nodeSkillFs, scanSkills } from "./skills.ts"
@@ -135,7 +136,27 @@ export default Plugin.define({
     }
     const probes: LocalProbe[] = [...used]
       .filter((id) => !isCloud(id))
-      .map((providerID) => localProbe({ fetch, providerID, baseURL: baseURLOf(providerID) }))
+      .map((providerID) =>
+        localProbe({
+          fetch,
+          providerID,
+          baseURL: baseURLOf(providerID),
+          quiet: () => quietWindow(providerID, Date.now(), options.quietHours) !== undefined,
+        }),
+      )
+    // Host busy endpoints for the local providers that configure one; quiet-gated like the probes.
+    const hostStatus: HostStatusSource[] = [...used]
+      .filter((id) => !isCloud(id) && Object.hasOwn(options.hostStatus, id))
+      .map((providerID) => {
+        const cfg = options.hostStatus[providerID]
+        return hostStatusSource({
+          fetch,
+          providerID,
+          url: cfg.url,
+          kind: cfg.kind,
+          quiet: () => quietWindow(providerID, Date.now(), options.quietHours) !== undefined,
+        })
+      })
 
     // 5. Whether a cloud provider has a login at all.
     const hasLogin = async (providerID: string): Promise<boolean> => {
@@ -149,6 +170,7 @@ export default Plugin.define({
     const board = new LimitBoard({
       sources,
       probes,
+      hostStatus,
       hasLogin,
       now: Date.now,
       active: (providerID) => inUse.has(providerID),

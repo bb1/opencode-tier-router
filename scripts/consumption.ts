@@ -18,6 +18,7 @@ import { LimitBoard, type LimitSource, type LocalProbe } from "../src/board.ts"
 import { findRouterEntry } from "../src/check.ts"
 import { buildReport, formatReport } from "../src/consumption.ts"
 import { parseOptions } from "../src/options.ts"
+import { quietWindow } from "../src/quiet.ts"
 import { claudeHasLogin, claudeSource } from "../src/sources/claude.ts"
 import { loadCodexToken, nodeCodexFs, type CodexToken } from "../src/sources/codex-auth.ts"
 import { localProbe } from "../src/sources/local.ts"
@@ -82,6 +83,7 @@ const probes: LocalProbe[] = [...used].filter((id) => !isCloud(id)).map((provide
       const url = providerBlocks[providerID]?.settings?.baseURL
       return typeof url === "string" ? url : undefined
     },
+    quiet: () => quietWindow(providerID, Date.now(), options.quietHours) !== undefined,
   }),
 )
 
@@ -92,7 +94,15 @@ const hasLogin = async (providerID: string): Promise<boolean> => {
   return false
 }
 
-const board = new LimitBoard({ sources, probes, hasLogin, now: Date.now })
+const board = new LimitBoard({
+  sources,
+  probes,
+  hasLogin,
+  now: Date.now,
+  // The quiet-hours rule covers every request path: a standalone run must not touch a host inside
+  // its window either, so the same gate the plugin board uses is applied here.
+  quiet: (providerID, at) => quietWindow(providerID, at, options.quietHours) !== undefined,
+})
 const report = buildReport(await board.snapshot(options.cloud, used), options)
 if (!options.cloud) report.notes.push("cloud is off in the config, so no cloud usage was read; a /router cloud switch is not visible here.")
 if (options.cloud && used.has("openrouter") && process.env.OPENROUTER_API_KEY === undefined) {

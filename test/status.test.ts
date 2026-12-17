@@ -108,6 +108,21 @@ test("slots: a provider with slots shows running N/M, one without shows running 
   expect(out).toMatch(/^corridor-inference\s+ok\s+running 0$/m)
 })
 
+test("host status: the running count names its source — (host) when the host reported, (sessions) when it fell back", () => {
+  const { options: o } = parseOptions({ slots: { basalt: 3, "corridor-inference": 1 }, tiers: {} })
+  const s: Snapshot = {
+    at: AT,
+    cloud: false,
+    providers: {
+      basalt: p("local", "ok", { running: 1, hostBusy: 1, source: "host" }),
+      "corridor-inference": p("local", "ok", { running: 1, source: "sessions" }),
+    },
+  }
+  const out = formatStatus(s, o, [], 0)
+  expect(out).toMatch(/^basalt\s+ok\s+running 1\/3 \(host\)$/m)
+  expect(out).toMatch(/^corridor-inference\s+ok\s+running 1\/1 \(sessions\)$/m)
+})
+
 // ---- the PACE block ----
 
 test("withPacing appends the PACE block when cloud is on and a provider is paced", () => {

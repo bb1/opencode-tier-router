@@ -271,3 +271,17 @@ Findings:
 3. At runtime the **plugin's version wins**: with both a config-declared and a plugin-upserted `orchestrator`, the session ran the plugin's name/instructions — the user's declaration was clobbered.
 
 Conclusion: plugin-side registration cannot honour "a user-defined orchestrator keeps its model, permissions and instructions" — the plugin cannot see the declaration to skip it, and its upsert overwrites it. The design's fallback path is used instead: the config declaration stays the only registration, and the pacing guidance reaches orchestrator sessions through the `tier-router` context entry (`contextEntry`, agent-keyed). Recorded in the README ("Pacing and the orchestrator agent").
+
+## Slot truth, 2026-12-17
+
+The host-busy chain was verified end to end against a real local HTTP sink (a throwaway Bun server on an ephemeral port), driving the actual `hostStatusSource` → `LimitBoard` (probe + host source) → `choose` → `formatStatus`. All 13 checks passed:
+
+- Host reports 2 busy while the board sees 0 internal sessions → `running 2`, `source "host"`, `hostBusy 2`, and exactly one request reached the sink.
+- Cap 1 with host busy 1 → the tier refuses: `mid unavailable: all local slots busy: basalt 1/1`.
+- Host free (0 busy) → the tier routes.
+- quiet predicate true → **zero** requests to the sink across four snapshots, and the provider reads `down / "quiet hours"`.
+- quiet false → one request, and the host reading is used (`running 2`, `source "host"`).
+- A fetch that resolves only after the quiet predicate flips to true → its result is discarded (`undefined`).
+- `formatStatus` renders `basalt  ok  running 1/1 (host)`.
+
+The `hostStatus` wiring in `index.ts` (one source per local provider that sets `options.hostStatus`, quiet-gated exactly like the probe, handed to the board) mirrors the already-tested probe wiring and type-checks; the sink above exercises everything downstream of it. The quiet gate is enforced twice: the board skips the fetch while quiet, and `hostStatusSource` re-checks before sending and again after resolution, so a fetch that crosses the window boundary is thrown away. `scripts/consumption.ts` now passes the same quiet predicate into its own board, so a standalone run cannot touch a host inside its window either.

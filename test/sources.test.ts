@@ -318,6 +318,23 @@ test("local probe is false when resolving the base URL never settles within the 
   expect(performance.now() - started).toBeLessThan(1_000)
 })
 
+test("local probe re-checks quiet after resolving the base URL, so a fetch crossing into the window is not sent", async () => {
+  let quiet = false
+  let resolveBase: (u: string) => void = () => {}
+  const f = fakeFetch(async () => json({ data: [] }))
+  const probe = localProbe({
+    fetch: f.fetch,
+    providerID: "x",
+    baseURL: () => new Promise<string>((res) => { resolveBase = (u) => res(u) }),
+    quiet: () => quiet,
+  })
+  const pending = probe.alive() // starts, now awaiting the base URL
+  quiet = true               // the quiet window opens while the base URL is resolving
+  resolveBase("http://h:1/v1")
+  expect(await pending).toBe(false) // quiet re-checked before the fetch: nothing is sent
+  expect(f.calls).toHaveLength(0)
+})
+
 // ---- final review B1: a request carrying a credential never follows a redirect ----
 
 test("B1: the claude usage request is sent with redirect: \"error\"", async () => {
