@@ -145,7 +145,9 @@ export function pacingText(report: PacingReport, snap: Snapshot): string
 - [ ] **Step 2: Run** — fail. **Step 3: Implement.** The skill file gains a short section: what PACE/mode/contradiction mean, and when to call `router_status` (before a substantial dispatch wave, after any quota failure, before raising concurrency) — the skill does no arithmetic and never pushes budget text into context.
 - [ ] **Step 4:** suite + tsc green. **Step 5: Commit** `feat: PACE view in router_status, consumption report and the consumption skill`.
 
-### Task 6: Bundled orchestrator agent
+### Task 6: Bundled orchestrator agent — OUTCOME: spike proved registration unsafe; guidance ships via the context entry instead
+
+> Spike result (2026-12-17, recorded in test/live/README.md): `editor.update` upserts, but a plugin-registered agent clobbers a same-id config-declared agent, and config agents are invisible to the transform editor. The plugin therefore does NOT register the agent; the config declaration stays, and orchestrator sessions get the pacing protocol through the `tier-router` context entry (`contextEntry` agent-keyed). The guidance-text and precedence/idempotence requirements below are met by that path.
 
 **Files:** Modify `src/index.ts`; Create `test/agent-registration.test.ts`; record the spike in `test/live/README.md`.
 

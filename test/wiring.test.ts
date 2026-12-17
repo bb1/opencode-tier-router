@@ -179,3 +179,18 @@ test("TS: contextEntry on a cloud fallback says `the fallback`, not `the local f
         "Answers may be weaker than usual for this tier; say so when it matters.",
     )
 })
+
+// ---- the orchestrator's pacing protocol ----
+
+test("contextEntry: an orchestrator session carries the pacing protocol", () => {
+  const text = contextEntry({ tier: "orchestrator", model: { providerID: "claude-agent", id: "opus", variant: "high" }, via: "models", agent: "orchestrator" })
+  expect(text).toContain("router_status")
+  expect(text).toContain("PACE")
+  expect(text).toContain("You make no budget calculations yourself.")
+})
+
+test("contextEntry: other sessions carry no pacing protocol", () => {
+  const facts = { tier: "mid", model: { providerID: "basalt", id: "q", variant: "low" }, via: "models" } as const
+  expect(contextEntry(facts)).not.toContain("router_status")
+  expect(contextEntry({ ...facts, agent: "build" })).not.toContain("router_status")
+})

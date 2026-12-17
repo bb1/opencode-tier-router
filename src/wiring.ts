@@ -88,23 +88,32 @@ export function cloudSwitch(text: string): boolean | undefined {
 export const CONTEXT_ENTRY_KEY = "tier-router"
 
 /** The facts of a route that a primary session's model is told. */
-export type RouteFacts = { tier: string; model: ModelRef; via: "models" | "fallback"; fallbackWhy?: string; overflow?: OverflowSpend }
+export type RouteFacts = { tier: string; model: ModelRef; via: "models" | "fallback"; fallbackWhy?: string; overflow?: OverflowSpend; agent?: string }
+
+/** The pacing protocol an orchestrator session is told; static guidance, never budget data. */
+const ORCHESTRATOR_PROTOCOL =
+  " Pacing protocol: before a substantial dispatch wave and after any quota failure, call `router_status` and follow its PACE block. " +
+  "Keep concurrent cloud subagents at or below the concurrency it states. In CONSERVE, defer optional work; never drop a required gate or downgrade required expertise. " +
+  "You make no budget calculations yourself."
 
 /**
  * The text of the `tier-router` context entry: one or two sentences naming the tier and the model
  * serving it; on a fallback ("the local fallback" or, on a cloud one, "the fallback"), why and that
- * answers may be weaker; on paid overflow, today's spend.
+ * answers may be weaker; on paid overflow, today's spend. An `orchestrator` session additionally
+ * carries the pacing protocol.
  */
 export function contextEntry(r: RouteFacts): string {
   const head = `This session uses tier "${r.tier}", currently served by`
   const model = formatModel(r.model)
+  let text: string
   if (r.via === "fallback") {
-    return `${head} the ${isCloud(r.model.providerID) ? "" : "local "}fallback ${model} because ${r.fallbackWhy ?? "no model in the tier is available"}. ` +
+    text = `${head} the ${isCloud(r.model.providerID) ? "" : "local "}fallback ${model} because ${r.fallbackWhy ?? "no model in the tier is available"}. ` +
       "Answers may be weaker than usual for this tier; say so when it matters."
-  }
-  if (r.overflow) {
-    return `${head} the paid overflow model ${model} ($${r.overflow.spendUSD.toFixed(2)} of $${r.overflow.capUSD} spent today). ` +
+  } else if (r.overflow) {
+    text = `${head} the paid overflow model ${model} ($${r.overflow.spendUSD.toFixed(2)} of $${r.overflow.capUSD} spent today). ` +
       "Mention the cost if the user asks for long or repeated work."
+  } else {
+    text = `${head} ${model}.`
   }
-  return `${head} ${model}.`
+  return r.agent === "orchestrator" ? text + ORCHESTRATOR_PROTOCOL : text
 }

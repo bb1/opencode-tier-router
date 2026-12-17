@@ -293,6 +293,42 @@ bun <plugin dir>/scripts/consumption.ts [--config <opencode.jsonc>] [--json]
 - `--json` prints the same facts as one object (providers with windows, tiers with `runwayMs`, `crossesAt`, `beforeReset`, `next`).
 - A failing source shows its short error on its line and the script still exits 0. It exits 1 only when the config or the tier router entry cannot be read. It never prints a token, key, account ID, email, URL or header.
 
+## Pacing and the orchestrator agent
+
+`router_status` (and the `/router` command) ends with a **PACE** block: the plugin's pacing view.
+Per provider it shows each usage window against its target — the weekly target ramps 0%→80% over
+its first six days and 80%→100% across the final day, 20 points reserved — with a mode
+(`normal` / `conserve` / `burst`), plus a suggested bound on concurrent cloud dispatches and a
+per-tier destination. Two hard rules back it:
+
+- **5-hour buffer:** a cloud provider over 80% used on its 5-hour window is blocked for every
+  tier until the window's last 15 minutes, when the remainder may be spent (it expires at reset).
+- **Unverified recovery:** after a quota failure that contradicts a healthy reading, advice stays
+  conservative ("recovery unverified") until real work succeeds on that provider.
+
+Pacing is advisory: it never changes which model a session is served. Ceilings, slots and quota
+marks still enforce the limits.
+
+The `orchestrator` agent is declared in **your config**, not registered by the plugin: a live spike
+(2026-12-17) proved that a plugin-side agent update clobbers a same-id config agent — the user's
+model, permissions and instructions are lost — so the plugin leaves agent registration alone and
+instead tells orchestrator sessions the pacing protocol through the `tier-router` context entry:
+
+```jsonc
+"agents": {
+  "orchestrator": {
+    "description": "Plans the work and dispatches subagents by complexity.",
+    "mode": "primary",
+    "model": "tier/orchestrator"
+  }
+}
+```
+
+The protocol says: call `router_status` before a substantial dispatch wave and after any quota
+failure, follow its PACE block, stay at or below the stated cloud concurrency, defer optional work
+in CONSERVE, never drop a required gate — and make no budget calculations yourself. Budget figures
+are never pushed into the context entry; only the static protocol is.
+
 ## Skills
 
 - The plugin registers every `skills/<id>/SKILL.md` in its own directory with OpenCode at load time. The id is the directory name; the name and description come from the frontmatter.

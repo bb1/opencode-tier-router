@@ -257,3 +257,17 @@ Code: `src/` at `51600c0` (`feat: wiring, check and consumption follow the fallb
 - In (c) the real plugin had a cloud entry on `claude-agent` with a Claude Code login present on the machine. Cloud was off, so neither was read.
 
 Not checked live: an overflow fallback entry against the daily cap, and the `onlyWhenCloudOff` walk past a flagged entry to the next one. The unit tests in `test/policy.test.ts` cover both.
+
+## Orchestrator registration spike, 2026-12-17
+
+Question: can the plugin bundle the `orchestrator` agent (`agent.transform` + `editor.update`) without disturbing a user-declared agent of the same id?
+
+Setup: isolated instance (`/tmp/opencode/agent-spike`), basalt provider copied from the live config, a spike plugin, a config declaring `orchestrator` (unique description/instructions) and a `decoy` agent. `opencode run --standalone`, instructions-echo probe.
+
+Findings:
+
+1. `editor.update(id, fn)` **upserts**: an agent id that does not exist is created (defaults: `mode: "primary"`, `hidden: false`, `permissions: [{action:"*",resource:"*",effect:"allow"}, …env-read rules]`). A second update mutates in place; no duplication. Idempotent across repeated transforms.
+2. Config-declared agents do **not** appear in the transform editor or in `ctx.agent.list()` (both show only the built-ins) at setup time.
+3. At runtime the **plugin's version wins**: with both a config-declared and a plugin-upserted `orchestrator`, the session ran the plugin's name/instructions — the user's declaration was clobbered.
+
+Conclusion: plugin-side registration cannot honour "a user-defined orchestrator keeps its model, permissions and instructions" — the plugin cannot see the declaration to skip it, and its upsert overwrites it. The design's fallback path is used instead: the config declaration stays the only registration, and the pacing guidance reaches orchestrator sessions through the `tier-router` context entry (`contextEntry`, agent-keyed). Recorded in the README ("Pacing and the orchestrator agent").

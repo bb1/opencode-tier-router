@@ -2,7 +2,7 @@ import { describeError, type LimitBoard } from "./board.ts"
 import { choose } from "./policy.ts"
 import { formatModel, TIER_PROVIDER, type ModelRef, type Options, type OverflowSpend, type Tier } from "./types.ts"
 
-export type SessionView = { id: string; parentID?: string; model: ModelRef }
+export type SessionView = { id: string; parentID?: string; model: ModelRef; agent?: string }
 export type RouterDeps = {
   getSession(id: string): Promise<SessionView>
   switchModel(id: string, model: ModelRef): Promise<void>
@@ -51,7 +51,7 @@ export class RouterFault extends Error {
 export type Routed = {
   kind: "routed"; line: string; primary: boolean; sticky: boolean
   tier: string; model: ModelRef; via: "models" | "fallback"; reason: string
-  fallbackWhy?: string; overflow?: OverflowSpend
+  fallbackWhy?: string; overflow?: OverflowSpend; agent?: string
 }
 /** The router stopped managing the session on this prompt (model picked by hand, tier removed). */
 export type Released = { kind: "released"; primary: boolean; reason: string }
@@ -233,6 +233,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     const routed: Routed = {
       kind: "routed", line, primary: session.parentID === undefined, sticky: decision.sticky,
       tier: tierName, model: decision.model, via: decision.via, reason: decision.reason,
+      ...(session.agent === undefined ? {} : { agent: session.agent }),
     }
     if (decision.fallbackWhy !== undefined) routed.fallbackWhy = decision.fallbackWhy
     if (decision.overflow !== undefined) routed.overflow = decision.overflow

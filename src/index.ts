@@ -167,7 +167,9 @@ export default Plugin.define({
         const s = await ctx.session.get({ sessionID })
         // No model recorded: never a tier model, and never the model the router set.
         const model: ModelRef = s.model ?? { providerID: "", id: "" }
-        return s.parentID === undefined ? { id: s.id, model } : { id: s.id, parentID: s.parentID, model }
+        const agent = typeof s.agent === "string" && s.agent !== "" ? s.agent : undefined
+        if (s.parentID === undefined) return { id: s.id, model, ...(agent === undefined ? {} : { agent }) }
+        return { id: s.id, parentID: s.parentID, model, ...(agent === undefined ? {} : { agent }) }
       },
       async switchModel(sessionID, m) {
         const model = m.variant === undefined ? { providerID: m.providerID, id: m.id } : { providerID: m.providerID, id: m.id, variant: m.variant }

@@ -1044,3 +1044,11 @@ test("TS: a route to a cloud fallback entry says `fallback:` and is stored as a 
   expect(router.takeRoutingLine(S)).toBe("[router] senior → claude-agent/sonnet#medium (fallback: openai exhausted)")
   expect(kv.get(KEY)).toEqual({ tier: "senior", current: m("claude-agent/sonnet#medium"), via: "fallback" })
 })
+
+test("a routed outcome carries the session's agent for the context entry", async () => {
+  const { router, deps } = setup("tier/mid")
+  deps.getSession = async (id) => ({ id, model: m("tier/mid"), agent: "orchestrator" })
+  const outcome = await router.onPrompt("s-agent")
+  expect(outcome?.kind).toBe("routed")
+  expect(outcome !== undefined && outcome.kind === "routed" ? outcome.agent : undefined).toBe("orchestrator")
+})
