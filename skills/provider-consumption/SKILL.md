@@ -44,6 +44,23 @@ running sessions and the `/router cloud` switch; the script does not.
 | A provider has no line at all | No tier names it; the script reads only providers that tiers use. Say it is not part of the tiers. |
 | `openrouter … no key` | Outside OpenCode the script needs `OPENROUTER_API_KEY`. Report the line as it is. |
 
+## The PACE block (`router_status`)
+
+`router_status` ends with a `PACE:` block — the plugin's own pacing view. Call the tool before a
+substantial dispatch wave, after any quota failure, and before raising concurrency; it does the
+arithmetic, you do not.
+
+| Line | Meaning |
+|---|---|
+| `PACE: CONSERVE / NORMAL / BURST` | The strictest stance across providers. CONSERVE: essential work only, one concurrent cloud dispatch. NORMAL: two. BURST: the weekly window's final day — the remainder may be spent before the reset. |
+| `provider: weekly X% used (resets …) — mode` | Per-window usage against its target. `recovery unverified` means a quota failure contradicted a healthy reading and no successful work has confirmed recovery yet — do not accelerate. |
+| `provider: blocked / unavailable / unknown — …` | Do not recommend that provider; never accelerate it. |
+| `Cloud-bound work: N concurrent dispatches` | The advisory bound on concurrent cloud subagents. |
+| `Defer optional work …` | Optional reviews can wait; required gates and expertise are never dropped for pacing. |
+
+Pacing is advisory: it never changes which model a session is served on. Ceilings, slots and
+quota marks still enforce the limits.
+
 ## Answering "which tier runs dry first"
 
 A tier already `on fallback` is dry now and comes first. Order the rest by
