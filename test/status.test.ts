@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { parseOptions } from "../src/options.ts"
-import { formatStatus } from "../src/status.ts"
+import { formatStatus, withPacing } from "../src/status.ts"
 import type { ProviderState, Snapshot } from "../src/types.ts"
 
 const AT = Date.parse("2026-12-15T12:00:00Z")
@@ -106,4 +106,24 @@ test("slots: a provider with slots shows running N/M, one without shows running 
   const out = formatStatus(snap, o, [], 0)
   expect(out).toMatch(/^basalt\s+ok\s+running 2\/3$/m)
   expect(out).toMatch(/^corridor-inference\s+ok\s+running 0$/m)
+})
+
+// ---- the PACE block ----
+
+test("withPacing appends the PACE block when cloud is on and a provider is paced", () => {
+  const s: Snapshot = {
+    at: AT, cloud: true,
+    providers: { openai: p("cloud", "ok", { usedPct: 10, windows: [{ name: "weekly", usedPct: 10, resetsAt: AT + 3 * 24 * HOUR, lengthMs: 7 * 24 * HOUR }] }) },
+  }
+  const status = formatStatus(s, options, [], 0)
+  const out = withPacing(status, s, options)
+  expect(out.startsWith(status)).toBe(true)
+  expect(out).toContain("PACE:")
+  expect(out).toContain("openai:")
+})
+
+test("withPacing leaves the status untouched when cloud is off", () => {
+  const s: Snapshot = { at: AT, cloud: false, providers: {} }
+  const status = formatStatus(s, options, [], 0)
+  expect(withPacing(status, s, options)).toBe(status)
 })

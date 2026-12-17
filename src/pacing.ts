@@ -65,8 +65,8 @@ function providerPace(st: ProviderState, snap: Snapshot): ProviderPace {
   const windows = st.windows ?? []
   if (windows.length === 0) return { status: "unknown", detail: "no usage windows" }
   if (st.readAtMs !== undefined && snap.at - st.readAtMs > STALE_MS) return { status: "unknown", detail: "reading is stale" }
-  if (windows.some((w) => !Number.isFinite(w.usedPct))) return { status: "unknown", detail: "unreadable usage" }
-  const paced = windows.map((w) => windowPace(w, st, snap.at))
+  const paced = (st.windows ?? []).map((w) => windowPace(w, st, snap.at)).filter((w): w is WindowPace => w !== undefined)
+  if (paced.length === 0) return { status: "unknown", detail: "no usable windows" }
   let mode: PaceMode = paced.some((w) => w.mode === "conserve") ? "conserve" : paced.some((w) => w.mode === "burst") ? "burst" : "normal"
   if (st.contradiction !== undefined && mode === "burst") mode = "conserve"
   const advice =
@@ -77,14 +77,14 @@ function providerPace(st: ProviderState, snap: Snapshot): ProviderPace {
   return out
 }
 
-function windowPace(w: UsageWindow, st: ProviderState, at: number): WindowPace {
+export function windowPace(w: UsageWindow, st: ProviderState, at: number): WindowPace | undefined {
   const used = w.usedPct
+  if (!Number.isFinite(used)) return undefined
   const weekly = w.name === "weekly" || w.lengthMs === WEEK
   const fiveHour = w.lengthMs === 5 * HOUR || w.name === "5-hour"
   if (weekly && w.resetsAt !== undefined) return weeklyPace(w, used, at)
   if (fiveHour && w.resetsAt !== undefined) return fiveHourPace(w, used, at, st)
-  // No usable reset time, or a window this module does not pace (a scoped cap): informational.
-  return { name: w.name, usedPct: used, ...(w.resetsAt === undefined ? {} : { resetsAt: w.resetsAt }), targetPct: 100, mode: "normal" }
+  return undefined // a scoped cap or an unknown shape: not a pacing window
 }
 
 function weeklyPace(w: UsageWindow, used: number, at: number): WindowPace {

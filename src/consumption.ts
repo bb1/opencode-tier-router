@@ -4,7 +4,8 @@
  * this pace. Pure: a snapshot (with each provider's windows) and the options come in, a report comes
  * out. The only time input is `snap.at`. Eligibility is never reimplemented: `choose` decides.
  */
-import { choose, formatReset, scopeApplies } from "./policy.ts"
+import { BUFFER_RELEASE_MS, choose, fiveHourBuffer, formatReset, scopeApplies } from "./policy.ts"
+import { windowPace, type PaceMode } from "./pacing.ts"
 import { formatModel, isCloud, sameModel, type Entry, type Options, type ProviderState, type Snapshot, type Tier, type UsageWindow } from "./types.ts"
 
 /** Under this share of a window elapsed, its pace says nothing yet. */
@@ -18,6 +19,8 @@ export type WindowView = UsageWindow & {
   projectedPct?: number // usedPct at the reset at this pace, when ≤ 100
   fullAt?: number // when 100% is reached at this pace, when before the reset
   beforeResetMs?: number // resetsAt − fullAt
+  targetPct?: number // the pacing target for this window, when it is a pacing window
+  mode?: PaceMode // the pacing mode for this window, when it is a pacing window
 }
 export type ProviderView = {
   id: string
@@ -112,8 +115,12 @@ function backAtOf(entry: Entry, snap: Snapshot): number | undefined {
   const limit = Math.min(entry.ceiling, 100)
   const blocking = applicable(st, entry.model.id).filter((w) => w.usedPct >= 100 || w.usedPct > limit)
   const resets = blocking.map((w) => w.resetsAt).filter((t): t is number => t !== undefined)
-  if (resets.length > 0) return Math.max(...resets)
-  return st.state === "exhausted" ? st.resetsAt : undefined
+  const base = resets.length > 0 ? Math.max(...resets) : st.state === "exhausted" ? st.resetsAt : undefined
+  // The 5-hour buffer can block an entry no window exceeds: it comes back at the buffer release.
+  const buf = fiveHourBuffer(st, snap.at)
+  const bufBack = buf !== undefined && buf.resetsAt !== undefined ? buf.resetsAt - BUFFER_RELEASE_MS : undefined
+  if (bufBack === undefined) return base
+  return base === undefined ? bufBack : Math.max(base, bufBack)
 }
 
 function tierView(tier: Tier, snap: Snapshot, opts: Options): TierView {
@@ -202,7 +209,11 @@ function tierView(tier: Tier, snap: Snapshot, opts: Options): TierView {
 /** The report over a snapshot read from the providers (running counts are not part of it). */
 export function buildReport(snap: Snapshot, opts: Options): ConsumptionReport {
   const providers: ProviderView[] = Object.entries(snap.providers).map(([id, st]) => {
-    const view: ProviderView = { id, kind: st.kind, state: st.state, detail: st.detail, hasLogin: st.hasLogin, windows: (st.windows ?? []).map((w) => viewWindow(w, snap.at)) }
+    const view: ProviderView = { id, kind: st.kind, state: st.state, detail: st.detail, hasLogin: st.hasLogin, windows: (st.windows ?? []).map((w) => {
+      const v = viewWindow(w, snap.at)
+      const pace = windowPace(w, st, snap.at)
+      return pace === undefined ? v : { ...v, targetPct: pace.targetPct, mode: pace.mode }
+    }) }
     if (st.usedPct !== undefined) view.usedPct = st.usedPct
     if (st.resetsAt !== undefined) view.resetsAt = st.resetsAt
     if (st.spendTodayUSD !== undefined) {

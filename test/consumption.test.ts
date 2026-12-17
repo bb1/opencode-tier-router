@@ -253,3 +253,28 @@ test("TS: unknown usage makes a cloud fallback entry with a ceiling unusable, an
   const r = buildReport(snap({ "claude-agent": p("cloud", "unknown", { detail: "claude usage: HTTP 500" }), basalt: p("local", "ok") }), opts)
   expect(tierOf(r, "senior").text).toBe("basalt/q now; local, no limit; usage unknown for claude-agent, so unusable: claude-agent/sonnet#medium (ceiling 70)")
 })
+
+// ---- pacing in the consumption report ----
+
+test("windows carry the pacing target and mode", () => {
+  const r = buildReport(snap({ openai: cloud([win("5-hour", 40, 0.5, H5), win("weekly", 30, 0.3, WEEK)]) }), options({}))
+  const view = r.providers.find((pv) => pv.id === "openai")!
+  const five = view.windows.find((w) => w.name === "5-hour")!
+  expect(five.targetPct).toBe(100)
+  expect(five.mode).toBe("normal") // 40 < 80
+  const weekly = view.windows.find((w) => w.name === "weekly")!
+  expect(five.targetPct).toBe(100)
+  expect(weekly.targetPct).toBeCloseTo(80 * 2.1 / 6, 5) // 30% of 7d elapsed = 2.1 days of the 6-day ramp
+  expect(weekly.mode).toBe("normal") // 30 <= 28 + 5
+})
+
+test("runway: a tier blocked only by the 5-hour buffer comes back at the buffer release", () => {
+  const five = win("5-hour", 84, 0.9, H5) // resets in 30 minutes
+  const r = buildReport(
+    snap({ openai: cloud([five]), basalt: p("local", "ok") }),
+    options({ senior: { models: [{ model: "openai/sol#medium", ceiling: 100 }], fallback: "basalt/q#xhigh" } }),
+  )
+  const t = tierOf(r, "senior")
+  expect(t.status).toBe("fallback")
+  expect(t.backAt).toBe(five.resetsAt! - 15 * 60_000)
+})

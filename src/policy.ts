@@ -246,7 +246,7 @@ function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undef
 
   // Owner rule (design item 10): a cloud provider above 80% of its 5-hour window is blocked for
   // every tier until the last 15 minutes before its reset; a missing reset time keeps it blocked.
-  const gate = bufferGate(st, snap.at)
+  const gate = fiveHourBuffer(st, snap.at)
   if (gate !== undefined) {
     return skip(gate.resetsAt === undefined
       ? `5h buffer ${gate.usedPct}% used (reset unknown)`
@@ -279,7 +279,7 @@ function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undef
 type Usage = { pct: number; scope?: string }
 
 const BUFFER_PCT = 80
-const BUFFER_RELEASE_MS = 15 * 60_000
+export const BUFFER_RELEASE_MS = 15 * 60_000
 const FIVE_HOURS_MS = 5 * 3_600_000
 
 /** The provider's 5-hour window: by stated length first, then by name. */
@@ -287,8 +287,12 @@ function fiveHourWindow(st: ProviderState): UsageWindow | undefined {
   return (st.windows ?? []).find((w) => w.lengthMs === FIVE_HOURS_MS || w.name === "5-hour")
 }
 
-/** The 5-hour buffer rule as a gate: defined when the provider is over 80% and not in its last 15 minutes. */
-function bufferGate(st: ProviderState, at: number): { usedPct: number; resetsAt?: number } | undefined {
+/**
+ * The 5-hour buffer rule as a gate: defined when a cloud provider is at or over 80% of its 5-hour
+ * window and not in the last 15 minutes before the reset; a missing reset time keeps it blocked.
+ * Also used by the consumption report to say when a buffer-blocked entry comes back.
+ */
+export function fiveHourBuffer(st: ProviderState, at: number): { usedPct: number; resetsAt?: number } | undefined {
   const w = fiveHourWindow(st)
   if (w === undefined || !(w.usedPct >= BUFFER_PCT)) return undefined
   if (w.resetsAt === undefined) return { usedPct: w.usedPct }

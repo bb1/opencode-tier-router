@@ -1,3 +1,4 @@
+import { pacingReport, pacingText } from "./pacing.ts"
 import { choose, formatReset } from "./policy.ts"
 import { formatModel, slotsOf, type Options, type ProviderState, type Snapshot } from "./types.ts"
 
@@ -49,4 +50,10 @@ function providerParts(name: string, st: ProviderState, at: number, opts: Option
   }
   if (st.state !== "ok" && st.detail !== "") parts.push(`(${st.detail})`)
   return parts
+}
+
+/** The status with the PACE block appended; untouched when cloud is off (no pacing without cloud). */
+export function withPacing(status: string, snap: Snapshot, opts: Options): string {
+  if (!snap.cloud) return status
+  return `${status}\n${pacingText(pacingReport(snap, opts), snap)}`
 }

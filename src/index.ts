@@ -18,7 +18,7 @@ import { localProbe } from "./sources/local.ts"
 import { openaiSource } from "./sources/openai.ts"
 import { openRouterSource } from "./sources/openrouter.ts"
 import { nodeSkillFs, scanSkills } from "./skills.ts"
-import { formatStatus } from "./status.ts"
+import { formatStatus, withPacing } from "./status.ts"
 import { isCloud, TIER_PROVIDER, type ModelRef, type Options } from "./types.ts"
 import { childSessionID, cloudSwitch, CONTEXT_ENTRY_KEY, contextEntry, providersIn, validateTiers, withRoutingLine } from "./wiring.ts"
 
@@ -193,7 +193,8 @@ export default Plugin.define({
 
     const statusText = async (): Promise<string> => {
       await checkRegistry()
-      return formatStatus(await board.snapshot(router.cloud()), options, [...errors, ...registryErrors], router.managedCount())
+      const snap = await board.snapshot(router.cloud())
+      return withPacing(formatStatus(snap, options, [...errors, ...registryErrors], router.managedCount()), snap, options)
     }
 
     // 6. Session hooks.
