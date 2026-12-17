@@ -13,6 +13,7 @@ import {
   type ProviderState,
   type Snapshot,
   type Tier,
+  type UsageWindow,
 } from "./types.ts"
 import { quietWindow } from "./quiet.ts"
 
@@ -212,6 +213,9 @@ function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
  * Entry eligibility (rule 1, as amended by the ledger ruling for Task 2):
  * - quiet hours: a provider inside its `quietHours` window is skipped with `quiet hours <window>`,
  *   before anything else — a session sticky on it is re-routed at its next prompt;
+ * - 5-hour buffer (owner rule, design item 10): a cloud provider over 80% used on its 5-hour window
+ *   is skipped with `5h buffer <pct>% used until <reset>`, except in the last 15 minutes before the
+ *   reset; a missing reset time keeps it blocked;
  * - absent from `snap.providers`: not eligible ("no data");
  * - local: state is "ok", and with `slots` fewer sessions running there than slots (not counting
  *   the one `held` by this session);
@@ -240,6 +244,15 @@ function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undef
   if (!st) return skip("no data")
   if (!st.hasLogin) return skip("no login")
 
+  // Owner rule (design item 10): a cloud provider above 80% of its 5-hour window is blocked for
+  // every tier until the last 15 minutes before its reset; a missing reset time keeps it blocked.
+  const gate = bufferGate(st, snap.at)
+  if (gate !== undefined) {
+    return skip(gate.resetsAt === undefined
+      ? `5h buffer ${gate.usedPct}% used (reset unknown)`
+      : `5h buffer ${gate.usedPct}% used until ${formatReset(gate.resetsAt, snap.at)}`)
+  }
+
   // Every limit check is written as "skip unless <condition holds>", so a NaN fails closed.
   let note: string
   if (st.state === "unknown") {
@@ -264,6 +277,24 @@ function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undef
 }
 
 type Usage = { pct: number; scope?: string }
+
+const BUFFER_PCT = 80
+const BUFFER_RELEASE_MS = 15 * 60_000
+const FIVE_HOURS_MS = 5 * 3_600_000
+
+/** The provider's 5-hour window: by stated length first, then by name. */
+function fiveHourWindow(st: ProviderState): UsageWindow | undefined {
+  return (st.windows ?? []).find((w) => w.lengthMs === FIVE_HOURS_MS || w.name === "5-hour")
+}
+
+/** The 5-hour buffer rule as a gate: defined when the provider is over 80% and not in its last 15 minutes. */
+function bufferGate(st: ProviderState, at: number): { usedPct: number; resetsAt?: number } | undefined {
+  const w = fiveHourWindow(st)
+  if (w === undefined || !(w.usedPct >= BUFFER_PCT)) return undefined
+  if (w.resetsAt === undefined) return { usedPct: w.usedPct }
+  if (at >= w.resetsAt - BUFFER_RELEASE_MS) return undefined
+  return { usedPct: w.usedPct, resetsAt: w.resetsAt }
+}
 
 /** Whether a per-model cap keyed `key` (lower-case) applies to a model id: the key is part of the lower-cased id. */
 export const scopeApplies = (modelId: string, key: string): boolean => key !== "" && modelId.toLowerCase().includes(key)

@@ -639,3 +639,69 @@ test("quiet hours: a refusal names the quiet provider with its window", () => {
   expect(msg).toContain("quiet hours")
   expect(msg).not.toContain("slots busy")
 })
+
+// ---- 5-hour buffer gate (owner rule, design item 10): cloud entries blocked at 80% used ----
+
+const w5 = (pct: number, resetsInMin: number | null): { name: string; usedPct: number; resetsAt?: number; lengthMs: number } => ({
+  name: "5-hour", usedPct: pct, ...(resetsInMin === null ? {} : { resetsAt: AT + resetsInMin * 60_000 }), lengthMs: 5 * 3_600_000,
+})
+
+test("5h buffer: 84% on the 5-hour window 40m from reset skips the cloud entry", () => {
+  const s = snap(true, {
+    openai: p("cloud", "ok", { usedPct: 84, windows: [w5(84, 40), { name: "weekly", usedPct: 30 }] }),
+    basalt: p("local", "down"),
+  })
+  const msg = expectRefuse(choose(senior, s, opts))
+  expect(msg).toContain("5h buffer 84% used until")
+  expect(msg).toMatch(/5h buffer 84% used until \d{2}:\d{2}/)
+})
+
+test("5h buffer: the last 15 minutes release it", () => {
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: 84, windows: [w5(84, 14)] }), basalt: p("local", "down") })
+  expectRoute(choose(senior, s, opts), "openai/sol#medium")
+})
+
+test("5h buffer: release does not lift the entry's own ceiling", () => {
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: 95, windows: [w5(95, 14)] }), basalt: p("local", "down") })
+  const msg = expectRefuse(choose(senior, s, opts))
+  expect(msg).not.toContain("5h buffer")
+})
+
+test("5h buffer: boundary — buffered at 16m out, released at exactly 15m and inside", () => {
+  const at16 = snap(true, { openai: p("cloud", "ok", { usedPct: 84, windows: [w5(84, 16)] }), basalt: p("local", "down") })
+  expect(expectRefuse(choose(senior, at16, opts))).toContain("5h buffer")
+  const at15 = snap(true, { openai: p("cloud", "ok", { usedPct: 84, windows: [w5(84, 15)] }), basalt: p("local", "down") })
+  expectRoute(choose(senior, at15, opts), "openai/sol#medium")
+  const at14 = snap(true, { openai: p("cloud", "ok", { usedPct: 84, windows: [w5(84, 14)] }), basalt: p("local", "down") })
+  expectRoute(choose(senior, at14, opts), "openai/sol#medium")
+})
+
+test("5h buffer: missing resetsAt never releases (fail closed)", () => {
+  const s = snap(true, { openai: p("cloud", "ok", { usedPct: 84, windows: [w5(84, null)] }), basalt: p("local", "down") })
+  expect(expectRefuse(choose(senior, s, opts))).toContain("5h buffer 84% used")
+})
+
+test("5h buffer: no 5-hour window, no gate", () => {
+  const s = snap(true, {
+    openai: p("cloud", "ok", { usedPct: 30, windows: [{ name: "weekly", usedPct: 30, resetsAt: AT + 3 * 24 * 3_600_000, lengthMs: 7 * 24 * 3_600_000 }] }),
+    basalt: p("local", "down"),
+  })
+  expectRoute(choose(senior, s, opts), "openai/sol#medium")
+})
+
+test("5h buffer: a full weekly window alone does not fire the gate", () => {
+  const s = snap(true, {
+    openai: p("cloud", "ok", { usedPct: 84, windows: [{ name: "weekly", usedPct: 84, resetsAt: AT + 24 * 3_600_000, lengthMs: 7 * 24 * 3_600_000 }, w5(20, 40)] }),
+    basalt: p("local", "down"),
+  })
+  expectRoute(choose(senior, s, opts), "openai/sol#medium")
+})
+
+test("5h buffer: claude-agent windows gate too", () => {
+  const cl = tier("cl", [{ model: "claude-agent/opus#high", ceiling: 90 }], "basalt/q#xhigh")
+  const s = snap(true, {
+    "claude-agent": p("cloud", "ok", { usedPct: 84, windows: [w5(84, 40)] }),
+    basalt: p("local", "down"),
+  })
+  expect(expectRefuse(choose(cl, s, opts))).toContain("5h buffer")
+})

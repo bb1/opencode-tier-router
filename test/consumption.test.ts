@@ -133,7 +133,7 @@ test("runway: a tier on its fallback says why and when the blocking window reset
   const r = buildReport(snap({ openai: cloud([five, win("weekly", 9, 0.3, WEEK)]), basalt: p("local", "ok") }), options({ senior: { models: [{ model: "openai/sol#medium", ceiling: 90 }], fallback: "basalt/q#xhigh" } }))
   const t = tierOf(r, "senior")
   expect(t).toMatchObject({ status: "fallback", model: "basalt/q#xhigh", backAt: five.resetsAt })
-  expect(t.text).toBe(`on fallback basalt/q#xhigh now: openai 91% used > ceiling 90%, resets ${formatReset(five.resetsAt!, NOW)}; back at ${formatReset(five.resetsAt!, NOW)}`)
+  expect(t.text).toBe(`on fallback basalt/q#xhigh now: openai 5h buffer 91% used until ${formatReset(five.resetsAt!, NOW)}; back at ${formatReset(five.resetsAt!, NOW)}`)
 })
 
 test("runway: a tier on local entries has no limit", () => {
@@ -245,7 +245,7 @@ test("TS: a tier on a cloud fallback shows `on fallback <model> now` with why, a
   const r = buildReport(snap({ openai: cloud([five]), "claude-agent": cloud([win("weekly", 30, 0.5, WEEK)]), basalt: p("local", "ok") }), opts)
   const t = tierOf(r, "senior")
   expect(t).toMatchObject({ status: "fallback", model: "claude-agent/sonnet#medium", backAt: five.resetsAt })
-  expect(t.text).toBe(`on fallback claude-agent/sonnet#medium now: openai 95% used > ceiling 90%, resets ${formatReset(five.resetsAt!, NOW)}; back at ${formatReset(five.resetsAt!, NOW)}`)
+  expect(t.text).toBe(`on fallback claude-agent/sonnet#medium now: openai 5h buffer 95% used until ${formatReset(five.resetsAt!, NOW)}; back at ${formatReset(five.resetsAt!, NOW)}`)
 })
 
 test("TS: unknown usage makes a cloud fallback entry with a ceiling unusable, and the report says so", () => {

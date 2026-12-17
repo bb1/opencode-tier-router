@@ -141,7 +141,7 @@ export function pacingText(report: PacingReport, snap: Snapshot): string
 - Consumes: Task 4 `pacingReport(snap, opts, tiers)` — note the plan's signature is `pacingReport(snap: Snapshot, opts: Options): PacingReport` with tiers read from `opts.tiers`; `pacingText(report, snap)`.
 - Produces: `router_status` output ends with the pacing block; `consumption.ts` report gains, per window, `targetPct` and `mode` (text columns and JSON fields), and a one-line mode summary per provider.
 
-- [ ] **Step 1: Write failing tests**: status text contains `PACE:` when cloud is on and a paced provider exists; consumption JSON windows carry `targetPct`/`mode`; with `cloud: false` no pacing block and no cloud contact.
+- [ ] **Step 1: Write failing tests**: status text contains `PACE:` when cloud is on and a paced provider exists; consumption JSON windows carry `targetPct`/`mode`; with `cloud: false` no pacing block and no cloud contact. Also fix the runway gap the buffer gate exposed: a tier blocked only by the buffer (ceiling 100, provider at 84% of its 5-hour window) must report when it comes back — the buffer releases 15 minutes before the window reset, so `backAt` is `resetsAt - 15m` for buffer-only blocks.
 - [ ] **Step 2: Run** — fail. **Step 3: Implement.** The skill file gains a short section: what PACE/mode/contradiction mean, and when to call `router_status` (before a substantial dispatch wave, after any quota failure, before raising concurrency) — the skill does no arithmetic and never pushes budget text into context.
 - [ ] **Step 4:** suite + tsc green. **Step 5: Commit** `feat: PACE view in router_status, consumption report and the consumption skill`.
 
