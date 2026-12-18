@@ -46,7 +46,7 @@ class FakeHostStatus implements HostStatusSource {
   }
 }
 
-function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number; quiet?: (providerID: string, at: number) => boolean; hostStatus?: HostStatusSource[] } = {}) {
+function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number; quiet?: (providerID: string, at: number) => boolean; hostStatus?: HostStatusSource[]; streams?: { providerID: string; counts: () => { ours: number; total: number } | undefined }[] } = {}) {
   const clock = opts.clock ?? new Clock()
   const loginCalls: string[] = []
   const b = new LimitBoard({
@@ -57,6 +57,7 @@ function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (
     ...(opts.minMarkMs === undefined ? {} : { minMarkMs: opts.minMarkMs }),
     ...(opts.quiet === undefined ? {} : { quiet: opts.quiet }),
     ...(opts.hostStatus === undefined ? {} : { hostStatus: opts.hostStatus }),
+    ...(opts.streams === undefined ? {} : { streams: opts.streams }),
   })
   return { b, clock, loginCalls }
 }
@@ -710,5 +711,51 @@ test("host status: a provider without a host source carries no source attributio
   const { b } = board({ probes: [new FakeProbe("basalt", true)] })
   const st = (await b.snapshot(false)).providers["basalt"]!
   expect(st.source).toBeUndefined()
+  expect(st.hostBusy).toBeUndefined()
+})
+
+// ---- slot attribution: event-stream counts (ours vs total) ----
+
+const fakeStream = (providerID: string, counts: { ours: number; total: number } | undefined) => ({
+  providerID,
+  counts: () => counts,
+})
+
+test("streams: a live stream's counts become hostBusy and ours; running merges as max(total, internal)", async () => {
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], streams: [fakeStream("basalt", { ours: 1, total: 3 })] })
+  b.started("s1", "basalt")
+  const st = (await b.snapshot(false)).providers["basalt"]!
+  expect(st.hostBusy).toBe(3)
+  expect(st.ours).toBe(1)
+  expect(st.running).toBe(3)
+  expect(st.source).toBe("host")
+})
+
+test("streams: a disconnected stream (counts undefined) falls back to internal counts", async () => {
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], streams: [fakeStream("basalt", undefined)] })
+  b.started("s1", "basalt")
+  const st = (await b.snapshot(false)).providers["basalt"]!
+  expect(st.hostBusy).toBeUndefined()
+  expect(st.ours).toBeUndefined()
+  expect(st.running).toBe(1)
+  expect(st.source).toBe("sessions")
+})
+
+test("streams: recount preserves ours and re-merges running", async () => {
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], streams: [fakeStream("basalt", { ours: 2, total: 3 })] })
+  const snap = await b.snapshot(false)
+  expect(snap.providers["basalt"]!.ours).toBe(2)
+  const again = b.recount(snap)
+  expect(again.providers["basalt"]!.ours).toBe(2)
+  expect(again.providers["basalt"]!.running).toBe(3)
+  expect(again.providers["basalt"]!.source).toBe("host")
+})
+
+test("streams: inside quiet hours the provider reads down and the stream counts are not reported", async () => {
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], streams: [fakeStream("basalt", { ours: 1, total: 3 })], quiet: () => true })
+  const st = (await b.snapshot(false)).providers["basalt"]!
+  expect(st.state).toBe("down")
+  expect(st.detail).toBe("quiet hours")
+  expect(st.ours).toBeUndefined()
   expect(st.hostBusy).toBeUndefined()
 })

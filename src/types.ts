@@ -56,6 +56,12 @@ export type ProviderState = {
   running: number
   /** The host-reported busy count for this snapshot, when the provider has a host status source; merged into `running` by max(). */
   hostBusy?: number
+  /**
+   * In-flight requests from OpenCode (User-Agent `opencode/...`) at snapshot time, when the provider
+   * has a live event stream. Slot eligibility for such a provider counts this — the router's own
+   * sessions — not the merged `running`; other clients' load never consumes the budget.
+   */
+  ours?: number
   /** Where `running` came from: the host's reading (`"host"`) or the router's session count (`"sessions"`). */
   source?: "host" | "sessions"
   detail: string

@@ -33,10 +33,17 @@ function slotView(providerID: string, snap: Snapshot, opts: Options, held: strin
   return slots === undefined ? { others, free: Infinity } : { slots, others, free: slots - others }
 }
 
-/** Why a live local provider is not eligible for its slots, or undefined when it has a free slot (or no limit). */
+/**
+ * Why a live local provider is not eligible for its slots, or undefined when it has a free slot (or no limit).
+ * When the provider's live event stream reports `ours` (in-flight OpenCode requests), that count is
+ * the cap's subject — no held adjustment: at choose() time the new prompt has no in-flight request
+ * yet, so a session's own past turns never block it. Otherwise the held-adjusted internal count is.
+ */
 function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
-  if (view.slots === undefined || view.others < view.slots) return undefined
-  const busy = `${st.running}/${view.slots}`
+  if (view.slots === undefined) return undefined
+  const count = st.ours !== undefined ? st.ours : view.others
+  if (count < view.slots) return undefined
+  const busy = `${st.ours !== undefined ? st.ours : st.running}/${view.slots}`
   const src = st.source === undefined ? "" : ` (${st.source})`
   return { ok: false, cause: `${busy} slots busy${src}`, busy }
 }
@@ -221,8 +228,9 @@ function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
  *   is skipped with `5h buffer <pct>% used until <reset>`, except in the last 15 minutes before the
  *   reset; a missing reset time keeps it blocked;
  * - absent from `snap.providers`: not eligible ("no data");
- * - local: state is "ok", and with `slots` fewer sessions running there than slots (not counting
- *   the one `held` by this session);
+ * - local: state is "ok", and with `slots` fewer sessions running there than slots — the held
+ *   internal count, or `ours` (in-flight OpenCode requests from the live event stream) when the
+ *   provider has one; the stream count takes no held adjustment;
  * - cloud: `snap.cloud`, `hasLogin`, state not "exhausted", and either
  *   (a) state "unknown" and `ceiling >= 100`, or
  *   (b) state known and `effectivePct < 100` and `effectivePct <= ceiling`,

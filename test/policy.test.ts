@@ -721,3 +721,62 @@ test("5h buffer: claude-agent windows gate too", () => {
   })
   expect(expectRefuse(choose(cl, s, opts))).toContain("5h buffer")
 })
+
+// ---- slot attribution: ours-based eligibility (event stream) ----
+
+const streamState = (running: number, ours: number, total: number) => p("local", "ok", { running, ours, hostBusy: total })
+
+test("slots: with a live stream, eligibility counts ours, not the merged running count", () => {
+  // internal running 3 (includes this session's own counted turn) but the stream reports 2 ours
+  const s = snap(true, {
+    basalt: streamState(3, 2, 3),
+    "corridor-inference": p("local", "ok", { running: 1 }), // 1/1 full
+    "claude-agent": p("cloud", "ok", { usedPct: 80 }), // over the 70 ceiling
+  })
+  expectRoute(choose(mid, s, S31), "basalt/q#xhigh")
+})
+
+test("slots: ours at the cap is busy, named like any full host", () => {
+  const s = snap(true, {
+    basalt: streamState(3, 3, 3),
+    "corridor-inference": p("local", "ok", { running: 1 }),
+    "claude-agent": p("cloud", "ok", { usedPct: 80 }),
+  })
+  expect(expectRefuse(choose(mid, s, S31))).toBe("mid unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1")
+})
+
+test("slots: a sticky session is not blocked by its own counted turn when the stream shows room", () => {
+  const s = snap(false, {
+    basalt: streamState(3, 2, 3),
+    "corridor-inference": p("local", "ok", { running: 0 }),
+  })
+  const d = expectRoute(choose(mid, s, S31, m("basalt/q#xhigh"), "basalt"), "basalt/q#xhigh")
+  expect(routed(d).sticky).toBe(true)
+})
+
+test("slots: a sticky session on a stream-full host moves — the cap counts real in-flight", () => {
+  const s = snap(false, {
+    basalt: streamState(3, 3, 3),
+    "corridor-inference": p("local", "ok", { running: 0 }),
+  })
+  const d = expectRoute(choose(mid, s, S31, m("basalt/q#xhigh"), "basalt"), "corridor-inference/q")
+  expect(routed(d).sticky).toBe(false)
+})
+
+test("slots: ours without a slots config is unlimited", () => {
+  const o = slotted({ basalt: 3 }) // corridor unlimited
+  const s = snap(false, {
+    basalt: p("local", "down"),
+    "corridor-inference": p("local", "ok", { running: 9, ours: 9, hostBusy: 9 }),
+  })
+  expectRoute(choose(mid, s, o), "corridor-inference/q")
+})
+
+test("slots: balance still ranks by the merged running count, not ours", () => {
+  const o = slotted({ basalt: 3, "corridor-inference": 3 })
+  const s = snap(false, {
+    basalt: streamState(1, 1, 1),
+    "corridor-inference": p("local", "ok", { running: 2, ours: 0, hostBusy: 2 }), // hermes' load counts for balance
+  })
+  expectRoute(choose(mid, s, o), "basalt/q#xhigh")
+})

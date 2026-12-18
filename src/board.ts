@@ -1,5 +1,9 @@
 import type { ProviderState, Snapshot, UsageWindow } from "./types.ts"
 import type { HostStatusSource } from "./hoststatus.ts"
+import type { InflightCounts } from "./eventstream.ts"
+
+/** A live in-flight event stream for one local provider (see `src/eventstream.ts`). */
+export interface StreamSource { readonly providerID: string; counts(): InflightCounts | undefined }
 
 /** What a cloud limit source reports for its provider. */
 export type SourceReading = {
@@ -35,6 +39,7 @@ export class LimitBoard {
   private readonly sources: LimitSource[]
   private readonly probes: LocalProbe[]
   private readonly hostStatus: HostStatusSource[]
+  private readonly streams: StreamSource[]
   private readonly hasLogin: (providerID: string) => Promise<boolean>
   private readonly now: () => number
   private readonly active: (providerID: string) => boolean
@@ -59,6 +64,8 @@ export class LimitBoard {
     sources: LimitSource[]; probes: LocalProbe[]; hasLogin: (providerID: string) => Promise<boolean>; now: () => number
     /** Host busy sources for local providers; merged into the running count on every recount. */
     hostStatus?: HostStatusSource[]
+    /** Live event streams for local providers: their `ours` count caps the router's own sessions. */
+    streams?: StreamSource[]
     active?: (providerID: string) => boolean
     /** A provider it answers true for is inside its quiet window: not probed, reads down "quiet hours". */
     quiet?: (providerID: string, at: number) => boolean
@@ -69,6 +76,7 @@ export class LimitBoard {
     this.sources = deps.sources
     this.probes = deps.probes
     this.hostStatus = deps.hostStatus ?? []
+    this.streams = deps.streams ?? []
     this.hasLogin = deps.hasLogin
     this.now = deps.now
     this.active = deps.active ?? (() => true)
@@ -132,7 +140,7 @@ export class LimitBoard {
     for (const [id, st] of Object.entries(snap.providers)) {
       const internal = running.get(id) ?? 0
       const hostBusy = st.hostBusy
-      const hasHost = this.hostStatus.some((h) => h.providerID === id)
+      const hasHost = this.hostStatus.some((h) => h.providerID === id) || this.streams.some((s) => s.providerID === id)
       providers[id] = {
         ...st,
         running: hostBusy !== undefined ? Math.max(hostBusy, internal) : internal,
@@ -224,7 +232,23 @@ export class LimitBoard {
       ? { kind: "local", state: "down", hasLogin: true, detail: probed.detail, readAtMs: cell.readAt }
       : this.withMark(probe.providerID, at, { kind: "local", state: "ok", hasLogin: true, detail: probed.detail, readAtMs: cell.readAt })
     if (busy !== undefined) st.hostBusy = busy
+    const streamCounts = this.readStreamCounts(probe.providerID)
+    if (streamCounts !== undefined) {
+      st.hostBusy = streamCounts.total
+      st.ours = streamCounts.ours // the cap counts these; other clients' load never does
+    }
     return st
+  }
+
+  /** The in-flight counts from a provider's live event stream, or undefined when it has none or is disconnected. */
+  private readStreamCounts(providerID: string): InflightCounts | undefined {
+    const src = this.streams.find((s) => s.providerID === providerID)
+    if (src === undefined) return undefined
+    try {
+      return src.counts()
+    } catch {
+      return undefined
+    }
   }
 
   /** The provider's host busy count, or undefined when it has no host source, the read fails, or it is quiet. */
