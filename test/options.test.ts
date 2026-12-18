@@ -218,6 +218,20 @@ test("hostStatus: valid { url, kind } entries are kept", () => {
   })
 })
 
+test("hostStatus: kind events is kept (the llama-swap in-flight event stream)", () => {
+  const { options, errors } = parseOptions({
+    hostStatus: { "corridor-inference": { url: "http://192.168.0.101:18020/api/events", kind: "events" } },
+    tiers: {},
+  })
+  expect(errors).toEqual([])
+  expect(options.hostStatus).toEqual({
+    "corridor-inference": { url: "http://192.168.0.101:18020/api/events", kind: "events" },
+  })
+  // and an unknown kind names all three
+  const { errors: unknownErrors } = parseOptions({ hostStatus: { basalt: { url: "http://h/s", kind: "nope" } }, tiers: {} })
+  expect(unknownErrors[0]).toContain('"slots", "queue" or "events"')
+})
+
 test("hostStatus: a non-object is an error and the default stays", () => {
   for (const bad of [3, "basalt", [1], null, true]) {
     const { options, errors } = parseOptions({ hostStatus: bad, tiers: {} })

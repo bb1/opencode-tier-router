@@ -145,17 +145,21 @@ export default Plugin.define({
         }),
       )
     // Host busy endpoints for the local providers that configure one; quiet-gated like the probes.
+    // (kind "events" is parsed but not consumed yet — it is wired as a stream in the attribution build.)
     const hostStatus: HostStatusSource[] = [...used]
       .filter((id) => !isCloud(id) && Object.hasOwn(options.hostStatus, id))
-      .map((providerID) => {
+      .flatMap((providerID) => {
         const cfg = options.hostStatus[providerID]
-        return hostStatusSource({
-          fetch,
-          providerID,
-          url: cfg.url,
-          kind: cfg.kind,
-          quiet: () => quietWindow(providerID, Date.now(), options.quietHours) !== undefined,
-        })
+        if (cfg.kind === "events") return []
+        return [
+          hostStatusSource({
+            fetch,
+            providerID,
+            url: cfg.url,
+            kind: cfg.kind,
+            quiet: () => quietWindow(providerID, Date.now(), options.quietHours) !== undefined,
+          }),
+        ]
       })
 
     // 5. Whether a cloud provider has a login at all.

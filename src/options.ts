@@ -158,8 +158,8 @@ function parseSlots(raw: unknown, errors: string[]): Record<string, number> {
 
 /**
  * `{ "<local provider>": { url, kind } }`. An entry whose `url` is not http(s), whose `kind` is not
- * "slots" or "queue", or that is not an object at all, is one error naming the provider and is
- * skipped; the rest are kept. Keys are stored as own properties.
+ * "slots", "queue" or "events", or that is not an object at all, is one error naming the provider and
+ * is skipped; the rest are kept. Keys are stored as own properties.
  */
 function parseHostStatus(raw: unknown, errors: string[]): Record<string, HostStatusConfig> {
   if (!isRecord(raw)) {
@@ -185,8 +185,8 @@ function parseHostStatusEntry(providerID: string, value: unknown, errors: string
     errors.push(`${where}: "url" must start with http:// or https://; ignored`)
     return undefined
   }
-  if (kind === "slots" || kind === "queue") return { url, kind }
-  errors.push(`${where}: "kind" must be "slots" or "queue"; ignored`)
+  if (kind === "slots" || kind === "queue" || kind === "events") return { url, kind }
+  errors.push(`${where}: "kind" must be "slots", "queue" or "events"; ignored`)
   return undefined
 }
 

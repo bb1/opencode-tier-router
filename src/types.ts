@@ -12,7 +12,7 @@ export type Fallback = { model: ModelRef; onlyWhenCloudOff: boolean; ceiling: nu
  */
 export type Tier = { name: string; models: Entry[]; fallback: Fallback[]; requireLocal: boolean; dropped?: ModelRef[] }
 /** A local provider's host busy endpoint: where to read it and how to read it. See src/hoststatus.ts. */
-export type HostStatusConfig = { url: string; kind: "slots" | "queue" }
+export type HostStatusConfig = { url: string; kind: "slots" | "queue" | "events" }
 export type Options = {
   cloud: boolean
   overflow: { provider: string; dailyCapUSD: number }
