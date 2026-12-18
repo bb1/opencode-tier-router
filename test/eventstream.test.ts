@@ -55,6 +55,45 @@ const waitFor = async (fn: () => boolean, timeoutMs = 2000): Promise<void> => {
 
 const QUIET_OFF = () => false
 
+/**
+ * A transport the test drives: every fetch call gets a controllable SSE body, wired to that call's
+ * abort signal (like a real fetch, aborting errors the body stream). `channels[i]` controls the
+ * i-th connection.
+ */
+function controlledTransport() {
+  const calls: { url: string; init?: RequestInit }[] = []
+  const channels: { send: (s: string) => void; end: () => void }[] = []
+  const enc = new TextEncoder()
+  const f = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(url), init })
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        ctrl = c
+        init?.signal?.addEventListener("abort", () => {
+          try {
+            ctrl.error(new Error("aborted"))
+          } catch {}
+        })
+      },
+    })
+    channels.push({
+      send: (s) => {
+        try {
+          ctrl.enqueue(enc.encode(s))
+        } catch {}
+      },
+      end: () => {
+        try {
+          ctrl.close()
+        } catch {}
+      },
+    })
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+  }) as unknown as typeof fetch
+  return { fetch: f, calls, channels }
+}
+
 test("event stream: counts() is undefined until connected, then reflects the snapshot", async () => {
   const { fetch } = fakeFetch([sseResponse([inflightFrame({ operation: "snapshot", requests: [entry("1", "opencode/latest/2.5.1/cli"), entry("2", "hermes/0.9")] })])])
   const stream = eventStream({ fetch, providerID: "corridor-inference", url: "http://h/api/events", quiet: QUIET_OFF })
@@ -129,4 +168,87 @@ test("event stream: a frame split across chunks is buffered until complete", asy
   await waitFor(() => stream.counts()?.total === 1)
   expect(stream.counts()).toEqual({ ours: 1, total: 1 })
   stream.stop()
+})
+// ---- Task 3: lifecycle — quiet gate, reconnect, stop ----
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+const LIVE = { retryMs: 5, tickMs: 5 }
+
+test("lifecycle: quiet at start means no connect at all; connecting once quiet ends", async () => {
+  let quiet = true
+  const { fetch, calls } = fakeFetch([sseResponse([inflightFrame({ operation: "snapshot", requests: [entry("1", "opencode/x")] })])])
+  const stream = eventStream({ fetch, providerID: "c", url: "http://h/api/events", quiet: () => quiet, ...LIVE })
+  await sleep(60) // many ticks
+  expect(calls).toHaveLength(0)
+  expect(stream.counts()).toBeUndefined()
+  quiet = false
+  await waitFor(() => stream.counts()?.total === 1)
+  stream.stop()
+})
+
+test("lifecycle: quiet starting while connected closes the stream, suppresses reconnects, resumes after", async () => {
+  let quiet = false
+  const t = controlledTransport()
+  const stream = eventStream({ fetch: t.fetch, providerID: "c", url: "http://h/api/events", quiet: () => quiet, ...LIVE })
+  await waitFor(() => t.channels.length >= 1)
+  t.channels[0]!.send(inflightFrame({ operation: "snapshot", requests: [entry("1", "opencode/x")] }))
+  await waitFor(() => stream.counts()?.total === 1)
+  const before = t.calls.length
+  quiet = true
+  await waitFor(() => stream.counts() === undefined) // closed within a few ticks
+  expect((t.calls[0]!.init?.signal as AbortSignal).aborted).toBe(true)
+  await sleep(40) // no reconnect while quiet
+  expect(t.calls).toHaveLength(before)
+  quiet = false
+  await waitFor(() => t.calls.length > before)
+  await waitFor(() => t.channels.length >= 2)
+  t.channels[1]!.send(inflightFrame({ operation: "snapshot", requests: [entry("9", "hermes/y")] }))
+  await waitFor(() => stream.counts()?.total === 1)
+  expect(stream.counts()).toEqual({ ours: 0, total: 1 })
+  stream.stop()
+})
+
+test("lifecycle: a stream that ends reconnects and resyncs from the new snapshot", async () => {
+  const t = controlledTransport()
+  const stream = eventStream({ fetch: t.fetch, providerID: "c", url: "http://h/api/events", quiet: QUIET_OFF, ...LIVE })
+  await waitFor(() => t.channels.length >= 1)
+  t.channels[0]!.send(inflightFrame({ operation: "snapshot", requests: [entry("1", "opencode/x"), entry("2", "hermes/y")] }))
+  await waitFor(() => stream.counts()?.total === 2)
+  t.channels[0]!.end()
+  // the old reading dies with the connection (undefined, or a fresh empty map after the fast reconnect)
+  await waitFor(() => {
+    const c = stream.counts()
+    return c === undefined || (c.ours === 0 && c.total === 0)
+  })
+  await waitFor(() => t.calls.length >= 2)
+  await waitFor(() => t.channels.length >= 2)
+  t.channels[1]!.send(inflightFrame({ operation: "snapshot", requests: [entry("9", "opencode/z")] }))
+  await waitFor(() => stream.counts()?.total === 1)
+  expect(stream.counts()).toEqual({ ours: 1, total: 1 }) // the new snapshot replaced the old map
+  stream.stop()
+})
+
+test("lifecycle: a connect that never gets response headers is aborted at connectTimeoutMs and retried", async () => {
+  const calls: { url: string; init?: RequestInit }[] = []
+  const hangingFetch = ((url: RequestInfo | URL, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      calls.push({ url: String(url), init })
+      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")))
+    })) as unknown as typeof fetch
+  const stream = eventStream({ fetch: hangingFetch, providerID: "c", url: "http://h/api/events", quiet: QUIET_OFF, retryMs: 5, tickMs: 5, connectTimeoutMs: 20 })
+  await waitFor(() => calls.length >= 2, 3000)
+  expect((calls[0]!.init?.signal as AbortSignal).aborted).toBe(true)
+  expect(stream.counts()).toBeUndefined()
+  stream.stop()
+})
+
+test("lifecycle: stop() disconnects, clears counts, and starts no further connects", async () => {
+  const { fetch, calls } = fakeFetch([sseResponse([inflightFrame({ operation: "snapshot", requests: [entry("1", "opencode/x")] })])])
+  const stream = eventStream({ fetch, providerID: "c", url: "http://h/api/events", quiet: QUIET_OFF, ...LIVE })
+  await waitFor(() => stream.counts()?.total === 1)
+  stream.stop()
+  expect(stream.counts()).toBeUndefined()
+  const atStop = calls.length
+  await sleep(40)
+  expect(calls).toHaveLength(atStop) // no reconnect after stop
 })

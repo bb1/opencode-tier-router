@@ -30,11 +30,11 @@ export interface EventStreamDeps {
   providerID: string
   url: string
   quiet: () => boolean
-  /** Minimum gap between reconnect attempts, ms. Default 5000. (Task 3.) */
+  /** Minimum gap between reconnect attempts, ms. Default 5000. */
   retryMs?: number
-  /** Lifecycle check interval, ms. Default 1000. (Task 3.) */
+  /** Lifecycle check interval, ms. Default 1000. */
   tickMs?: number
-  /** A connect that sends no response headers within this is aborted and retried, ms. Default 5000. (Task 3.) */
+  /** A connect that sends no response headers within this is aborted and retried, ms. Default 5000. */
   connectTimeoutMs?: number
 }
 
@@ -52,8 +52,14 @@ function isOurs(reqHeaders: unknown): boolean {
 export function eventStream(deps: EventStreamDeps): EventStream {
   const entries = new Map<string, boolean>() // request id -> ours
   let connected = false
+  let connecting = false
   let stopped = false
   let controller: AbortController | undefined
+  let lastAttemptAt = 0
+
+  const retryMs = deps.retryMs ?? 5_000
+  const tickMs = deps.tickMs ?? 1_000
+  const connectTimeoutMs = deps.connectTimeoutMs ?? 5_000
 
   const addEntry = (r: unknown): void => {
     if (typeof r !== "object" || r === null) return
@@ -120,21 +126,50 @@ export function eventStream(deps: EventStreamDeps): EventStream {
     }
   }
 
+  const disconnect = (): void => {
+    connected = false
+    entries.clear() // a stale map must not outlive the connection
+    controller?.abort()
+    controller = undefined
+  }
+
   const connect = async (): Promise<void> => {
+    if (stopped || connected || connecting || deps.quiet()) return
+    connecting = true
+    lastAttemptAt = Date.now()
+    const ac = new AbortController()
+    controller = ac
+    const timeout = setTimeout(() => ac.abort(), connectTimeoutMs)
     try {
-      controller = new AbortController()
-      const res = await deps.fetch(deps.url, { headers: { accept: "text/event-stream" }, signal: controller.signal })
-      if (!res.ok || res.body === null) return
+      const res = await deps.fetch(deps.url, { headers: { accept: "text/event-stream" }, signal: ac.signal })
+      clearTimeout(timeout)
+      if (deps.quiet()) {
+        ac.abort() // the window opened while connecting: nothing stays connected
+        return
+      }
+      if (!res.ok || res.body === null) return // the tick retries
       connected = true
       await consume(res.body)
+      // the stream ended on its own
     } catch {
-      // a dead or refused stream: Task 3 reconnects (unless quiet or stopped)
+      // aborted or dead
     } finally {
-      connected = false
+      connecting = false
+      if (connected) disconnect() // stream ended or died: drop the reading; the tick retries unless quiet/stopped
     }
   }
 
-  void connect()
+  // One lifecycle tick: close inside a quiet window, (re)connect outside it, gated by retryMs.
+  const timer = setInterval(() => {
+    if (stopped) return
+    if (deps.quiet()) {
+      if (connected) controller?.abort() // closed within one tick; an open socket sends no requests
+      return
+    }
+    if (!connected && Date.now() - lastAttemptAt >= retryMs) void connect()
+  }, tickMs)
+
+  if (!deps.quiet()) void connect()
 
   return {
     providerID: deps.providerID,
@@ -146,7 +181,8 @@ export function eventStream(deps: EventStreamDeps): EventStream {
     },
     stop(): void {
       stopped = true
-      controller?.abort()
+      clearInterval(timer)
+      disconnect()
     },
   }
 }
