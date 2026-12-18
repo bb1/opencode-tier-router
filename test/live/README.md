@@ -332,3 +332,29 @@ switch (corridor `slots` 1 → 2, `hostStatus["corridor-inference"]` →
   swap, 4 minutes later — multiple location setups each hold a stream; count stable, no growth
   observed. Worth watching across future reload cycles; the cleanup fix + module registry
   backstop cover generation swaps.
+
+### Follow-up: why multiple SSE connections (2026-12-18, post-release investigation)
+
+The service held 4 stable ESTAB connections to the corridor host (5 right after the swap, then
+settling to 4). Root cause: **one plugin instance per location (project directory) the service
+hosts, and each instance opens its own event stream.** Evidence:
+
+- `setup()` creates exactly one stream per `kind: "events"` hostStatus entry (one such entry:
+  corridor) — so stream count = setup-call count.
+- Every reload burst logs one "loading plugin" line per location instance: 3 lines at 08:30Z,
+  4 at 09:00:49Z, 4 at 09:01:24Z — matching the socket count (4) observed minutes later.
+- Log forensics show the service hosts many directories (stromvertrag.deals, /home/bb1,
+  /mnt/g/Apps/basalt, a Baldur's Gate install, /tmp/opencode, scratchpads); the global config
+  loads the plugin for each.
+- If locations shared one module instance, the `activeStreams` registry (keyed provider+url)
+  would have deduplicated overlapping streams — the four coexisting streams prove separate
+  module instances (and separate registries) per location.
+
+The transient 5th socket after the swap was the previous generation's stream stopped by the
+cleanup fix (fd gone minutes later; count settled to exactly the instance count). Sockets were
+stable over 20+ minutes — same fds, keepalive timers, no reconnect churn, no growth.
+
+Correctness is unaffected: every stream reads the same host state, and attribution counts are
+host-global, so no cross-location over-commit is possible. Cost is N SSE connections with a log
+replay each — trivial for llama-swap. Reducing to one stream would require a shared feeder
+outside the plugin's per-location lifecycle; not worth it.
