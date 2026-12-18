@@ -666,3 +666,81 @@ test("C1: a skill the host rejects is logged and skipped; setup still completes"
     ["[tier-router]", "skill \"update-agent-models\" not registered:", "Error: schema mismatch"],
   ])
 })
+
+// ---- slot attribution: events-kind hostStatus wiring ----
+
+const ATTRIBUTION_OPTIONS = {
+  cloud: false,
+  codexHome: "/nonexistent/tier-router-test/codex",
+  slots: { basalt: 2 },
+  hostStatus: { basalt: { url: "http://h/api/events", kind: "events" as const } },
+  tiers: { mid: { models: ["basalt/q#xhigh"] } },
+}
+
+/** Routes the events URL to a controllable SSE stream; everything else keeps the default mock. */
+function controllableEventsFetch() {
+  const enc = new TextEncoder()
+  const ctrls: ReadableStreamDefaultController<Uint8Array>[] = []
+  const signals: AbortSignal[] = []
+  const defaultFetch = globalThis.fetch
+  const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "http://h/api/events") {
+      let ctrl!: ReadableStreamDefaultController<Uint8Array>
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          ctrl = c
+          if (init?.signal) signals.push(init.signal)
+        },
+      })
+      ctrls.push(ctrl)
+      return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    return defaultFetch!(input, init)
+  }) as unknown as typeof fetch
+  globalThis.fetch = f
+  const frame = (payload: unknown): string =>
+    `event:message\ndata:${JSON.stringify({ type: "inflight", data: JSON.stringify(payload) })}\n\n`
+  const waitFor = async (fn: () => boolean, timeoutMs = 2000): Promise<void> => {
+    const until = Date.now() + timeoutMs
+    while (!fn()) {
+      if (Date.now() > until) throw new Error("waitFor: timed out")
+      await new Promise((r) => setTimeout(r, 5))
+    }
+  }
+  const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 10)) // let the stream consume frames
+  return { ctrls, signals, frame, waitFor, settle }
+}
+
+test("attribution: an events-kind hostStatus feeds the board from the live stream", async () => {
+  const t = controllableEventsFetch()
+  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { options: ATTRIBUTION_OPTIONS, models: ["basalt/q"] })
+  await t.waitFor(() => t.ctrls.length >= 1) // the stream connected
+  t.ctrls[0]!.enqueue(
+    new TextEncoder().encode(
+      t.frame({ operation: "snapshot", requests: [
+        { id: "1", req_headers: { "User-Agent": "opencode/latest/2.6.1/cli" } },
+        { id: "2", req_headers: { "User-Agent": "opencode/latest/2.6.1/cli" } },
+      ] }),
+    ),
+  )
+  await t.settle()
+  const full = await f.added.tool.execute({}, {})
+  expect(full.content).toContain("running 2/2 (host 2)")
+  expect(full.content).toContain("all local slots busy: basalt 2/2")
+  t.ctrls[0]!.enqueue(new TextEncoder().encode(t.frame({ operation: "remove", id: "2" })))
+  await t.settle()
+  const free = await f.added.tool.execute({}, {})
+  expect(free.content).toContain("running 1/2 (host 1)")
+  expect(free.content).toMatch(/^mid → basalt\/q#xhigh/m)
+})
+
+test("attribution: re-setup stops the previous stream for the same provider and url", async () => {
+  const t = controllableEventsFetch()
+  await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { options: ATTRIBUTION_OPTIONS, models: ["basalt/q"] })
+  await t.waitFor(() => t.signals.length >= 1)
+  expect(t.signals[0]!.aborted).toBe(false)
+  await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { options: ATTRIBUTION_OPTIONS, models: ["basalt/q"] })
+  expect(t.signals[0]!.aborted).toBe(true) // the first stream was stopped, not leaked
+  await t.waitFor(() => t.signals.length >= 2)
+  expect(t.signals[1]!.aborted).toBe(false)
+})

@@ -7,7 +7,7 @@ import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin"
-import { describeError, LimitBoard, type LimitSource, type LocalProbe } from "./board.ts"
+import { describeError, LimitBoard, type LimitSource, type LocalProbe, type StreamSource } from "./board.ts"
 import { parseOptions } from "./options.ts"
 import { quietWindow } from "./quiet.ts"
 import { createRouter, RouterFault, RouterRefusal, type PromptOutcome, type RetryEvent, type RouterDeps } from "./router.ts"
@@ -16,6 +16,7 @@ import { loadCodexToken, nodeCodexFs } from "./sources/codex-auth.ts"
 import { bounded, TIMEOUT } from "./sources/bounded.ts"
 import { localProbe } from "./sources/local.ts"
 import { hostStatusSource, type HostStatusSource } from "./hoststatus.ts"
+import { eventStream, type EventStream } from "./eventstream.ts"
 import { openaiSource } from "./sources/openai.ts"
 import { openRouterSource } from "./sources/openrouter.ts"
 import { nodeSkillFs, scanSkills } from "./skills.ts"
@@ -33,6 +34,10 @@ const STATUS_ASK = "Show me this tier router status exactly as it is, in a code 
 const readText = (p: string) => readFile(p, "utf8")
 /** The plugin's own package directory (this file is `<dir>/src/index.ts`); its skills are in `<dir>/skills`. */
 const PLUGIN_DIR = dirname(dirname(fileURLToPath(import.meta.url)))
+
+/** Live in-flight event streams, keyed by provider+url: a plugin reload stops the previous stream for the same key instead of leaking one. */
+const activeStreams = new Map<string, EventStream>()
+const streamKey = (providerID: string, url: string): string => `${providerID}\u0000${url}`
 
 export default Plugin.define({
   id: "tier-router",
@@ -145,12 +150,11 @@ export default Plugin.define({
         }),
       )
     // Host busy endpoints for the local providers that configure one; quiet-gated like the probes.
-    // (kind "events" is parsed but not consumed yet — it is wired as a stream in the attribution build.)
     const hostStatus: HostStatusSource[] = [...used]
       .filter((id) => !isCloud(id) && Object.hasOwn(options.hostStatus, id))
       .flatMap((providerID) => {
         const cfg = options.hostStatus[providerID]
-        if (cfg.kind === "events") return []
+        if (cfg.kind === "events") return [] // kinds "slots"/"queue" are polled below; "events" streams
         return [
           hostStatusSource({
             fetch,
@@ -161,6 +165,24 @@ export default Plugin.define({
           }),
         ]
       })
+    // Live in-flight streams for the providers whose hostStatus kind is "events": the board reads
+    // their ours/total counts on every snapshot; quiet-gated like every other request to the host.
+    const streams: StreamSource[] = []
+    for (const providerID of [...used]) {
+      if (isCloud(providerID) || !Object.hasOwn(options.hostStatus, providerID)) continue
+      const cfg = options.hostStatus[providerID]
+      if (cfg.kind !== "events") continue
+      const key = streamKey(providerID, cfg.url)
+      activeStreams.get(key)?.stop() // a reload must not leak a second stream to the same host
+      const stream = eventStream({
+        fetch,
+        providerID,
+        url: cfg.url,
+        quiet: () => quietWindow(providerID, Date.now(), options.quietHours) !== undefined,
+      })
+      activeStreams.set(key, stream)
+      streams.push(stream)
+    }
 
     // 5. Whether a cloud provider has a login at all.
     const hasLogin = async (providerID: string): Promise<boolean> => {
@@ -175,6 +197,7 @@ export default Plugin.define({
       sources,
       probes,
       hostStatus,
+      streams,
       hasLogin,
       now: Date.now,
       active: (providerID) => inUse.has(providerID),

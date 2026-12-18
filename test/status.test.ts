@@ -142,3 +142,36 @@ test("withPacing leaves the status untouched when cloud is off", () => {
   const status = formatStatus(s, options, [], 0)
   expect(withPacing(status, s, options)).toBe(status)
 })
+
+test("attribution: a provider with stream counts shows ours against the cap and the host total", () => {
+  const { options: o } = parseOptions({ slots: { basalt: 2 }, tiers: {} })
+  const s: Snapshot = {
+    at: AT,
+    cloud: false,
+    providers: { basalt: p("local", "ok", { running: 3, ours: 2, hostBusy: 3, source: "host", detail: "alive" }) },
+  }
+  const out = formatStatus(s, o, [], 0)
+  expect(out).toMatch(/^basalt\s+ok\s+running 2\/2 \(host 3\)$/m)
+})
+
+test("attribution: ours without a cap shows ours and the host total", () => {
+  const { options: o } = parseOptions({ tiers: {} })
+  const s: Snapshot = {
+    at: AT,
+    cloud: false,
+    providers: { basalt: p("local", "ok", { running: 3, ours: 2, hostBusy: 3, source: "host", detail: "alive" }) },
+  }
+  const out = formatStatus(s, o, [], 0)
+  expect(out).toMatch(/^basalt\s+ok\s+running 2 \(host 3\)$/m)
+})
+
+test("attribution: without stream counts the existing rendering is unchanged", () => {
+  const { options: o } = parseOptions({ slots: { basalt: 2 }, tiers: {} })
+  const s: Snapshot = {
+    at: AT,
+    cloud: false,
+    providers: { basalt: p("local", "ok", { running: 2, source: "host", detail: "alive" }) },
+  }
+  const out = formatStatus(s, o, [], 0)
+  expect(out).toMatch(/^basalt\s+ok\s+running 2\/2 \(host\)$/m)
+})

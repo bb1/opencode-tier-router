@@ -168,6 +168,9 @@ export function eventStream(deps: EventStreamDeps): EventStream {
     }
     if (!connected && Date.now() - lastAttemptAt >= retryMs) void connect()
   }, tickMs)
+  // The tick must not hold a process open by itself; a live server has its own handles, and tests
+  // must be able to exit.
+  ;(timer as unknown as { unref?: () => void }).unref?.()
 
   if (!deps.quiet()) void connect()
 
