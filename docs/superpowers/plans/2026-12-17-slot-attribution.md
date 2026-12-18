@@ -177,7 +177,31 @@ export function eventStream(deps: {
 
 ---
 
-### Task 6: Live verification + record
+### Task 6: Consumption surface — numbers stay correct under attribution
+
+**Files:**
+- Modify: `test/consumption.test.ts` (pin the contract)
+- Check (no change expected): `src/consumption.ts`, `scripts/consumption.ts`
+
+**Interfaces:**
+- Consumes: `ProviderState.ours` (Task 4), the board `streams` dep (Task 4).
+- Produces: a pinned guarantee that the consumption report (the `provider-consumption` skill's input) is unaffected by attribution.
+
+- [ ] **Step 1: Write the failing tests** — in `test/consumption.test.ts`:
+  1. a provider state carrying `ours: 2`, `hostBusy: 3`, `running: 3` produces the same `ProviderView` rows as the identical state without those fields (the report is quota/window data; running counts are not part of it — the contract `src/consumption.ts:209` documents);
+  2. the standalone board (`scripts/consumption.ts` builds it without `streams`) keeps its fallback behavior for local providers: probe-only state, no `ours`/`hostBusy` invented — pin via the existing script-board test pattern if one exists, else a small board test with no streams dep.
+
+- [ ] **Step 2: Run to verify they fail** (the first pin should pass immediately if the contract holds — that is the point: it fails the moment someone feeds running data into the report).
+
+- [ ] **Step 3: Implement** — nothing expected in `src/` or `scripts/`; if a pin fails, fix the source so the report stays quota-only.
+
+- [ ] **Step 4: Run to verify** — `bun test test/consumption.test.ts && bunx tsc --noEmit`.
+
+- [ ] **Step 5: Commit** — `git add test/consumption.test.ts src/consumption.ts scripts/consumption.ts && git commit -m "test: consumption report is quota-only under attribution"`
+
+---
+
+### Task 7: Live verification + record
 
 **Files:**
 - Modify: `test/live/README.md`
@@ -186,9 +210,10 @@ export function eventStream(deps: {
 - Consumes: everything above. Produces: the evidence record.
 
 - [ ] **Step 1: Verify against the real host** — outside the corridor quiet window (22:50–01:00 Europe/Berlin; check the clock first): a throwaway Bun script in `/tmp/opencode/` that builds an `eventStream` pointed at `http://192.168.0.101:18020/api/events` with `providerID: "corridor-inference"` and prints `counts()` every second for ~20 s while a request is made to the host through the llama-swap port with a plain `curl` (UA `curl/...` → must NOT count as ours) — then confirm `ours` stays 0 for the curl request and `total` rises while it runs. (The OpenCode-traffic case is already proven by the live logs' `opencode/latest/2.5.1/cli` UA; a real OpenCode request during the window would show `ours ≥ 1`.)
-- [ ] **Step 2: Also verify** the quiet-gate code path against the real host only if the current time is within ~2 minutes of the window start — otherwise rely on the unit tests (never manufacture a request inside the window).
-- [ ] **Step 3: Record** the findings in `test/live/README.md` under a new "Slot attribution, 2026-12-17" section: endpoint, observed frames, curl-vs-opencode classification result, cleanup confirmed.
-- [ ] **Step 4: Commit** — `git add test/live/README.md && git commit -m "docs: slot-attribution live verification"`
+- [ ] **Step 2: Run `scripts/consumption.ts` live** (from the working tree) and confirm the report's numbers are sane and unchanged in shape (cloud windows, pace, targets) — the owner's "correct numbers" check.
+- [ ] **Step 3: Also verify** the quiet-gate code path against the real host only if the current time is within ~2 minutes of the window start — otherwise rely on the unit tests (never manufacture a request inside the window).
+- [ ] **Step 4: Record** the findings in `test/live/README.md` under a new "Slot attribution, 2026-12-17" section: endpoint, observed frames, curl-vs-opencode classification result, consumption-script output, cleanup confirmed.
+- [ ] **Step 5: Commit** — `git add test/live/README.md && git commit -m "docs: slot-attribution live verification"`
 
 ---
 
