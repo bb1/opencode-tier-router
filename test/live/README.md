@@ -305,3 +305,30 @@ The event-stream attribution was verified end to end against the live llama-swap
 `scripts/consumption.ts` was run live afterwards: sane numbers (openai weekly 100% exhausted until Tue 20:29, claude token expired — separate concern), the report shape unchanged, and its closing note still states running sessions are not part of it — the quota-only contract holds with attribution in the tree.
 
 The quiet-window close/reconnect was not exercised live (verified at 07:45, far from the 22:50–01:00 window); it is covered by the unit tests in `test/eventstream.test.ts` (close within a tick, no reconnects while quiet, resume after).
+
+## v0.8.0 release verification, 2026-12-18
+
+After the release (merge → tag v0.8.0 → push → pin moved to `8d1600f`) and the config
+switch (corridor `slots` 1 → 2, `hostStatus["corridor-inference"]` →
+`http://192.168.0.101:18020/api/events` `kind: "events"`; backup
+`opencode.jsonc.bak-2026-12-18`):
+
+- The config edit triggered the generation swap at 09:01:24Z ("loading plugin" lines in the
+  service log) — the plugin hot-reloaded from the pin dir; no service restart was needed.
+- `router_status` showed `corridor-inference ok running 0/2 (host 0)` — the new attribution
+  display, cap 2 in force.
+- Live attribution cycle against the real llama-swap (outside the quiet window):
+  - idle: `0/2 (host 0)` — a snapshot arrived on connect (not fail-open; the ambiguity between
+    "real 0" and "no snapshot" is resolved by the cycle below).
+  - curl completion in flight: `0/2 (host 1)` — upsert events parsed through the wiring;
+    `curl/*` UA correctly not counted against the cap.
+  - after completion: `0/2 (host 0)` — remove event.
+  - `opencode run -m corridor-inference/qwen4-35b-a3b` in flight: **`1/2 (host 1)`** — the
+    hardcoded `opencode/` UA classifies as ours and counts against the cap.
+  - after it finished: `0/2 (host 0)`.
+- A direct SSE probe of `/api/events` confirmed the event types the consumer sees:
+  `inflight`, `logData`, `modelStatus`, `profileChanged`, `uiConfig`.
+- Socket observation: 5 ESTAB connections from the service process to the host right after the
+  swap, 4 minutes later — multiple location setups each hold a stream; count stable, no growth
+  observed. Worth watching across future reload cycles; the cleanup fix + module registry
+  backstop cover generation swaps.
