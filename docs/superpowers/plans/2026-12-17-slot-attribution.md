@@ -220,3 +220,14 @@ export function eventStream(deps: {
 ## Release (separate, owner-triggered — NOT part of this plan's tasks)
 
 Merge to main, tag (v0.8.0 candidate), push, move the pinned copy, then the owner-timed config switch: corridor `slots` 1 → 2 and `hostStatus.corridor-inference` → `{ "url": "http://192.168.0.101:18020/api/events", "kind": "events" }`.
+---
+
+## Addendum — Task 8 (post-plan, owner-reported): config propagation
+
+Owner report: "when I change the plugin config the plugin does not notice." Investigation (probe plugin on an isolated 2.6.x server, + service-log forensics):
+
+- OpenCode **does** propagate plugin-option changes: the config watch fires `config.updated`, then the plugin generation is replaced — cleanup runs and `setup` re-runs with the new `ctx.options` (probe log: `EVENT config.updated` → `CLEANUP` → `SETUP options={...new...}`).
+- The owner's own config edit (07:04 CET) **did** trigger reload bursts in the service log at 07:03:31/07:04:39 — the mechanism fired; the routing *decisions* simply did not change (added entries are later in the list; first-eligible still wins; existing sticky sessions stay).
+- Real gap found: the attribution build added the first long-lived resource (event streams) but `setup` returned **no cleanup** — a generation swap would leak their timers/connections. Fixed (`02759de`): setup returns a cleanup that stops the streams; the module registry stays as a backstop. Tests: cleanup stops streams; the OpenCode replacement sequence leaves exactly one live stream.
+
+Note for the future: plugin console output does not reach the service log file; "loading plugin" lines in `~/.local/share/opencode/log/opencode.log` are the platform's record of generation swaps.
