@@ -116,7 +116,8 @@ async function load(
     baseURLs: extra.baseURLs ?? { basalt: "http://basalt.test/v1" },
     loggedIn: extra.loggedIn,
   })
-  await plugin.setup(f.ctx as any)
+  const cleanup = await plugin.setup(f.ctx as any)
+  if (typeof cleanup === "function") (f as unknown as { cleanup?: () => void }).cleanup = cleanup
   return f
 }
 const fetched = () => (globalThis.fetch as unknown as ReturnType<typeof mock>).mock.calls.map((c) => String(c[0]))
@@ -743,4 +744,26 @@ test("attribution: re-setup stops the previous stream for the same provider and 
   expect(t.signals[0]!.aborted).toBe(true) // the first stream was stopped, not leaked
   await t.waitFor(() => t.signals.length >= 2)
   expect(t.signals[1]!.aborted).toBe(false)
+})
+
+test("config propagation: setup returns a cleanup that stops the streams it created", async () => {
+  const t = controllableEventsFetch()
+  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { options: ATTRIBUTION_OPTIONS, models: ["basalt/q"] })
+  await t.waitFor(() => t.signals.length >= 1)
+  expect(typeof (f as { cleanup?: unknown }).cleanup).toBe("function")
+  ;(f as unknown as { cleanup: () => void }).cleanup()
+  expect(t.signals[0]!.aborted).toBe(true) // OpenCode awaits the cleanup when the generation is replaced
+})
+
+test("config propagation: the replacement sequence (cleanup, then setup) leaves exactly one live stream", async () => {
+  const t = controllableEventsFetch()
+  const f1 = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { options: ATTRIBUTION_OPTIONS, models: ["basalt/q"] })
+  await t.waitFor(() => t.signals.length >= 1)
+  ;(f1 as unknown as { cleanup: () => void }).cleanup()
+  expect(t.signals[0]!.aborted).toBe(true)
+  const f2 = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { options: ATTRIBUTION_OPTIONS, models: ["basalt/q"] })
+  await t.waitFor(() => t.signals.length >= 2)
+  expect(t.signals[1]!.aborted).toBe(false)
+  ;(f2 as unknown as { cleanup: () => void }).cleanup()
+  expect(t.signals[1]!.aborted).toBe(true)
 })

@@ -167,7 +167,7 @@ export default Plugin.define({
       })
     // Live in-flight streams for the providers whose hostStatus kind is "events": the board reads
     // their ours/total counts on every snapshot; quiet-gated like every other request to the host.
-    const streams: StreamSource[] = []
+    const streams: EventStream[] = []
     for (const providerID of [...used]) {
       if (isCloud(providerID) || !Object.hasOwn(options.hostStatus, providerID)) continue
       const cfg = options.hostStatus[providerID]
@@ -389,6 +389,12 @@ export default Plugin.define({
     } catch (err) {
       console.error(LOG, "skills not registered:", describeError(err))
     }
-    // Registrations are disposed by OpenCode when the plugin unloads; nothing else to clean up.
+    // Registrations are disposed by OpenCode when the plugin unloads. The event streams are ours:
+    // OpenCode awaits the cleanup returned here when this generation is replaced or unloaded, so a
+    // config change (which re-runs setup with the new options) never leaks a stream. The module
+    // registry above is the backstop for the same reason.
+    return () => {
+      for (const s of streams) s.stop()
+    }
   },
 })
