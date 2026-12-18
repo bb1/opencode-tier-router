@@ -278,3 +278,15 @@ test("runway: a tier blocked only by the 5-hour buffer comes back at the buffer 
   expect(t.status).toBe("fallback")
   expect(t.backAt).toBe(five.resetsAt! - 15 * 60_000)
 })
+
+// ---- slot attribution: the consumption report is quota/window data only ----
+
+test("attribution: running and stream counts stay out of the consumption report", () => {
+  const opts = options({ mid: { models: ["basalt/q#xhigh"] } })
+  const plain = snap({ basalt: p("local", "ok"), "corridor-inference": p("local", "ok") })
+  const attributed = snap({
+    basalt: p("local", "ok", { running: 3, ours: 2, hostBusy: 3, source: "host" }),
+    "corridor-inference": p("local", "ok", { running: 1, ours: 1, hostBusy: 1, source: "host" }),
+  })
+  expect(formatReport(buildReport(attributed, opts))).toBe(formatReport(buildReport(plain, opts)))
+})

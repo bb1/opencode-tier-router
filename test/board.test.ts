@@ -759,3 +759,11 @@ test("streams: inside quiet hours the provider reads down and the stream counts 
   expect(st.ours).toBeUndefined()
   expect(st.hostBusy).toBeUndefined()
 })
+
+test("streams: a stream for one provider invents no counts for another", async () => {
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], streams: [fakeStream("corridor-inference", { ours: 1, total: 1 })] })
+  const st = (await b.snapshot(false)).providers["basalt"]!
+  expect(st.ours).toBeUndefined()
+  expect(st.hostBusy).toBeUndefined()
+  expect(st.running).toBe(0)
+})
