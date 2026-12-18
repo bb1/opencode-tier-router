@@ -292,3 +292,16 @@ The `hostStatus` wiring in `index.ts` (one source per local provider that sets `
 - corridor-inference `http://192.168.0.101:5805/health` (kind `queue`): the plugin reads **0**, matching the raw `{"waiting":0,"running":false,"max_queue":4}` (idle at check time).
 
 So the `slots` kind is confirmed against a real non-zero reading and the `queue` kind against the real idle shape; the non-zero `queue` path is covered by the unit and sink checks above. Putting `hostStatus` into `~/.config/opencode/opencode.jsonc` — and seeing `(host)` in the live `router_status` — is a release-time step the controller does; the plugin side is verified here.
+
+## Slot attribution, 2026-12-18
+
+The event-stream attribution was verified end to end against the live llama-swap on gpu-101 (`http://192.168.0.101:18020/api/events`), with a throwaway script driving the real `eventStream` from the working tree. (gpu-101 had been unreachable overnight — ping, `:18020` and `:5805` all dead, tailnet peer down — and was back up by 07:45 CET, outside the quiet window.)
+
+- **Connect + baseline**: the stream connected and reported `{"ours": 0, "total": 1}` — a real snapshot from the host.
+- **Phase 1, curl**: a small chat completion through llama-swap with `curl` (UA `curl/*`, model `qwen4-35B-A3B-1M` picked from the six listed models) showed up as **total rising (1 → 2 → 3) while `ours` stayed 0** — other clients' traffic never counts against the router's budget.
+- **Phase 2, OpenCode**: `opencode run -m corridor-inference/qwen4-35b-a3b` (the running service, UA `opencode/latest/2.5.1/cli`) showed up as **`ours` rising 0 → 2** — OpenCode traffic is classified as ours, exactly as the hardcoded-UA design predicts.
+- Both phases: `ALL CHECKS PASSED` (total rose for the curl request; ours flat; ours rose for the OpenCode run).
+
+`scripts/consumption.ts` was run live afterwards: sane numbers (openai weekly 100% exhausted until Tue 20:29, claude token expired — separate concern), the report shape unchanged, and its closing note still states running sessions are not part of it — the quota-only contract holds with attribution in the tree.
+
+The quiet-window close/reconnect was not exercised live (verified at 07:45, far from the 22:50–01:00 window); it is covered by the unit tests in `test/eventstream.test.ts` (close within a tick, no reconnects while quiet, resume after).
