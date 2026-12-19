@@ -329,7 +329,7 @@ marks still enforce the limits.
 The `orchestrator` agent is declared in **your config**, not registered by the plugin: a live spike
 (2026-12-17) proved that a plugin-side agent update clobbers a same-id config agent — the user's
 model, permissions and instructions are lost — so the plugin leaves agent registration alone and
-instead tells orchestrator sessions the pacing protocol through the `tier-router` context entry:
+instead tells orchestrator sessions the delegation and pacing protocol through the `tier-router` context entry:
 
 ```jsonc
 "agents": {

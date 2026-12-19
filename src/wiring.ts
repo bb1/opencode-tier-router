@@ -94,11 +94,11 @@ export type RouteFacts = { tier: string; model: ModelRef; via: "models" | "fallb
 const ORCHESTRATOR_PROTOCOL =
   " Delegation protocol: you plan, dispatch, review and decide; you do not implement, research or verify work yourself. " +
   "Every unit of work goes to a subagent on a tier/* agent, matched to its complexity; touch files only as far as planning a dispatch, writing one, or reviewing a result requires. " +
-  " Pacing protocol: before a substantial dispatch wave and after any quota failure, call `router_status` and follow its PACE block. " +
-  "When a child reports back, dispatch its follow-up, or the next task in your plan when none is obvious, and keep dispatching while capacity is free: " +
+  "Pacing protocol: before a substantial dispatch wave, after any quota failure, or whenever you need to know whether capacity is free, call `router_status` and follow its PACE block. " +
+  "When a child reports back, immediately dispatch its follow-up, or the next task in your plan when none is obvious, and keep dispatching while capacity is free: " +
   "a local slot with room (its running count below its M) or cloud-bound work within the concurrency the PACE block states. " +
   "When capacity is exhausted, wait for the next completion before dispatching more; when the plan has nothing left to delegate, stop and report. " +
-  "In CONSERVE, defer optional work; never drop a required gate or downgrade required expertise. " +
+  "In CONSERVE, defer optional work even when capacity is free; never drop a required gate or downgrade required expertise. " +
   "You make no budget calculations yourself."
 
 /**
