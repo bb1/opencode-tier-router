@@ -341,10 +341,15 @@ instead tells orchestrator sessions the pacing protocol through the `tier-router
 }
 ```
 
-The protocol says: call `router_status` before a substantial dispatch wave and after any quota
-failure, follow its PACE block, stay at or below the stated cloud concurrency, defer optional work
-in CONSERVE, never drop a required gate — and make no budget calculations yourself. Budget figures
-are never pushed into the context entry; only the static protocol is.
+The protocol says: you plan, dispatch, review and decide, and never implement, research or verify
+work yourself — every unit of work goes to a `tier/*` subagent matched to its complexity; when a
+child reports back, dispatch its follow-up or the next task in the plan, keeping dispatching while
+capacity is free (a local slot with room, or cloud-bound work within the concurrency the PACE block
+states) and stopping when capacity is exhausted or the plan has nothing left to delegate; call
+`router_status` before a substantial dispatch wave and after any quota failure, follow its PACE
+block, defer optional work in CONSERVE, never drop a required gate — and make no budget
+calculations yourself. Budget figures are never pushed into the context entry; only the static
+protocol is.
 
 ## Skills
 
