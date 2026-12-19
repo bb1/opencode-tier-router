@@ -169,6 +169,18 @@ test("tiers name choose() destinations; overflow is never recommended", () => {
 
 // ---- text ----
 
+test("CONSERVE defers optional cloud-bound work only; local lanes keep running", () => {
+  const s = snap({
+    openai: cloud({ usedPct: 85, windows: [weekly(85, 6 * DAY)] }),
+    basalt: { kind: "local", state: "ok", hasLogin: true, running: 0, detail: "" },
+  })
+  const text = pacingText(pacingReport(s, baseOpts), s)
+  expect(text).toContain("PACE: CONSERVE")
+  expect(text).toContain("Defer optional cloud-bound work while the CONSERVE pace holds")
+  expect(text).toContain("local lanes keep running")
+  expect(text).not.toContain("Defer optional work while") // the unscoped phrasing read as "stop"
+})
+
 test("pacingText contains the PACE header, one line per provider, and the concurrency line", () => {
   const s = snap({
     "claude-agent": cloud({ state: "exhausted", detail: "quota error 429", windows: [five(40, HOUR)] }),

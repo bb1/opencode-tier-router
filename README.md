@@ -347,8 +347,8 @@ child reports back, dispatch its follow-up or the next task in the plan, keeping
 capacity is free (a local slot with room, or cloud-bound work within the concurrency the PACE block
 states) and stopping when capacity is exhausted or the plan has nothing left to delegate; call
 `router_status` before a substantial dispatch wave and after any quota failure, follow its PACE
-block, defer optional work in CONSERVE, never drop a required gate — and make no budget
-calculations yourself. Budget figures are never pushed into the context entry; only the static
+block, in CONSERVE keep local lanes running and defer only optional cloud-bound work, never drop a
+required gate — and make no budget calculations yourself. Budget figures are never pushed into the context entry; only the static
 protocol is.
 
 ## Skills

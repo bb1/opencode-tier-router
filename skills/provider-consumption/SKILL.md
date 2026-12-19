@@ -52,11 +52,11 @@ arithmetic, you do not.
 
 | Line | Meaning |
 |---|---|
-| `PACE: CONSERVE / NORMAL / BURST` | The strictest stance across providers. CONSERVE: essential work only, one concurrent cloud dispatch. NORMAL: two. BURST: the weekly window's final day — the remainder may be spent before the reset. |
+| `PACE: CONSERVE / NORMAL / BURST` | The strictest stance across providers. CONSERVE: essential cloud work first, one concurrent cloud dispatch; local lanes keep running. NORMAL: two. BURST: the weekly window's final day — the remainder may be spent before the reset. |
 | `provider: weekly X% used (resets …) — mode` | Per-window usage against its target. `recovery unverified` means a quota failure contradicted a healthy reading and no successful work has confirmed recovery yet — do not accelerate. |
 | `provider: blocked / unavailable / unknown — …` | Do not recommend that provider; never accelerate it. |
 | `Cloud-bound work: N concurrent dispatches` | The advisory bound on concurrent cloud subagents. |
-| `Defer optional work …` | Optional reviews can wait; required gates and expertise are never dropped for pacing. |
+| `Defer optional cloud-bound work …` | Optional cloud-bound reviews can wait while local lanes keep running; required gates and expertise are never dropped for pacing. |
 
 Pacing is advisory: it never changes which model a session is served on. Ceilings, slots and
 quota marks still enforce the limits.

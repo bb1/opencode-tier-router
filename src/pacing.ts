@@ -157,7 +157,7 @@ export function pacingText(report: PacingReport, snap: Snapshot): string {
   }
   const n = report.cloudConcurrency
   lines.push(`Cloud-bound work: ${n} concurrent dispatch${n === 1 ? "" : "es"}; essential work first.`)
-  if (header === "CONSERVE") lines.push("Defer optional work while the CONSERVE pace holds.")
+  if (header === "CONSERVE") lines.push("Defer optional cloud-bound work while the CONSERVE pace holds; local lanes keep running.")
   lines.push("Recheck after this wave or any quota failure.")
   return lines.join("\n")
 }

@@ -98,7 +98,7 @@ const ORCHESTRATOR_PROTOCOL =
   "When a child reports back, immediately dispatch its follow-up, or the next task in your plan when none is obvious, and keep dispatching while capacity is free: " +
   "a local slot with room (its running count below its M) or cloud-bound work within the concurrency the PACE block states. " +
   "When capacity is exhausted, wait for the next completion before dispatching more; when the plan has nothing left to delegate, stop and report. " +
-  "In CONSERVE, defer optional work even when capacity is free; never drop a required gate or downgrade required expertise. " +
+  "CONSERVE never means stop: local lanes keep running — dispatch local subagents while their slots have room — and only optional cloud-bound work is deferred. Never drop a required gate or downgrade required expertise. " +
   "You make no budget calculations yourself."
 
 /**

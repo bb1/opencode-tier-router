@@ -57,3 +57,17 @@ The context entry is written when a session is routed, so new orchestrator sessi
 ## What's left to the builder
 
 Exact wording (concise, imperative, the existing protocol's voice) and test assertions.
+
+## Addendum 2026-12-19: CONSERVE keeps local lanes running
+
+Owner clarification after the first live run: the svd orchestrator read the protocol's CONSERVE
+sentence ("In CONSERVE, defer optional work even when capacity is free") as a stop sign and idled
+the local board. CONSERVE never means stop: it means local lanes keep running — the owner's working
+level is 3-4 local subagents on the qwen lanes — and only optional cloud-bound work is deferred.
+
+This amends the stop-condition section ("CONSERVE defers optional work as today"). The protocol
+sentence now reads "CONSERVE never means stop: local lanes keep running — dispatch local subagents
+while their slots have room — and only optional cloud-bound work is deferred", and the PACE block's
+CONSERVE line reads "Defer optional cloud-bound work while the CONSERVE pace holds; local lanes
+keep running." Pacing has always bounded cloud concurrency only, never local slots, so this states
+what the design already permitted.
