@@ -180,17 +180,24 @@ test("TS: contextEntry on a cloud fallback says `the fallback`, not `the local f
     )
 })
 
-// ---- the orchestrator's pacing protocol ----
+// ---- the orchestrator's delegation and pacing protocol ----
 
-test("contextEntry: an orchestrator session carries the pacing protocol", () => {
+test("contextEntry: an orchestrator session carries the delegation and pacing protocol", () => {
   const text = contextEntry({ tier: "orchestrator", model: { providerID: "claude-agent", id: "opus", variant: "high" }, via: "models", agent: "orchestrator" })
+  expect(text).toContain("Delegation protocol")
+  expect(text).toContain("you do not implement, research or verify work yourself")
+  expect(text).toContain("tier/* agent")
+  expect(text).toContain("dispatch its follow-up")
+  expect(text).toContain("stop and report")
   expect(text).toContain("router_status")
   expect(text).toContain("PACE")
   expect(text).toContain("You make no budget calculations yourself.")
 })
 
-test("contextEntry: other sessions carry no pacing protocol", () => {
+test("contextEntry: other sessions carry no delegation or pacing protocol", () => {
   const facts = { tier: "mid", model: { providerID: "basalt", id: "q", variant: "low" }, via: "models" } as const
   expect(contextEntry(facts)).not.toContain("router_status")
+  expect(contextEntry(facts)).not.toContain("Delegation protocol")
   expect(contextEntry({ ...facts, agent: "build" })).not.toContain("router_status")
+  expect(contextEntry({ ...facts, agent: "build" })).not.toContain("Delegation protocol")
 })

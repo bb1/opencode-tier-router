@@ -90,17 +90,22 @@ export const CONTEXT_ENTRY_KEY = "tier-router"
 /** The facts of a route that a primary session's model is told. */
 export type RouteFacts = { tier: string; model: ModelRef; via: "models" | "fallback"; fallbackWhy?: string; overflow?: OverflowSpend; agent?: string }
 
-/** The pacing protocol an orchestrator session is told; static guidance, never budget data. */
+/** The delegation and pacing protocol an orchestrator session is told; static guidance, never budget data. */
 const ORCHESTRATOR_PROTOCOL =
+  " Delegation protocol: you plan, dispatch, review and decide; you do not implement, research or verify work yourself. " +
+  "Every unit of work goes to a subagent on a tier/* agent, matched to its complexity; touch files only as far as planning a dispatch, writing one, or reviewing a result requires. " +
   " Pacing protocol: before a substantial dispatch wave and after any quota failure, call `router_status` and follow its PACE block. " +
-  "Keep concurrent cloud subagents at or below the concurrency it states. In CONSERVE, defer optional work; never drop a required gate or downgrade required expertise. " +
+  "When a child reports back, dispatch its follow-up, or the next task in your plan when none is obvious, and keep dispatching while capacity is free: " +
+  "a local slot with room (its running count below its M) or cloud-bound work within the concurrency the PACE block states. " +
+  "When capacity is exhausted, wait for the next completion before dispatching more; when the plan has nothing left to delegate, stop and report. " +
+  "In CONSERVE, defer optional work; never drop a required gate or downgrade required expertise. " +
   "You make no budget calculations yourself."
 
 /**
  * The text of the `tier-router` context entry: one or two sentences naming the tier and the model
  * serving it; on a fallback ("the local fallback" or, on a cloud one, "the fallback"), why and that
  * answers may be weaker; on paid overflow, today's spend. An `orchestrator` session additionally
- * carries the pacing protocol.
+ * carries the delegation and pacing protocol.
  */
 export function contextEntry(r: RouteFacts): string {
   const head = `This session uses tier "${r.tier}", currently served by`
