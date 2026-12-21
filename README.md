@@ -320,18 +320,21 @@ its first six days and 80%→100% across the final day — with a mode (`normal`
 cloud-dispatch signal: it dispatches up to that total and never reasons about providers, because the
 router places each cloud subagent on the provider with the most headroom.
 
-A provider's slot count is computed from its live consumption against the goals — spend the weekly
-budget fully, keep Claude's weekly 80–100% reserve for the architect, and hold the 5-hour window at
-80% for Claude and the others (openai may spend its full window): headroom to the binding cap buys a
-base, and a provider behind its weekly target as the reset nears gets a catch-up boost toward the
-ceiling. Three rules back it:
+A provider's slot count is **min(weekly landing demand, 5-hour absorption)**, floored at 1 and capped
+at 15 (see `docs/superpowers/specs/2026-12-21-burst-pacing-design.md`). The weekly landing demand is
+the burn that returns the remaining budget to the weekly curve right at the reset (±30m), divided by a
+per-provider factor Q — the weekly-% one busy subagent burns per hour, seeded at 3. The 5-hour room
+term is the absorption **ceiling**: a provider tops out around 7 slots (8 for openai), so a burst can
+never race to 15. Claude's general slots pace to its 80% landing limit (the architect reserve), openai
+to 100%. Three rules back it:
 
 - **5-hour buffer:** a cloud provider at or over its 5-hour cap — 100% for `openai` (its full window:
   the free workhorse and the architect's model), 80% for everyone else including `claude-agent` — is
   blocked for every tier until the window's last 15 minutes, when the remainder may be spent (it
   expires at reset).
-- **Weekly final-burst release:** inside the last 3 hours of the weekly window the catch-up boost
-  targets 100%, giving a behind-schedule provider its maximum slots to spend before the reset.
+- **Landing, not bursting:** the weekly budget is paced to run out right around the weekly reset; on
+  the final day the conserve band tapers to 0 at the reset, so a provider lands at the limit on time
+  instead of running out hours early or leaving the budget unspent.
 - **Unverified recovery:** after a quota failure that contradicts a healthy reading, advice stays
   conservative ("recovery unverified") until real work succeeds on that provider. A credit-gated
   model's (fable) credit exhaustion is isolated to that model — it never marks the provider, so
