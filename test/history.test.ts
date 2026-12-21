@@ -611,3 +611,104 @@ test("routed model refs never appear outside busy.model", () => {
   expect(busyRows.find((r) => r.id === "iv_c3")!.model).toBeNull()
   h.close()
 })
+
+// ---- revision 4: the additive v1 migration (busy.model without a version bump) ----
+
+/** A populated pre-model v1 file: the old busy DDL, schema_version 1, one legacy interval + reading. */
+const legacyV1Path = (): string => {
+  const d = mkdtempSync(join(tmpdir(), "tier-router-history-"))
+  dirs.push(d)
+  const p = join(d, "consumption.sqlite")
+  const db = new Database(p)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS readings(read_at_ms INTEGER NOT NULL, ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NULL, used_pct REAL, resets_at_ms INTEGER, state TEXT NOT NULL, plan_key TEXT);
+    CREATE INDEX IF NOT EXISTS readings_pw ON readings(provider, window, read_at_ms);
+    CREATE TABLE IF NOT EXISTS busy(id TEXT PRIMARY KEY, session_id TEXT, instance TEXT NOT NULL, provider TEXT NOT NULL, role TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER, end_reason TEXT);
+    CREATE INDEX IF NOT EXISTS busy_ps ON busy(provider, start_ms);
+    CREATE INDEX IF NOT EXISTS busy_sid ON busy(session_id);
+    CREATE TABLE IF NOT EXISTS events(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, kind TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS events_pt ON events(provider, ts_ms);
+    CREATE TABLE IF NOT EXISTS calibrations(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NULL, pct_per_subagent_h REAL NOT NULL, basis_h REAL NOT NULL, background_pct_h REAL NOT NULL, source TEXT NOT NULL);
+    INSERT INTO meta(key, value) VALUES('schema_version', '1');
+    INSERT INTO busy(id, session_id, instance, provider, role, start_ms, end_ms, end_reason) VALUES('iv_legacy', 'ses_legacy1', 'legacyinst', 'openai', 'subagent', ${T0 - HOUR}, ${T0 - HOUR / 2}, 'idle');
+    INSERT INTO readings(read_at_ms, ts_ms, provider, window, used_pct, resets_at_ms, state, plan_key) VALUES(${T0}, ${T0}, 'openai', 'weekly', 42, ${T0 + DAY}, 'ok', 'plus');
+  `)
+  db.close()
+  return p
+}
+
+const modelOf = (p: string, id: string): unknown => {
+  const db = new Database(p, { readonly: true })
+  // SELECT *: an un-migrated file has no model column at all, and a missing row must read undefined too.
+  const row = db.query("SELECT * FROM busy WHERE id=?").get(id) as Record<string, unknown> | null
+  db.close()
+  return row === null ? undefined : row.model
+}
+
+test("migrates a populated pre-model v1 file on first open, keeping existing rows", () => {
+  const p = legacyV1Path()
+  const h = mk(p)
+  h.onBusy({ kind: "open", id: "iv_new", sessionID: "ses_new1", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: "gpt-6.3-astra", variant: "medium" } })
+  h.flushSync()
+  const rows = rowsOf(p, "busy")
+  expect(rows).toHaveLength(2)
+  const legacy = rows.find((r) => r.id === "iv_legacy")!
+  expect(legacy.model).toBeNull() // the existing row is kept, its model NULL
+  expect(legacy.end_reason).toBe("idle")
+  expect(rows.find((r) => r.id === "iv_new")!.model).toBe("openai/gpt-6.3-astra#medium")
+  expect(rowsOf(p, "readings")).toHaveLength(1) // the pre-existing reading survives
+  h.close()
+})
+
+test("repeated opens are idempotent", () => {
+  const p = legacyV1Path()
+  const h = mk(p)
+  h.onBusy({ kind: "open", id: "iv_a", sessionID: "ses_a", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: "gpt-5" } })
+  h.flushSync()
+  h.close()
+  const h2 = mk(p)
+  h2.onBusy({ kind: "open", id: "iv_b", sessionID: "ses_b", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: "gpt-6" } })
+  h2.flushSync()
+  const rows = rowsOf(p, "busy")
+  expect(rows).toHaveLength(3) // the legacy fixture row + iv_a + iv_b
+  expect(rows.find((r) => r.id === "iv_a")!.model).toBe("openai/gpt-5")
+  expect(rows.find((r) => r.id === "iv_b")!.model).toBe("openai/gpt-6")
+  h2.close()
+})
+
+test("old-style inserts without the model column still work after migration", () => {
+  const p = legacyV1Path()
+  const h = mk(p)
+  h.onBusy({ kind: "open", id: "iv_m", sessionID: "ses_m", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: "gpt-5" } })
+  h.flushSync() // the migration ran
+  const db = new Database(p)
+  db.query("INSERT INTO busy(id, session_id, instance, provider, role, start_ms, end_ms, end_reason) VALUES('iv_oldstyle', 'ses_old', 'oldstyle', 'openai', 'subagent', ?, NULL, NULL)")
+    .run(nowMs - 1000)
+  db.close()
+  const rows = rowsOf(p, "busy")
+  expect(rows).toHaveLength(3) // the legacy fixture row + iv_m + iv_oldstyle
+  expect(rows.find((r) => r.id === "iv_oldstyle")!.model).toBeNull()
+  h.close()
+})
+
+test("a transient lock during migration retries, not fails", () => {
+  const p = legacyV1Path()
+  const logs: string[] = []
+  const h = mk(p, { logs })
+  const blocker = new Database(p)
+  blocker.exec("BEGIN IMMEDIATE")
+  try {
+    h.onBusy({ kind: "open", id: "iv_lock", sessionID: "ses_lock", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: "gpt-5" } })
+    h.flushSync() // the open hits the lock: nothing written, the queue survives
+    expect(modelOf(p, "iv_lock")).toBeUndefined()
+    expect(logs.some((l) => l.includes("consumption history disabled"))).toBe(false)
+    blocker.exec("ROLLBACK")
+    h.flushSync() // the retry: the migration completes and the row lands
+    expect(modelOf(p, "iv_lock")).toBe("openai/gpt-5")
+  } finally {
+    try { blocker.exec("ROLLBACK") } catch { /* already rolled back in the try block */ }
+    blocker.close()
+    h.close()
+  }
+})

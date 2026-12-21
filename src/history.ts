@@ -142,6 +142,24 @@ export function createHistory(deps: {
     if (pruned > 0) log(`${LOG} consumption history: pruned ${pruned} rows older than ${RETENTION_DAYS} days`)
   }
 
+  /** Additive v1 migration (revision 4): a busy table without the model column gains it here,
+   *  under a write lock, before the handle is published. No schema_version bump — a bump would
+   *  disable older recorders; the column is nullable and every write lists columns explicitly. */
+  const ensureModelColumn = (d: Database): void => {
+    const has = d.query("SELECT name FROM pragma_table_info('busy') WHERE name='model'").get() != null
+    if (has) return
+    d.exec("BEGIN IMMEDIATE")
+    try {
+      // Recheck UNDER the write lock: a racing instance may have migrated between check and lock.
+      const still = d.query("SELECT name FROM pragma_table_info('busy') WHERE name='model'").get() == null
+      if (still) d.exec("ALTER TABLE busy ADD COLUMN model TEXT")
+      d.exec("COMMIT")
+    } catch (err) {
+      try { d.exec("ROLLBACK") } catch { /* a failed BEGIN needs no rollback */ }
+      throw err // open()'s catch classifies: BUSY → "retry" (queue intact), anything else → "failed"
+    }
+  }
+
   /**
    * Open (or reuse) the database. "retry" means a transient lock another writer holds: the queue
    * stays intact and a deferred retry is scheduled — a busy startup must NOT disable the recorder
@@ -176,6 +194,7 @@ export function createHistory(deps: {
       }
       d.exec(SCHEMA)
       d.query("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '1')").run()
+      ensureModelColumn(d) // revision 4: additive v1 migration, before the handle is published
       db = d
       d = null
       try { chmodSync(path, 0o600) } catch { /* best effort */ }
