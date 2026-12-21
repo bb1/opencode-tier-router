@@ -388,7 +388,8 @@ On the real instance, after a few subagent-hours:
    # a) routed models live in busy.model only, and match the allowlist shape
    sqlite3 "$DB" "SELECT count(*) FROM busy WHERE model IS NOT NULL AND (model NOT GLOB '*/*' OR model LIKE 'tier/%' OR model LIKE '%@%' OR model LIKE '%http%' OR model LIKE 'sk-%' OR length(model) > 160);"
    # b) no model-shaped or free text in the other tables and the other busy columns
-   sqlite3 "$DB" "SELECT count(*) FROM calibrations WHERE window NOT IN ('weekly','5-hour');"
+   sqlite3 "$DB" "SELECT count(*) FROM calibrations WHERE window NOT IN ('weekly','5-hour','fiveHour');"   # 0 — 'fiveHour' is the legacy spelling v0.10.0 wrote; historical rows keep it
+   sqlite3 "$DB" "SELECT count(*) FROM calibrations WHERE window = 'fiveHour';"   # informational: rows written before revision 4; new calibrations log as '5-hour'
    sqlite3 "$DB" "SELECT count(*) FROM events WHERE kind NOT IN ('mark_set','mark_expired','mark_cleared','quota_error','contradiction_set','recovery_verified');"
    sqlite3 "$DB" "SELECT count(*) FROM readings WHERE window NOT IN ('weekly','5-hour','session','overall') AND window NOT GLOB '* cap';"
    sqlite3 "$DB" "SELECT count(*) FROM busy WHERE end_reason IS NOT NULL AND end_reason NOT IN ('idle','failed','moved','expired','unload','cloud_off');"

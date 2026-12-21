@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync, statSync, existsSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
@@ -711,4 +711,141 @@ test("a transient lock during migration retries, not fails", () => {
     blocker.close()
     h.close()
   }
+})
+
+// ---- review fix pass (qa-deep, revision-4 release): Importants 1–6 + re-graded window names ----
+
+test("an existing parent directory keeps its permissions; only recorder-created ones become private", () => {
+  const d = mkdtempSync(join(tmpdir(), "tier-router-history-"))
+  dirs.push(d)
+  const parent = join(d, "owned-by-someone-else")
+  mkdirSync(parent)
+  chmodSync(parent, 0o750)
+  const p = join(parent, "h.sqlite")
+  const h = mk(p)
+  h.onReading("openai", cloudState({ usedPct: 10, windows: [weeklyWin(10)] }), nowMs)
+  h.flushSync()
+  expect(statSync(parent).mode & 0o777).toBe(0o750) // preserved — not the recorder's directory to tighten
+  expect(statSync(p).mode & 0o777).toBe(0o600)
+  h.close()
+  const d2 = mkdtempSync(join(tmpdir(), "tier-router-history-"))
+  dirs.push(d2)
+  const fresh = join(d2, "recorder-owned")
+  const h2 = mk(join(fresh, "h.sqlite"))
+  h2.onReading("openai", cloudState({ usedPct: 10, windows: [weeklyWin(10)] }), nowMs)
+  h2.flushSync()
+  expect(statSync(fresh).mode & 0o777).toBe(0o700) // a directory the recorder creates is still private
+  h2.close()
+})
+
+test("a null or hostile model ref stores NULL without throwing", () => {
+  const p = tmpPath()
+  const logs: string[] = []
+  const h = mk(p, { logs })
+  let reads = 0
+  const flipRef = { providerID: "openai", variant: "low", get id() { reads++; return reads === 1 ? "gpt-ok" : "sk-fake" } } as unknown as ModelRef
+  h.onBusy({ kind: "open", id: "iv_null", sessionID: "ses_null", providerID: "openai", role: "subagent", atMs: nowMs, model: null as unknown as ModelRef })
+  h.onBusy({ kind: "open", id: "iv_throw", sessionID: "ses_throw", providerID: "openai", role: "subagent", atMs: nowMs, model: { get providerID() { throw new Error("hostile getter") }, id: "x" } as unknown as ModelRef })
+  h.onBusy({ kind: "open", id: "iv_flip", sessionID: "ses_flip", providerID: "openai", role: "subagent", atMs: nowMs, model: flipRef })
+  h.flushSync()
+  const rows = rowsOf(p, "busy")
+  expect(rows).toHaveLength(3)
+  expect(rows.find((r) => r.id === "iv_null")!.model).toBeNull()
+  expect(rows.find((r) => r.id === "iv_throw")!.model).toBeNull()
+  expect(rows.find((r) => r.id === "iv_flip")!.model).toBe("openai/gpt-ok#low") // what was validated is what is stored
+  expect(logs.join("\n")).not.toContain("sk-fake")
+  h.close()
+})
+
+test("the [1m] suffix cannot smuggle a reserved or session-shaped component past the exclusions", () => {
+  const p = tmpPath()
+  const h = mk(p)
+  const cases: Array<[ModelRef, string]> = [
+    [{ providerID: "openai", id: "ses_probe123[1m]" }, "openai"],
+    [{ providerID: "openai", id: "tier[1m]" }, "openai"],
+    [{ providerID: "openrouter", id: "x/ses_probe123[1m]" }, "openrouter"],
+    [{ providerID: "openrouter", id: "x/tier[1m]" }, "openrouter"],
+    [{ providerID: "claude-agent", id: "sk-probe[1m]" }, "claude-agent"],
+  ]
+  cases.forEach(([model, providerID], i) => {
+    h.onBusy({ kind: "open", id: `iv_1m${i}`, sessionID: `ses_1m${i}`, providerID, role: "subagent", atMs: nowMs, model })
+  })
+  // the legitimate [1m] ref still stores
+  h.onBusy({ kind: "open", id: "iv_1m_ok", sessionID: "ses_1m_ok", providerID: "claude-agent", role: "subagent", atMs: nowMs, model: { providerID: "claude-agent", id: "claude-fable-5-2[1m]", variant: "medium" } })
+  h.flushSync()
+  const rows = rowsOf(p, "busy")
+  expect(rows).toHaveLength(6)
+  for (let i = 0; i < cases.length; i++) expect(rows.find((r) => r.id === `iv_1m${i}`)!.model).toBeNull()
+  expect(rows.find((r) => r.id === "iv_1m_ok")!.model).toBe("claude-agent/claude-fable-5-2[1m]#medium")
+  h.close()
+})
+
+test("scoped window keys and plan keys reject session- and credential-shaped values", () => {
+  const p = tmpPath()
+  const h = mk(p)
+  const st = cloudState({
+    usedPct: 40,
+    planKey: "ses_probe123", // session-shaped plan key → NULL
+    windows: [
+      { name: "ses_probe123 cap", usedPct: 10 }, // scoped key smuggles a session id → dropped
+      { name: "sk-test cap", usedPct: 10 },      // credential-shaped scoped key → dropped
+      { name: "fable cap", usedPct: 6 },         // the legitimate scoped name survives
+    ],
+  })
+  h.onReading("claude-agent", st, nowMs)
+  h.flushSync()
+  const rows = rowsOf(p, "readings")
+  const windows = rows.map((r) => String(r.window))
+  expect(windows).toContain("fable cap")
+  expect(windows).not.toContain("ses_probe123 cap")
+  expect(windows).not.toContain("sk-test cap")
+  expect(rows.length).toBeGreaterThan(0)
+  expect(rows.every((r) => r.plan_key === null)).toBe(true)
+  h.close()
+})
+
+test("openai's source-generated window names survive the allowlist", () => {
+  const p = tmpPath()
+  const h = mk(p)
+  const st = cloudState({ usedPct: 30, windows: [{ name: "primary", usedPct: 30 }, { name: "secondary", usedPct: 20 }, { name: "24-hour", usedPct: 15 }, { name: "168-hour", usedPct: 10 }] })
+  h.onReading("openai", st, nowMs)
+  h.flushSync()
+  const windows = rowsOf(p, "readings").map((r) => String(r.window))
+  expect(windows).toContain("primary")
+  expect(windows).toContain("secondary")
+  expect(windows).toContain("24-hour")
+  expect(windows).toContain("168-hour")
+  expect(windows).toContain("overall")
+  h.close()
+})
+
+test("a cloud_off close-out open skips retention pruning; the next cloud-on flush runs it", () => {
+  const p = legacyV1Path()
+  { // expired rows: older than the 90-day retention
+    const db = new Database(p)
+    const old = T0 - 100 * DAY
+    db.query("INSERT INTO busy(id, session_id, instance, provider, role, start_ms, end_ms, end_reason) VALUES('iv_expired', NULL, 'expired', 'openai', 'subagent', ?, ?, 'idle')").run(old, old + 1000)
+    db.query("INSERT INTO readings(read_at_ms, ts_ms, provider, window, used_pct, resets_at_ms, state, plan_key) VALUES(?,?,?,?,?,?,?,?)").run(old, old, "openai", "weekly", 50, old + DAY, "ok", null)
+    db.close()
+  }
+  let cloud = true
+  const logs: string[] = []
+  const h = createHistory({ path: p, cloudOn: () => cloud, now: clock, instanceId: "closeout", maxRunningMs: 2 * HOUR, seeds: { weekly: 3, fiveHour: 8 }, log: (l) => logs.push(l) })
+  h.onBusy({ kind: "open", id: "iv_q", sessionID: "ses_q", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: "gpt-5" } })
+  cloud = false // flipped before any flush
+  h.onBusy({ kind: "close", id: "iv_q", atMs: nowMs + 1000, reason: "cloud_off" })
+  h.flushSync() // the close-out opens the DB: schema + migration (needed for the write), NO pruning
+  const rows = rowsOf(p, "busy")
+  expect(rows.find((r) => r.id === "iv_q")!.end_reason).toBe("cloud_off")
+  expect(rows.find((r) => r.id === "iv_q")!.model).toBe("openai/gpt-5")
+  expect(rows.find((r) => r.id === "iv_expired")).toBeDefined() // pruning deferred, not run
+  const check = new Database(p, { readonly: true })
+  expect(check.query("SELECT name FROM pragma_table_info('busy') WHERE name='model'").get()).toBeDefined() // migration ran (ledgered ruling: needed for the write)
+  check.close()
+  cloud = true
+  h.flushSync() // cloud back on: the deferred prune runs
+  const rows2 = rowsOf(p, "busy")
+  expect(rows2.find((r) => r.id === "iv_expired")).toBeUndefined()
+  expect(rows2.find((r) => r.id === "iv_q")).toBeDefined()
+  h.close()
 })

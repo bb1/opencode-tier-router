@@ -199,9 +199,9 @@ The `calibrations` table is a write-only log of what the router used and when. I
 meta(key TEXT PRIMARY KEY, value TEXT)                                   -- schema_version = 1
 
 readings(read_at_ms INTEGER NOT NULL, ts_ms INTEGER NOT NULL,             -- observation time; write time
-         provider TEXT NOT NULL, window TEXT NOT NULL,                    -- "5-hour" | "weekly" | "<key> cap" | other limit kind | "overall"
+         provider TEXT NOT NULL, window TEXT NOT NULL,                    -- allowlisted names only: "5-hour" | "weekly" | "session" | "primary" | "secondary" | "<n>-hour" | "<key> cap" (key not session-/credential-shaped) | "overall"; other claude limits[] kinds are dropped (revision 4)
          used_pct REAL, resets_at_ms INTEGER, state TEXT NOT NULL,        -- state ∈ ok|exhausted|unknown
-         plan_key TEXT)                                                   -- allowlisted ^[a-z0-9_.-]{1,40}$ else NULL
+         plan_key TEXT)                                                   -- allowlisted ^[a-z0-9_.-]{1,40}$, not session-/credential-shaped, else NULL
   INDEX readings_pw (provider, window, read_at_ms)
 
 busy(id TEXT PRIMARY KEY,                                                 -- random 16-hex interval id (a session has several intervals)

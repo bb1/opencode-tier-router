@@ -31,11 +31,21 @@ export const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9]{1,64}$/
 export const PLAN_KEY_PATTERN = /^[a-z0-9_.-]{1,40}$/
 
 /** Window names allowed in `readings.window`: the canonical kinds a source may emit ("session" is
- *  a real claude limits[] kind) plus the scoped "<scope-key> cap" names the claude source derives.
- *  Everything else is response-provided free text and never persists (DB-layer review, 2026-12-21).
- *  A new canonical kind is a one-line addition here — nothing else keys on the name. */
-const CANONICAL_WINDOWS = new Set(["weekly", "5-hour", "session", "overall"])
+ *  a real claude limits[] kind; "primary"/"secondary" are openai's fallback names), openai's
+ *  computed "<n>-hour" names, and the scoped "<scope-key> cap" names the claude source derives —
+ *  but a scoped key that is session- or credential-shaped never persists (review fix pass).
+ *  Everything else is response-provided free text and never persists (DB-layer review, 2026-12-21). */
+const CANONICAL_WINDOWS = new Set(["weekly", "5-hour", "session", "overall", "primary", "secondary"])
 const SCOPED_WINDOW_PATTERN = /^[a-z0-9][a-z0-9_.-]{0,38} cap$/
+const WINDOW_DURATION_PATTERN = /^[0-9]{1,3}-hour$/
+const acceptableWindow = (name: string): boolean => {
+  if (CANONICAL_WINDOWS.has(name) || WINDOW_DURATION_PATTERN.test(name)) return true
+  if (!SCOPED_WINDOW_PATTERN.test(name)) return false
+  const slug = name.slice(0, -" cap".length)
+  return !SESSION_ID_PATTERN.test(slug) && !slug.startsWith("sk-")
+}
+const acceptablePlanKey = (key: string): boolean =>
+  PLAN_KEY_PATTERN.test(key) && !SESSION_ID_PATTERN.test(key) && !key.startsWith("sk-")
 
 /** Routed-model allowlist (revision 4): `busy.model` only, at interval open. The id pattern with
  *  the [1m] suffix; the two-segment form only for openrouter; a `tier` segment rejected anywhere;
@@ -47,23 +57,39 @@ const MODEL_VARIANT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/
 const MODEL_MAX_LEN = 160
 const MODEL_CREDENTIAL_PATTERN = /^sk-/
 
-/** The formatModel string for a routed model at interval open, or null when it fails the allowlist. */
+/** The formatModel string for a routed model at interval open, or null when it fails the allowlist.
+ *  Each component is snapshotted once inside a non-throwing boundary, and formatting uses a freshly
+ *  built ref of those primitives: a hostile or accessor-backed ref can neither throw out of the
+ *  hook nor change value between validation and persistence (review fix pass). */
 const busyModel = (model: ModelRef | undefined, providerID: string): string | null => {
-  if (model === undefined) return null
-  if (typeof model.providerID !== "string" || typeof model.id !== "string") return null
-  if (model.variant !== undefined && typeof model.variant !== "string") return null
-  if (model.providerID !== providerID) return null // the interval's provider passed the isCloud gate; equality carries it to the model
-  const segments = model.id.split("/")
-  const idOk = segments.length === 1
-    ? MODEL_ID_PATTERN.test(model.id)
-    : segments.length === 2 && providerID === "openrouter" && MODEL_SEGMENTED_ID_PATTERN.test(model.id)
-  if (!idOk || segments.some((seg) => seg === "tier")) return null
-  if (model.variant !== undefined && !MODEL_VARIANT_PATTERN.test(model.variant)) return null
-  const components = model.variant === undefined ? segments : [...segments, model.variant]
-  for (const comp of components) {
-    if (SESSION_ID_PATTERN.test(comp) || MODEL_CREDENTIAL_PATTERN.test(comp)) return null
+  if (model === undefined || model === null || typeof model !== "object") return null
+  let provider: string
+  let id: string
+  let variant: string | undefined
+  try {
+    provider = model.providerID
+    id = model.id
+    variant = model.variant
+  } catch {
+    return null
   }
-  const formatted = formatModel(model)
+  if (typeof provider !== "string" || typeof id !== "string") return null
+  if (variant !== undefined && typeof variant !== "string") return null
+  if (provider !== providerID) return null // the interval's provider passed the isCloud gate; equality carries it to the model
+  // The [1m] suffix is checked through as well as stripped: a reserved or session-shaped component
+  // must not smuggle past the exclusions by carrying it (review fix pass).
+  const base = (seg: string): string => (seg.endsWith("[1m]") ? seg.slice(0, -4) : seg)
+  const segments = id.split("/")
+  const idOk = segments.length === 1
+    ? MODEL_ID_PATTERN.test(id)
+    : segments.length === 2 && providerID === "openrouter" && MODEL_SEGMENTED_ID_PATTERN.test(id)
+  if (!idOk || segments.some((seg) => seg === "tier" || base(seg) === "tier")) return null
+  if (variant !== undefined && !MODEL_VARIANT_PATTERN.test(variant)) return null
+  const components = variant === undefined ? segments : [...segments, variant]
+  for (const comp of components) {
+    if (SESSION_ID_PATTERN.test(comp) || SESSION_ID_PATTERN.test(base(comp)) || MODEL_CREDENTIAL_PATTERN.test(comp) || MODEL_CREDENTIAL_PATTERN.test(base(comp))) return null
+  }
+  const formatted = formatModel({ providerID: provider, id, ...(variant === undefined ? {} : { variant }) })
   return formatted.length <= MODEL_MAX_LEN ? formatted : null
 }
 
@@ -123,6 +149,7 @@ export function createHistory(deps: {
   let scheduled = false
   let retryScheduled = false
   let openRetryScheduled = false
+  let prunePending = false // a close-out open skipped retention; the next cloud-on flush runs it
   let cache: Calibration | undefined
   let lastRecompute: number | undefined
 
@@ -166,14 +193,20 @@ export function createHistory(deps: {
    * for the generation (DB-layer review, 2026-12-21). "failed" means permanent (schema newer than
    * this build, unwritable path): the generation goes no-op and the seeds stay in charge.
    */
-  const open = (): "opened" | "retry" | "failed" => {
+  const open = (maintenance = true): "opened" | "retry" | "failed" => {
     if (db !== null) return "opened"
     if (openFailed) return "failed"
     let d: Database | null = null
     try {
       const dir = dirname(path)
+      const existed = existsSync(dir)
       mkdirSync(dir, { recursive: true, mode: 0o700 })
-      try { chmodSync(dir, 0o700) } catch { /* best effort: a pre-existing dir may resist */ }
+      // Only a directory the recorder itself creates is tightened: chmod-ing a pre-existing parent
+      // (a custom historyPath's parent, or "." for a relative path) would be a persistent side
+      // effect on a directory this recorder does not own (review fix pass).
+      if (!existed) {
+        try { chmodSync(dir, 0o700) } catch { /* best effort */ }
+      }
       // Create the file 0600 BEFORE SQLite opens it, so the restrictive mode never depends on the
       // process umask (DB-layer review, 2026-12-21); the -wal/-shm siblings inherit it.
       if (!existsSync(path)) {
@@ -201,10 +234,17 @@ export function createHistory(deps: {
       for (const suffix of ["-wal", "-shm"]) {
         try { chmodSync(path + suffix, 0o600) } catch { /* may not exist yet */ }
       }
-      try {
-        prune(db) // best effort: a pruning failure must not disable recording
-      } catch (err) {
-        log(`${LOG} consumption history: retention pruning failed: ${errText(err)}`)
+      if (maintenance) {
+        try {
+          prune(db) // best effort: a pruning failure must not disable recording
+        } catch (err) {
+          log(`${LOG} consumption history: retention pruning failed: ${errText(err)}`)
+        }
+      } else {
+        // The cloud_off close-out writes only its own rows: retention waits for the next cloud-on
+        // flush (review fix pass). Schema creation and the model migration are NOT deferred — they
+        // are needed for the close-out write itself (ledgered ruling).
+        prunePending = true
       }
       return "opened"
     } catch (err) {
@@ -344,7 +384,7 @@ export function createHistory(deps: {
         }
         if (db === null && !batch.some((q) => q.kind === "busyOpen")) return // nothing to close, nothing to pair: the queue waits for cloud to return
         if (db === null) {
-          const opened = open() // the close-out exception may open the DB to persist its rows
+          const opened = open(false) // the close-out exception may open the DB to persist its rows — without unrelated maintenance
           if (opened === "failed") {
             queue.length = 0 // the no-op recorder: nothing can ever be written this generation
             return
@@ -355,6 +395,14 @@ export function createHistory(deps: {
         queue.push(...rest)
         writeAll(batch)
         return
+      }
+      if (prunePending && db !== null) {
+        prunePending = false
+        try {
+          prune(db)
+        } catch (err) {
+          log(`${LOG} consumption history: retention pruning failed: ${errText(err)}`)
+        }
       }
       if (queue.length === 0) return
       const opened = open()
@@ -402,14 +450,14 @@ export function createHistory(deps: {
   const onReading = (providerID: string, st: Omit<ProviderState, "running">, readAtMs: number): void => {
     if (closed || !cloudOn() || !isCloud(providerID)) return
     const at = now()
-    const planKey = st.planKey !== undefined && PLAN_KEY_PATTERN.test(st.planKey) ? st.planKey : null
+    const planKey = st.planKey !== undefined && acceptablePlanKey(st.planKey) ? st.planKey : null
     const state = st.state
     const candidates: Array<{ window: string; usedPct: number; resetsAtMs: number | null }> = []
     for (const w of st.windows ?? []) {
       if (!Number.isFinite(w.usedPct)) continue
-      // Window names are response-provided: only the allowlisted kinds and scoped "<key> cap"
-      // names persist — arbitrary response text (URLs, ids) never reaches the table.
-      if (!CANONICAL_WINDOWS.has(w.name) && !SCOPED_WINDOW_PATTERN.test(w.name)) continue
+      // Window names are response-provided: only the allowlisted kinds, openai's source-generated
+      // names and scoped "<key> cap" names (key not session-/credential-shaped) persist.
+      if (!acceptableWindow(w.name)) continue
       candidates.push({ window: w.name, usedPct: w.usedPct, resetsAtMs: w.resetsAt ?? null })
     }
     if (st.usedPct !== undefined && Number.isFinite(st.usedPct)) candidates.push({ window: "overall", usedPct: st.usedPct, resetsAtMs: st.resetsAt ?? null })
