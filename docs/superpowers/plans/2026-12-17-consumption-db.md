@@ -1,5 +1,7 @@
 # Consumption History DB Implementation Plan (rev. 1 — after architect review 2026-12-17)
 
+> **SUPERSEDED 2026-12-21. Do not execute.** The DB is redesigned as the slot-calibration store in `docs/superpowers/specs/2026-12-21-capacity-scaling-design.md` Part 1. Its tasks are merged into that spec's "Next steps for the implementing agent": Task 1 → step 2, Task 2 → step 3, Task 3 → step 7, Task 4 → step 8. Kept as a build-order reference only.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Record every provider reading and router lifecycle event into a local SQLite file, so consumption can be analysed over time and the "why did the budget run dry" question becomes answerable.

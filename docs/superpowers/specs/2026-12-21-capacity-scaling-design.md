@@ -1,177 +1,314 @@
-# Capacity scaling from measured burn: design
+# Capacity scaling from measured burn, with the consumption DB as the calibration store: design
 
-Status: architect design, 2026-12-21. Awaiting owner sign-off before building. Revisits the slot model of `2026-12-21-burst-pacing-design.md` Part A, which is built and live (`ca52ffe`, docs `b62bf94`), and folds in its Part B items B1–B5.
+**Status.** Architect design, 2026-12-21, revision 2 (integrated). It waits for owner sign-off as one unit; nothing is built before that.
+
+- Revision 1 measured burn with an in-process estimator and a `burn-state.json` sidecar.
+- The owner then answered O5: **"B. Redesign the old DB spec to serve our slot calibration needs."**
+- This revision makes the consumption DB the single store for calibration data and the source of Q and Q5. It **folds in and supersedes** `2026-12-17-consumption-db-design.md` and its unexecuted plan.
 
 **Supersedes, once built:**
-- Part A §A2–§A3: the weekly *landing demand* as the slot count.
-- The fixed `ROOM_PER_SLOT` absorption.
-- The seeded-only Q.
+- From `2026-12-21-burst-pacing-design.md` Part A (built at `ca52ffe`):
+  - §A2–§A3: the weekly landing *demand* used as the slot count;
+  - `ROOM_PER_SLOT`;
+  - `WEEKLY_HORIZON_H`;
+  - the seeded-only Q.
+- The whole of `2026-12-17-consumption-db-design.md`, and the plan `2026-12-17-consumption-db.md`.
 
 **Keeps:**
-- §A4: Claude's landing limit of 80.
-- §A5: the final-day conserve band tapering to 0 at the reset. This becomes *more* central, because it is now the line the allowance aims at.
-- §A6: the guards (overflow → 0, contradiction → 1, expired weekly reading → 1).
-- The floor of 1, the cap of 15, `cloudSlotsTotal`, and the PACE text format.
+- Part A §A4 (Claude L = 80), §A5 (the final-day band taper, the line the allowance aims at) and §A6 (the guards).
+- The floor of 1, the cap of 15, `cloudSlotsTotal`, the PACE text format.
+- `choose()` as the only routing authority.
 
-## Owner direction (verbatim, confirmed "Y")
+## Owner direction (verbatim)
 
-> "Bigger subscription → more parallel cloud slots, adapting from measured burn."
+- "Bigger subscription → more parallel cloud slots, adapting from measured burn." (confirmed "Y")
+- "B. Redesign the old DB spec to serve our slot calibration needs." (O5)
+- Still standing: "Don't burst more than the window can cover. At least not to an extreme." and "Try to exhaust the limit just on time or +-30m" (both windows).
+- From 2026-12-17: "Let's include everything."
 
-After a Claude or ChatGPT upgrade, slots must rise on their own: no code change, no manual re-tuning. Still standing: "Don't burst more than the window can cover. At least not to an extreme." and "Try to exhaust the limit just on time or +-30m" (both windows).
+## Why one spec, not two
+
+The consumption DB's purpose changes from "an audit trail that might feed pacing later" to "the calibration store pacing depends on". Its schema, the estimator that reads it and the slot model that consumes the estimate are one design, and they must be signed off and built together.
+
+Keeping two specs would split one source of truth across two documents that can drift. So the 2026-12-17 spec is superseded and folded in here as Part 1. Its owner-agreed substance carries over unchanged where it still applies:
+- local SQLite under `~/.local/share/opencode-tier-router/`, via `bun:sqlite`;
+- readings recorded with `read_at_ms`;
+- events from real transitions;
+- allowlisted fields only, mode 0600;
+- inert while cloud is off;
+- failures never affect routing;
+- 90-day retention;
+- the reader script.
+
+That spec stays in the repository as history, under a superseded banner.
 
 ## Findings that shape this design
 
-1. **The consumption DB was never built.** There is no `~/.local/share/opencode-tier-router/consumption.sqlite`, no `src/history.ts`, and no reader script. `2026-12-17-consumption-db.md` has every box unchecked. No usage history exists, so nothing can be calibrated after the fact. Part A's "Calibrating Q" and its production acceptance check both reference this missing DB.
-2. **The router already observes both halves of the measurement, live.**
-   - The board sees every usage reading per window. It refreshes on every routed prompt and every `router_status` call, with a 3-minute TTL.
-   - The board counts every routed session per provider, cloud included: `started` on the routed prompt, `finished` on idle (`router.ts:210/261`). The router knows whether a session is a subagent (`session.parentID`).
-   - This *is* the OpenCode session signal the owner meant. It is observed exactly, at the source, without reading OpenCode's internal `opencode.db` schema.
-3. **The providers expose plan identity and resolution.**
-   - ChatGPT's usage body carries `plan_type` (`"plus"`).
-   - Claude's usage body carries `utilization_precise` / `percent_precise` (one decimal; the parser reads the integer field today).
-   - Claude Code's credentials file *may* carry `subscriptionType` / `rateLimitTier` (to be verified).
-   - Claude also reports a per-surface weekly breakdown (`seven_day_breakdown`: Claude Code vs chat).
-4. **Why Part A does not scale with the plan.** Its slot count is the landing *demand*. Mid-week that is the ramp slope (0.56%/h) ÷ Q, which is 1 for any Q ≥ 0.56. Its absorption cap, `ROOM_PER_SLOT = 13`, is a constant. A 3× plan changes neither number.
+1. **The consumption DB was never built.** No usage history exists, so nothing can be calibrated after the fact. Calibration starts when this ships.
+2. **The router already observes both inputs.**
+   - The board sees every usage reading per window.
+   - The board counts every routed session per provider, cloud included: `started` at `router.ts:210`, `finished` at `router.ts:227/261`, and expiry after `maxRunningMinutes`.
+   - The router knows whether a session is a subagent (`session.parentID`).
+3. **More than one OpenCode instance can share one account.** Each plugin generation (or another OpenCode instance on this machine) has its own board and sees only its own sessions, while the usage % moves with all of them.
+   - In-memory calibration per instance would credit one instance's busy time with everyone's burn, which biases Q upward.
+   - A shared DB holding every instance's busy intervals is correct across instances by construction.
+4. **Isolated live-test instances must not pollute calibration.** `scripts/isolated.sh` already overrides `codexHome` per instance. The DB path needs the same override, or fake readings would be recorded as real data.
+5. **The providers expose plan identity and resolution.**
+   - ChatGPT's usage body carries `plan_type`.
+   - Claude carries `utilization_precise` / `percent_precise` (one decimal).
+   - Claude Code's credentials file (`~/.claude/.credentials.json`) may carry `subscriptionType` / `rateLimitTier`; to be verified.
 
-## The tension and its resolution
+## The tension and its resolution (unchanged from revision 1)
 
-**Part A's view:** slots = demand = "burn exactly what lands the budget at the reset". That pins concurrency to a 24/7 trickle.
+**Part A's view:** slots = demand, "burn exactly what lands the budget at the reset". That pins concurrency to a 24/7 trickle (~1 mid-week whatever the plan).
 
-**The owner's view:** slots = capacity = "as many as the plan can carry". On its own, that blasts early.
+**The owner's view:** slots = capacity, "as many as the plan can carry". On its own, that blasts early.
 
-**Resolution.** Slots become the *capacity* the windows can carry, limited by a *pace allowance*, and hard-gated by the pace mode:
+**Resolution:**
 
 ```
 slots = clamp( min( C5 , A_W ), 1, 15 )        unless gated (conserve → 1, 5h-blocked → 0, …)
 ```
 
-- **C5, 5-hour capacity (plan-aware, measured Q5):** how many subagents the 5-hour window can carry until its reset. A bigger plan means a smaller Q5, which means a larger C5. This is the "bigger subscription → more slots" term. It is also the 5-hour landing (B1): it spends the 5-hour room evenly up to its reset.
-- **A_W, weekly allowance (plan-aware, measured Q):** how many subagents can run for the next wave (1 hour) before the weekly crosses its **conserve line** (target + band, which meets the limit exactly at the reset). Mid-week the band (5 points) is the spendable buffer, so A_W ≈ 5.6 / Q. That also grows with the plan, so the "~1 mid-week" goes away. As the line approaches, A_W shrinks smoothly to "the rest ÷ the time left" in the last hour. That keeps the final approach of Part A.
-- **The conserve mode is the gate:** a provider ahead of its line (or its 5-hour window projected to run out more than 30 minutes early) gets 1.
+- **C5:** the 5-hour room spread evenly to its reset, using the measured Q5. It grows with the plan.
+- **A_W:** the room up to the weekly conserve line over the next wave, using the measured Q. It grows with the plan mid-week, and shrinks to "the rest ÷ the time left" in the last hour.
+- **The conserve mode is the hard gate.**
 
-**Why not pure mode gating** (full capacity until conserve, then 1): a full-capacity wave dispatched just under the line overshoots by about (5-hour cap × weekly-per-5h ratio ÷ T5) per wave-hour. That is ≈2–3 weekly points per hour, roughly independent of plan size. On the final day the line rises only 0.625 points per hour, so pure gating would run out about 4 hours early. The allowance makes the gate continuous: the closer to the line, the smaller the wave.
-
-**The tradeoff, stated plainly:**
+**Why not pure mode gating** (full capacity until conserve, then 1): a full-capacity wave just under the line overshoots by ≈2–3 weekly points per wave-hour, roughly independent of plan size. On the final day the line rises 0.625 points per hour, so that means running out about 4 hours early.
 
 | | Part A (live) | This design |
 |---|---|---|
-| Mid-week slots | ~1 whatever the plan | scale with the plan: 1 (small plan) … 8+ (large plan) |
-| Mid-week spending | tracks the ramp (about 5 points *behind* with intermittent work) | rides up to the conserve line (up to 5 points *ahead*): more front-loaded |
+| Mid-week slots | ~1 whatever the plan | scale with the plan: 1 (small) … 8+ (large) |
+| Mid-week spending | tracks the ramp (about 5 points behind with intermittent work) | rides up to the conserve line (up to 5 points ahead): more front-loaded |
 | Final approach | demand → "rest ÷ time left" | allowance → "rest ÷ time left" (same mechanism) |
-| Landing precision | rests on a seeded Q | rests on a **measured** Q. Large plans land more precisely (smaller per-subagent steps). A 2× mis-measure lands up to ~1 hour early. |
+| Landing precision | rests on a seeded Q | rests on a measured Q. Larger plans land more precisely. A 2× mis-measure lands up to ~1 hour early. |
 | Before measurement | n/a | conservative seeds; slots ≈ Part A until about 2 subagent-hours of data exist |
 
-So "exhaust at reset ±30m" survives as the target of the final approach. It is **best-effort in practice**: it needs cloud work to be running near the reset (Part A Q1) and a measured Q. It no longer sets the mid-week slot count. This is what the owner was told, with one improvement: the landing mechanism is kept for the final approach, not dropped.
+"Exhaust at reset ±30m" survives as the target of the final approach. It is best-effort in practice: it needs a measured Q, and cloud work running near the reset.
 
-## Part 1: Measuring Q and Q5
+## Part 1: The calibration store and the estimator
 
-### 1.1 Definitions
+### 1.1 Definitions (unchanged)
 
-- **Q(p):** weekly percentage points per **subagent-busy-hour** on provider p.
+- **Q(p):** weekly percentage points per subagent-busy-hour on provider p.
 - **Q5(p):** 5-hour percentage points per subagent-busy-hour.
+- A **subagent-busy-hour** is one routed subagent session in a running turn for one hour: from the routed prompt to idle, failure, expiry, or a move to another provider.
+- Primary sessions are recorded too, but they are not in the denominator. Their burn is overhead that each slot carries.
 
-A subagent-busy-hour is one routed subagent session in a running turn for one hour: from `started`, at the routed prompt, to `finished`, on idle or the `maxRunningMinutes` expiry. Primary sessions (the orchestrator, or a user chatting on a tier) are **not** counted in the denominator, because slots count subagents. Their burn lands in the numerator as overhead. The result is that every slot carries its share of orchestration cost, which is conservative and correct for "how many subagents can I add".
+### 1.2 Runtime path: decision (c), recompute from the DB, cached off the hot path
 
-### 1.2 Data sources
+**Options considered:**
 
-All in-process. No new external reads.
-
-| Signal | Source | Notes |
+| Option | What it means | Verdict |
 |---|---|---|
-| Window % over time | the board's cloud readings (`cloudState` refresh), per window (`5-hour`, `weekly`), each fresh read | prefer `utilization_precise` / `percent_precise` for Claude (parser change, §1.9); openai is integer |
-| Subagent-busy time | the board's session map, with a new `subagent` flag on `started(sessionID, providerID, { subagent })` from `router.ts` (`session.parentID !== undefined`) | integrated exactly at every `started` / `finished` / expiry |
-| Plan identity | openai: `plan_type` in the usage body; claude: `subscriptionType` / `rateLimitTier` in the credentials file, if present (verify; never log the file) | `SourceReading.planKey?: string` |
+| (a) Query SQLite on every snapshot | Q and Q5 read at routing time | **Rejected.** `bun:sqlite` is synchronous: a lock wait (another instance writing) would stall the prompt hook. The router must never block routing on I/O. |
+| (b) In-memory estimator, checkpointed to the DB | DB = durable copy of the decayed sums | **Rejected.** Two sources of truth (raw rows and checkpoints) that can drift. Per-instance memory misses other instances' busy time (finding 3). Checkpoint and merge rules add complexity. |
+| **(c) DB = the observations; calibration = a pure projection, recomputed from the DB off the hot path and cached in memory** | Writers append observations. A recompute runs at first use and after writes (at most every 5 minutes). Snapshots read the cached value. | **Chosen.** One source of truth (raw rows), correct across instances, reproducible from the reader script with the same pure function. Routing only ever reads a cached value. |
 
-**Not used:**
-- **The consumption DB:** it does not exist. Even once built it would hold readings only, no busy time. It stays an optional audit tool (owner question O5).
-- **`opencode.db`:** an external, unversioned schema, and the same signal the router already sees first-hand. No offline bootstrap is possible, because there is no usage history to correlate it with.
-
-### 1.3 Segments
-
-On every **fresh** cloud read, for each pacing window present in both the new and the previous reading:
-
-- **Same window instance:** both readings' `resetsAt` agree within 2 minutes (Claude's timestamps jitter by microseconds), and Δused ≥ 0.
-- **Otherwise:** a reset or glitch. The segment is dropped and the anchor restarts.
-
-A segment = (Δused, Δt, B), where B = the subagent-busy-hours integrated over [previous read, this read]. Segments chain, so the sum of Δused telescopes. Integer quantization therefore adds at most about ±1 point per window instance, not per segment.
-
-### 1.4 Estimator (`src/burn.ts`, pure)
-
-Per provider × window kind, decayed sums:
+**Data flow:**
 
 ```
-busy segments (B > 0):  SU ← λ·SU + Δused,  SB ← λ·SB + B,  ST ← λ·ST + Δt      λ = 2^(−B / HALF_LIFE_BUSY_H)
-idle segments (B = 0):  SUbg ← μ·SUbg + Δused,  STbg ← μ·STbg + Δt                μ = 2^(−Δt / HALF_LIFE_BG_H)
-
-b      = STbg ≥ MIN_BG_H ? SUbg / STbg : 0                       // background burn, %/h (external use, the orchestrator alone)
-net    = max(0.25·SU, SU − b·ST)                                 // background removed, never below a quarter of the raw
-Q_meas = (net + PRIOR_BUSY_H · Q_seed) / (SB + PRIOR_BUSY_H)     // shrunk toward the seed: no cliff when data starts
-Q      = clamp(Q_meas, Q_MIN, Q_MAX)
+router.ts  ── started(sessionID, provider, {subagent}) / finished ──▶ board.ts ──(onBusy: open/close)──┐
+board.ts   ── fresh cloud read (refresh completed) ──(onReading)──────────────────────────────────────┤
+board.ts / router.ts ── mark set/expired/cleared, contradiction, quota error ──(onEvent)──────────────┤
+                                                                                                     ▼
+                                     history.ts (the only SQLite importer): enqueue O(1), never throws
+                                     deferred coalesced flush (setImmediate) → one transaction
+                                     after a flush, if ≥ 5 min since the last: query → burn.calibrate() → cache
+                                                                                                     │
+board.snapshot() ── attaches calibration() (cached, synchronous, no I/O) as ProviderState.burn ◀────┘
+pacing.ts ── slotsFor reads st.burn (pure)
 ```
 
-- With no data, Q = the seed. After about 2 subagent-hours, the data dominates.
-- **Decay is by busy time**, not wall time: an idle week does not forget, and a busy day adapts quickly.
-- **Background correction:** after an idle gap, the next reading spans it and becomes an idle segment, so b is learned with no extra reads. If the owner uses the same subscriptions outside OpenCode, this keeps that usage from shrinking the slot count (see O1).
+**Purity and dependency-injection boundaries (unchanged in spirit, made exact):**
+- `burn.ts` and `pacing.ts` are pure: no I/O, no clock reads (time is passed in).
+- `history.ts` is the only module that imports `bun:sqlite` or touches the DB file.
+- `index.ts` constructs `history` (path from options, the runtime cloud getter, the clock, `burn.calibrate`) and injects its hooks into the board and the router.
+- The board and the router see only the `HistoryHooks` interface:
 
-**Constants:**
+  ```
+  type HistoryHooks = {
+    onReading(providerID: string, st: ProviderState, readAtMs: number): void
+    onBusy(e: { kind: "open"; id: string; providerID: string; role: "subagent" | "primary"; atMs: number }
+             | { kind: "close"; id: string; atMs: number; reason: BusyEndReason }): void
+    onEvent(providerID: string, kind: EventKind, atMs: number): void
+    calibration(): Calibration | undefined        // cached; never touches disk
+  }
+  ```
+
+  Tests inject fakes.
+
+**Never block, never fail routing:**
+- Every hook only enqueues; nothing on the routing path touches SQLite.
+- The flush runs in a later macrotask, coalesced:
+  - `busy_timeout = lockTimeoutMs`, default **50 ms**. The 2026-12-17 spec had 1 s; it is lowered because the flush runs on the event loop.
+  - On `SQLITE_BUSY`, the queue is kept and one retry is scheduled after 2 s (a one-shot timer, not periodic).
+  - The queue is bounded (10 000 items). When it is full, the oldest *reading* rows are dropped first, with one log line.
+- A recompute is a bounded indexed range query (14-day lookback). WAL readers never wait on writers. A recompute slower than 50 ms logs once. A failed recompute keeps the last cached calibration, or the seeds.
+
+### 1.3 What the DB stores: raw observations as the source, plus a calibration log
+
+The router **never reads aggregates back**. Q and Q5 are always recomputed from raw rows, so there is exactly one source of truth.
+
+The `calibrations` table is a write-only log of what the router used and when. It is for audit only: "why did it dispatch 8 at 14:10?"
+
+```
+meta(key TEXT PRIMARY KEY, value TEXT)                                   -- schema_version = 1
+
+readings(read_at_ms INTEGER NOT NULL, ts_ms INTEGER NOT NULL,             -- observation time; write time
+         provider TEXT NOT NULL, window TEXT NOT NULL,                    -- "5-hour" | "weekly" | "<key> cap" | other limit kind | "overall"
+         used_pct REAL, resets_at_ms INTEGER, state TEXT NOT NULL,        -- state ∈ ok|exhausted|unknown
+         plan_key TEXT)                                                   -- allowlisted ^[a-z0-9_.-]{1,40}$ else NULL
+  INDEX readings_pw (provider, window, read_at_ms)
+
+busy(id TEXT PRIMARY KEY,                                                 -- random 16-hex interval id (no session id)
+     instance TEXT NOT NULL,                                              -- random 16-hex per plugin generation
+     provider TEXT NOT NULL, role TEXT NOT NULL,                          -- role ∈ subagent|primary
+     start_ms INTEGER NOT NULL, end_ms INTEGER, end_reason TEXT)          -- end_reason ∈ idle|failed|moved|expired|unload|cloud_off
+  INDEX busy_ps (provider, start_ms)
+
+events(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, kind TEXT NOT NULL)
+  -- kind ∈ mark_set|mark_expired|mark_cleared|quota_error|contradiction_set|recovery_verified
+  INDEX events_pt (provider, ts_ms)
+
+calibrations(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NULL,   -- window ∈ 5-hour|weekly
+             pct_per_subagent_h REAL NOT NULL, basis_h REAL NOT NULL, background_pct_h REAL NOT NULL,
+             source TEXT NOT NULL)                                        -- source ∈ measured|seed|override
+```
+
+**Changes from the 2026-12-17 schema:**
+- **New:** `busy` (calibration), `calibrations` (audit of derived values), `plan_key` on readings, `meta`.
+- **`used_pct`:** carries the precise value.
+- **`detail`:** stays removed (Revision 1 there: allowlisted fields only).
+- **`events`:** `success` is replaced by `recovery_verified` (written only when a success clears a contradiction) and `contradiction_set` is added. The `http.response` hook fires on every 2xx, and recording each one would be unbounded. The audit-relevant transition is the recovery.
+
+**Allowlist:** timestamps, provider ids, window names, percentages, state enums, reset times, plan keys matching the pattern, fixed enums, and random opaque ids. Nothing else: no session ids, model ids, detail text, tokens, URLs or emails.
+
+### 1.4 Busy-time recording
+
+- **Router:** `deps.board.started(sessionID, providerID, { subagent: session.parentID !== undefined })`.
+- **The board owns the intervals.** It already holds the exact transitions. Each counted session carries its open interval id.
+  - **`started`, not counted yet** → open an interval (`onBusy open`, role from the flag).
+  - **`started`, already counted on the same provider** → the same interval stays open (idempotent, as the count is).
+  - **`started` on another provider** → close the old interval as `moved` and open a new one.
+  - **`finished`** → close as `idle`.
+  - **The router's catch path** → close as `failed`.
+  - **Expiry** → close as `expired` at `markedAt + maxRunningMs` (the board's own notion of when it stopped counting).
+- **Cloud providers only:** `history` ignores intervals on non-cloud providers. Local slot use is not a calibration input, and recording it would cut across the cloud-off gate.
+- **Unload:** the plugin's dispose (the cleanup `index.ts` returns) closes this generation's open intervals as `unload`, flushes, and closes the DB.
+- **Cloud switched off:** `/router cloud off` closes open cloud intervals as `cloud_off` and flushes, as the last writes before the recorder goes inert.
+- **Crash (no dispose):** an interval left open is read as ending at `min(now, start + maxRunningMs)`. This mirrors the live board's expiry. It over-counts by at most 120 minutes per crashed session, and the decay washes it out.
+- **No throttling.** Every interval is real busy time; dropping any would bias Q.
+
+### 1.5 Readings recording and throttling
+
+- `onReading` fires only on a **fresh** cloud read: in the board's `refresh` completion for a cloud cell. It never fires for a cached snapshot. This is more exact than the 2026-12-17 "wrap `snapshot`" approach.
+- One row per reported window, plus `overall`.
+- **Throttle** (per provider and window, unchanged from 2026-12-17 Revision 1): write when `used_pct`, `state`, `resets_at_ms` or `plan_key` changed, or ≥ 5 minutes since the last write.
+- **Throttling loses no calibration information.** Consecutive *recorded* rows still telescope: the sum of Δused between rows is exact. Busy time is integrated over whatever interval the recorded rows span.
+
+### 1.6 Calibration (`src/burn.ts`, pure): estimator math unchanged, now evaluated over rows
+
+`calibrate({ readings, busy, now, maxRunningMs, seeds, overrides }) → Calibration`. Per cloud provider and window kind (`5-hour`, `weekly`):
+
+1. **Segments.** Recorded readings of that provider and window, ordered by `read_at_ms` across all instances.
+   - A consecutive pair forms a segment when both readings belong to the same window instance (`resets_at_ms` within 2 minutes) and Δused ≥ 0. Otherwise the segment is dropped.
+   - Integer quantization adds at most about ±1 point per window instance.
+2. **Busy per segment.** B = ∫ (count of `subagent` intervals on the provider) dt over the segment, from all instances.
+   - An open interval ends at `min(now, start + maxRunningMs)`.
+   - Segments with B > 0 are busy segments; B = 0 makes a background segment.
+3. **Decay, exactly equivalent to revision 1's incremental λ.**
+   - A busy segment's weight = 2^(−(busy-hours of all *later* segments) / HALF_LIFE_BUSY_H).
+   - A background segment's weight = 2^(−(now − its end) / HALF_LIFE_BG_H).
+4. **Plan change.** Segments that end before the provider's latest `plan_key` change are weighted × `PLAN_CHANGE_KEEP` (0.1).
+5. **The same formulas as revision 1:**
+
+   ```
+   SU, SB, ST    = weighted sums over busy segments (Δused, B, Δt);  SUbg, STbg over background segments
+   b             = STbg ≥ MIN_BG_H ? SUbg / STbg : 0
+   net           = max(0.25·SU, SU − b·ST)
+   Q_meas        = (net + PRIOR_BUSY_H · Q_seed) / (SB + PRIOR_BUSY_H)
+   Q             = override ?? clamp(Q_meas, Q_MIN, Q_MAX)
+   ```
+
+6. **Lookback** `CALIBRATION_LOOKBACK_DAYS = 14`. At these half-lives, older data weighs under 3%.
+7. **Output per provider and window:** `{ pctPerSubagentH, basisH: SB, backgroundPctH: b, source: "measured" | "seed" | "override" }`. It is attached as `ProviderState.burn` (same shape as revision 1) and appended to `calibrations` when it changes by more than 2% or its source changes.
+
+**Constants (unchanged from revision 1, plus the lookback):**
 
 | Constant | Weekly | 5-hour |
 |---|---|---|
 | `HALF_LIFE_BUSY_H` | 10 | 4 |
 | `PRIOR_BUSY_H` | 2 | 1 |
-| `HALF_LIFE_BG_H` (wall time) | 72 | 72 |
+| `HALF_LIFE_BG_H` | 72 | 72 |
 | `MIN_BG_H` | 2 | 2 |
 | `Q_MIN` / `Q_MAX` | 0.05 / 50 | 0.2 / 200 |
-| Seed | Q = 3 (Part A) | Q5 = 8 (a fresh window carries 2 subagents: conservative; `ROOM_PER_SLOT = 13` would have granted 7–8 on any plan) |
+| Seed | Q = 3 | Q5 = 8 |
 
-### 1.5 Plan change
+`PLAN_CHANGE_KEEP` = 0.1; `CALIBRATION_LOOKBACK_DAYS` = 14; recompute at most every `RECALIBRATE_MS` = 5 min.
 
-When `planKey` changes for a provider, its decayed sums (both windows, background included) are multiplied by `PLAN_CHANGE_KEEP = 0.1`. Old evidence is nearly forgotten and new data dominates within about an hour of subagent work.
+**Precedence in `pacing.ts`:** the manual override maps (`WEEKLY_PCT_PER_SLOT_H`, `FIVE_HOUR_PCT_PER_SLOT_H`, empty by default) win over the measured `burn`, which wins over the seed.
 
-Without a plan key (Claude, if the credentials field is absent), the busy-time half-lives do the adapting (about one working day).
+### 1.7 Store lifecycle, gating, retention and size
 
-Asymmetry is safe in both directions:
-- **After an upgrade:** the old, higher Q under-grants until it adapts.
-- **After a downgrade:** C5 still uses the *live* 5-hour %. The window fills visibly faster, so C5 drops, and the 5-hour buffer gate and projection (§2.4) stop it hard.
+- **Path:** a new option `historyPath`, default `~/.local/share/opencode-tier-router/consumption.sqlite`. It is validated like `codexHome` (not inside `~/.claude` or `~/.codex`). `scripts/isolated.sh` sets it inside the isolated directory, so live tests never write to the real calibration data.
+- **Lazy open:** at the first flush or recompute while the runtime cloud switch is on.
+  - It creates the directory, creates the file with mode **0600**, sets `PRAGMA journal_mode=WAL`, creates the schema and checks `schema_version`.
+  - Nothing is read or created while cloud is off. A missing file just means seeds.
+- **Cloud gate** (2026-12-17 Revision 1, unchanged): every enqueue, the lazy open and every recompute check the *runtime* switch. The only writes allowed after switching off are the `cloud_off` close-out described in §1.4.
+- **Retention:** on open, one `DELETE` per table for rows older than **90 days**, for all four observation and log tables. The count is logged only when > 0.
+- **Size (estimate):**
 
-### 1.6 Cadence and persistence
+  | Table | Rows per day | 90-day total |
+  |---|---|---|
+  | `readings` | ≤ 3–4 k (throttled) | ~30 MB |
+  | `busy` | hundreds | under 1 MB |
+  | `events` | a handful | negligible |
+  | `calibrations` | ≤ 12 per provider-window per hour while active | under 1 MB |
 
-- **Cadence:** continuous. Every fresh read (≈3 minutes while snapshots are requested) feeds a segment. No timers.
-- **Persistence:** `~/.local/share/opencode-tier-router/burn-state.json`, mode 0600.
-  - Contents: allowlisted only — provider ids, window kinds, the decayed sums, plan keys, an `updatedAt`. No detail text, tokens or URLs.
-  - Written at most every 5 minutes when changed, and on plugin dispose. Loaded at plugin start.
-  - Corrupt, unreadable or wrong `version` → start from the seeds, log once.
-  - Nothing is written while the runtime cloud switch is off.
-  - File I/O lives in `index.ts` behind an injected `burnStore { load(): BurnState | undefined; save(s): void }`. The board and `burn.ts` never touch the filesystem. This follows the existing dependency-injection pattern.
+- **Failure modes:**
 
-### 1.7 Flow into `slotsFor`
+  | Case | Behaviour |
+  |---|---|
+  | Open fails (path, permissions, disk full, corrupt file) | No-op recorder for this generation, seeds, one log line naming the path. The file is never deleted or rewritten. |
+  | Newer `schema_version` | Treated as unreadable: no-op, seeds. |
+  | Lock busy | Kept queued; one retry. |
+  | Recompute throws | Keep the last cached calibration. |
+  | Clock jump | Negative-Δt segments dropped. |
 
-- The board attaches the current estimates to each cloud `ProviderState`:
-  ```
-  burn?: { weekly?: { pctPerSubagentH: number; basisH: number }, fiveHour?: { pctPerSubagentH: number; basisH: number } }
-  ```
-  `basisH` = SB, for display and tests. `providerPace` carries `burn` into the paced `ProviderPace`.
-- **Precedence in `pacing.ts`:** manual override map (`WEEKLY_PCT_PER_SLOT_H` / new `FIVE_HOUR_PCT_PER_SLOT_H`, both empty by default and kept as emergency knobs) → measured `burn` → seed.
-- `pacing.ts` stays pure: no I/O, and the estimates arrive in the snapshot.
-- `scripts/consumption.ts` (standalone) may read `burn-state.json` to show the measured values. It falls back to the seeds when the file is missing.
+- **`burn-state.json`:** retired entirely. No cache file. The DB is the only durable store and the in-memory cache is a projection rebuilt from it at start.
 
-### 1.8 Measurement failure modes and biases
+### 1.8 Source parsing (unchanged from revision 1)
 
-| Case | Effect | Bound |
+- **Claude:** prefer `utilization_precise` / `percent_precise`; the integer field is the fallback, and display rounds as today. Read `planKey` from `subscriptionType` / `rateLimitTier` in `~/.claude/.credentials.json` if present. Verify without printing the file. If absent, ship without a Claude plan key.
+- **openai:** `planKey` from `plan_type`.
+- Both go on `SourceReading.planKey?`.
+
+### 1.9 The reader script (`scripts/consumption-history.ts`): the audit use case
+
+Built on the 2026-12-17 Task 3, extended. It runs read-only and never creates the file.
+
+- **Default:** a per-provider and per-window time table: read time, reading age, used %, reset, state, plan key.
+- **`--busy`:** subagent and primary hours per provider per day.
+- **`--events`:** the mark and contradiction story.
+- **`--calibration`:** runs the **same** `burn.calibrate` over the DB at a chosen `--at` time, printing Q, Q5, basis, background and source. This reproduces exactly what the router used.
+- **`--landing`:** per weekly and 5-hour window instance, when usage first reached ≥ 99% (or the cap) against `resets_at`, and the % at the reset. This answers "did it land at ±30m?" and "why did the budget run dry?".
+- **Filters:** `--provider`, `--since/--until`. **Output:** `--json`.
+- An empty or missing DB prints one line ("no history yet") and exits 0.
+
+### 1.10 Biases and failure modes of the measurement
+
+| Case | Effect | Bound or mitigation |
 |---|---|---|
-| Subagent waiting on its own child, or on a permission prompt | busy time over-counted → Q low → over-grant | `Q_MIN`; 5-hour gate and projection; shrinkage |
-| Aborted turn held until `maxRunningMinutes` | same | expiry at 120 minutes (existing) |
-| Heavy outside use (claude.ai, CLIs on the same account) | raw Q high → under-grant | background correction (§1.4); O1 |
-| Model mix shifts (opus ↔ sonnet, astra ↔ sol) | Q drifts | busy-time decay follows the mix |
-| Window reset or glitch mid-segment | segment dropped | §1.3 |
-| Stale or unknown reading | no segment | existing staleness rules |
+| Subagent waiting on its own child or a permission prompt | busy over-counted → Q low → over-grant | `Q_MIN`; 5-hour gate and projection; shrinkage |
+| Aborted turn, or a crash with an interval left open | ≤ 120 min of over-count per session | the expiry rule; decay |
+| Plugin reload mid-turn | the turn is under-counted until its next prompt | conservative (Q high → fewer slots) |
+| Heavy outside use of the same accounts | raw Q high → under-grant | background correction; O1 |
+| Several OpenCode instances on the account | **handled:** all instances' intervals are in one table | — |
+| Model mix shifts | Q drifts | busy-time decay |
+| A window resets mid-segment | segment dropped | — |
 
-### 1.9 Source parsing
-
-- **Claude:** read `utilization_precise` / `percent_precise` when present (fall back to the integer field). Displayed numbers round as today. Add `planKey` from the credentials file if the field exists.
-- **openai:** add `planKey` from `plan_type`.
-
-## Part 2: The capacity-aware slot model
+## Part 2: The capacity-aware slot model (unchanged from revision 1)
 
 ### 2.1 5-hour capacity C5 (folds in B1 and B2)
 
@@ -181,22 +318,19 @@ T5     = clamp(hours to the 5-hour reset, or 5 when absent, LANDING_TOLERANCE_H,
 C5     = floor( max(0, fiveHourCapFor(id) − used5) / (Q5 × T5) )
 ```
 
-This is the concurrency that spends the 5-hour room evenly up to its reset: the 5-hour landing. It replaces `ROOM_PER_SLOT`. `floor` makes it an honest bound ("never more than the window can cover"), and the global floor of 1 keeps work moving.
-
-The caps (openai 100, others 80), `fiveHourBuffer` and the last-15-minute release are unchanged. C5 lands the window at its cap at the reset; the 15-minute release stays a gate-level allowance, as today.
+C5 spends the 5-hour room evenly up to its reset, which is the 5-hour landing. It replaces `ROOM_PER_SLOT`. The caps (openai 100, others 80), `fiveHourBuffer` and the last-15-minute release are unchanged.
 
 ### 2.2 Weekly allowance A_W
 
 ```
-line(τ)  = min( L(p), weeklyTargetAt(τ) + band(τ) )       // the conserve line: band = 5 × min(1, hoursLeft(τ)/24); L: claude 80, others 100 (§A4)
+line(τ)  = min( L(p), weeklyTargetAt(τ) + band(τ) )       // band = 5 × min(1, hoursLeft(τ)/24); L: claude 80, others 100
 h        = clamp(hours to the weekly reset, LANDING_TOLERANCE_H, PACE_WAVE_H)     // 0.5 .. 1
 A_W      = floor( max(0, line(now + h) − usedW) / (Q × h) )
 ```
 
-- **Mid-week, on the curve:** A_W = floor((5 + 0.56) / Q).
-- **Behind:** A_W is large, so C5 binds. A provider catches up at its plan's 5-hour capacity, which is the most it can absorb. This folds in B5: no late catch-up is ever slower than the 5-hour window allows.
-- **Last hour:** h = the time left and line = L, so A_W = floor((L − used) / (Q × time left)). This is Part A's final approach.
-- **Crossing the line is impossible by plan.** A wave sized by A_W reaches the line after h, not beyond it. Overshoot comes only from Q error and the floor of 1.
+- **Mid-week, on the curve:** A_W = floor(5.56 / Q).
+- **Behind:** C5 binds, so a late deficit is caught up at the plan's 5-hour capacity. This folds in B5.
+- **Last hour:** A_W = floor((L − used) / (Q × time left)).
 
 ### 2.3 The formula
 
@@ -204,139 +338,195 @@ A_W      = floor( max(0, line(now + h) − usedW) / (Q × h) )
 slotsFor(p, id, now, opts):
   not paced                                 → 0
   overflow provider                         → 0       (§A6)
-  fiveHourBuffer(st, now, id) blocks         → 0       (B3: it cannot take placement; no phantom slot)
+  fiveHourBuffer(st, now, id) blocks         → 0       (B3)
   contradiction                             → 1       (§A6)
   weekly reading expired (resetsAt ≤ now)   → 1       (§A6)
-  provider mode = conserve                  → 1       (the gate: ahead of the line, or 5-hour projected out early)
+  provider mode = conserve                  → 1       (the gate)
   no weekly window                          → clamp(C5, 1, 15)
   otherwise                                 → clamp(min(C5, A_W), 1, 15)
 cloudSlotsTotal = min(15, Σ slots)            (unchanged)
 ```
 
-`slotsFor` needs the `ProviderState` (or the 5-hour buffer verdict) for B3. Passing the buffer verdict through `providerPace` is an implementation choice.
-
 ### 2.4 The 5-hour projection fix (folds in B4)
 
-**Today:** `fiveHourPace` compares the 5-hour % with `st.prev.usedPct`, which is the provider's *fullest-window* reading. When the weekly is fuller, the projection is silently off.
-
-**Fix:**
-- The board keeps, per window, a **baseline reading at least 15 minutes old**, the same bookkeeping as §1.3. It exposes it as `ProviderState.windowBaselines?: Record<windowName, { usedPct, readAtMs, resetsAt }>`.
+- The board keeps, per window, an in-memory baseline reading at least 15 minutes old, exposed as `ProviderState.windowBaselines`. It stays in memory, not in the DB: it is a hot-path projection input, not calibration.
 - `fiveHourPace` projects from the same window and the same instance.
-- It flags conserve only when exhaustion falls **more than 30 minutes before the reset**: `used + rate × (T5 − 0.5h) ≥ 100`. That aligns with the ±30m target and stops the openai window, paced by C5 to land at 100 at the reset, from flickering into conserve.
+- It flags conserve only when exhaustion falls more than 30 minutes before the reset: `used + rate × (T5 − 0.5h) ≥ 100`.
 
-`st.prev` stays for whatever else reads it; its 5-hour use goes away.
+### 2.5 How it scales (hypothetical measured values, for illustration)
 
-### 2.5 How it scales (illustrative measured values)
-
-The numbers below are hypothetical, chosen to show the shape; real values will be measured.
-
-| Claude-like plan | Q (weekly %/subagent-h) | Q5 | Mid-week on curve, fresh 5h | Same, 5h at 40%, 2.5h left | Behind by 20 | Ahead (conserve) |
+| Claude-like plan | Q | Q5 | Mid-week on curve, fresh 5h | 5h at 40%, 2.5h left | Behind by 20 | Ahead (conserve) |
 |---|---|---|---|---|---|---|
-| small | 5 | 40 | 1 (C5 = 0) | 1 | 1 | 1 |
-| 5× | 1 | 8 | **2** (C5 = 2, A_W = 5) | 2 | 2 | 1 |
-| 20× | 0.25 | 2 | **8** (C5 = 8, A_W = 22) | 8 | 8 | 1 |
+| small | 5 | 40 | 1 | 1 | 1 | 1 |
+| 5× | 1 | 8 | **2** | 2 | 2 | 1 |
+| 20× | 0.25 | 2 | **8** | 8 | 8 | 1 |
 
-Part A gives 1 / 1 / 1 in the first column. A small plan stays at 1 because that is all it can carry: one subagent would already fill most of the 80% 5-hour window.
+Part A gives 1 / 1 / 1.
 
-### 2.6 What survives of the landing
+### 2.6 Constants
 
-The final-day conserve line still meets L at the reset (§A5, retained), and the allowance aims at that line, so the Part A landing simulation still applies:
-- With Q measured accurately, the landing error stays one step's burn on one subagent ÷ 0.625 points per hour.
-- Larger plans have smaller steps and land more precisely.
-- If Q is mis-measured 2× low, expect up to about 1 hour early.
-- The real-world caveats are unchanged: cloud work must be running near the reset (Part A Q1), and per-provider steering is approximate while placement is by headroom (Part A Q3).
-
-### 2.7 Constants
-
-| Constant | Value | Change |
+| Constant | Value | Change vs. the built Part A |
 |---|---|---|
-| `PACE_WAVE_H` | 1 | new: the allowance horizon (≈ a subagent run plus the recheck cadence) |
-| `LANDING_TOLERANCE_H` | 0.5 | kept: horizon floor for both windows |
+| `PACE_WAVE_H` | 1 | new |
+| `LANDING_TOLERANCE_H` | 0.5 | kept |
 | `DEFAULT_PCT_PER_SLOT_H` (Q seed) | 3 | kept as the seed |
 | `DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H` (Q5 seed) | 8 | new |
-| `WEEKLY_PCT_PER_SLOT_H`, `FIVE_HOUR_PCT_PER_SLOT_H` | `{}` | manual overrides, which win over measurement |
-| Estimator constants | §1.4–1.5 | new, in `burn.ts` |
+| `WEEKLY_PCT_PER_SLOT_H`, `FIVE_HOUR_PCT_PER_SLOT_H` | `{}` | manual overrides |
 | `CONSERVE_BAND_PCT`, `WEEKLY_LANDING_PCT`, `MAX_SLOTS` | 5, claude 80, 15 | kept |
 | `ROOM_PER_SLOT`, `WEEKLY_HORIZON_H` | — | removed |
 
 ## Part 3: Tests
 
-`test/pacing.test.ts` changes (expected values at the seeds, Q = 3 and Q5 = 8, unless the fixture sets `burn`):
-
-- "tight 5-hour gets 1" (claude 5h 80%) → **0**: buffer-blocked (B3).
-- "on-curve claude mid-week" (5h 33% @2h, weekly 62% @2d) → **2**. C5 = floor(47 / 16) = 2. A_W = floor((67.22 + 5 − 62) / 3) = 3.
-- "empty provider at week start" → **1** at the seeds (A_W = floor(5.56 / 3) = 1; C5 = 2).
-- Every other Part A slot test is re-derived by hand in a comment from §2.3. No value may be copied from a run.
-
-Unchanged: the mode tests (except the projection test, which moves to same-window baselines and gains the weekly-fuller case), unreliable-reading tests, text tests and the `wiring.test.ts` exact-match tests.
-
-**New, plan scaling (the owner's acceptance test):** identical readings with three `burn` fixtures (small, 5× and 20× in §2.5) give **1 / 2 / 8**. A fourth case with a manual override proves the precedence.
-
-**Invariant grid** (extends Part A's): over used5 × usedW × hoursLeft × Q × Q5, for claude and openai:
-- I1: slots ≤ max(1, C5).
-- I2: slots ≤ max(1, floor((L − usedW) / (Q × 0.5))).
-- I4: paced and not blocked → slots ≥ 1.
-- **I5 (plan monotonicity):** for fixed readings, slots never decrease as Q or Q5 decreases.
-- **I6:** conserve → ≤ 1; buffer-blocked → 0.
-
-**Landing simulations** (the existing harness, with `burn` set to Q_set):
-- **Weekly:** the fixture sets Q5 small (for example 0.2), so C5 never binds; otherwise the seed Q5 caps the large-plan case at 2. The existing four cases stay, with re-derived bounds. Two cases are added:
-  - a large plan (Q_set = Q_true = 0.25, start 65): exhausted within [reset − 30m, reset], or not before the reset with used ≥ 98;
-  - a mis-measured plan (Q_set = 1.5, Q_true = 3): exhausted no earlier than reset − 1h.
-- **New 5-hour simulation (B1):** Q5 = 4, cap 80, a fresh window, weekly not binding (Q tiny), 5-minute steps, the 5-hour baseline fed from the simulation's own history. The cap is not reached before reset − 30m, and usage is ≥ cap − 8 at reset − 15m. Hand-derived: C5 stays 4 (16%/h) until the last half hour, about 76% at reset − 15m, never 80.
-- If any bound is missed, report back to the architect. Do not loosen the bound.
-
-**`test/burn.test.ts` (new):**
+**`test/burn.test.ts`:** the pure `calibrate` over row fixtures.
 - Synthetic chained readings with known Q and Q5 converge within 10%.
-- Integer quantization: the error is bounded by about 1 point per window instance.
+- Rows from two instances interleave correctly, and busy time sums across instances.
+- An open interval ends at `min(now, start + maxRunning)`.
 - A reset or negative Δ drops the segment.
-- Idle segments learn b, and the corrected Q ignores a known background rate.
-- Shrinkage: no data → seed.
-- Decay: a step change in Q is followed within about 2 half-lives.
-- A plan-key change keeps 10%.
+- Throttled (sparser) rows give the same Q within quantization.
+- Background is learned from idle segments and removed.
+- Shrinkage: no rows → seed.
+- Decay: a step change in Q is followed within about 2 half-lives, and decay-by-rows equals the incremental λ form on the same data.
+- A plan-key change weighs older segments 0.1.
 - Clamps.
-- The state serialization round-trips.
+- Overrides win.
 
-**`test/board.test.ts`:**
-- Subagent busy time is integrated exactly across `started` / `finished` / expiry. Primary sessions are excluded.
-- Segments form only on fresh reads.
-- `burn` and `windowBaselines` are attached to cloud states.
-- **Index wiring:** `burnStore` load/save are throttled; a corrupt file falls back to the seeds; no writes with cloud off; a throwing store never breaks `snapshot`.
+**`test/history.test.ts`:** the recorder. Temp paths only, fake clock.
+- The schema is created with mode 0600 and WAL; `schema_version` is written; a newer version gives a no-op recorder.
+- Allowlisted columns only: a dump contains no session ids or detail text; a bad `plan_key` is stored as NULL.
+- **Readings:** written only via `onReading`. The throttle: same values within 5 minutes → one row; a change in %, reset or plan → written; 5 minutes later → written.
+- **Busy:** open/close rows; a dispose close-out (`unload`); a `cloud_off` close-out.
+- **Events:** unthrottled; the fixed kinds only.
+- **Cloud gate:** off → no file, no reads; on → resumes.
+- **Hooks:** never throw and never touch SQLite synchronously (the queue is drained only by the deferred flush).
+- **Failure handling:**
+  - **real contention:** a second connection holding the write lock → the flush is kept and retried, with no throw and no stall over `lockTimeoutMs`;
+  - an invalid or unwritable path, or a corrupt file → no-op recorder and seeds;
+  - a bounded queue drops the oldest readings first.
+- **Lifecycle:**
+  - retention deletes rows older than 90 days on open;
+  - a recompute after a flush respects `RECALIBRATE_MS`;
+  - `calibration()` stays synchronous and cached;
+  - `calibrations` rows are appended on a change above 2% or a source change.
 
-## Part 4: Spec and doc updates
+**`test/board.test.ts` and router tests:**
+- The `subagent` flag comes from `parentID`.
+- Interval transitions: start, idempotent re-start, move, finish, failure (catch path), expiry at `markedAt + maxRunning`.
+- `onReading` fires on fresh cloud reads only, never on cached snapshots.
+- `burn` comes from `calibration()`; `windowBaselines` are maintained.
+- A throwing hook never breaks `snapshot` or routing.
 
-Architect (with this design):
-- `2026-12-21-burst-pacing-design.md`: amendment block. §A2–§A3 and `ROOM_PER_SLOT` are superseded here; §A4–§A6 are kept; B1–B5 are folded in; the "Calibrating Q" section and the production acceptance check are corrected (the DB does not exist; measurement is in-process).
-- `2026-12-21-capacity-redesign-design.md`: a pointer to this design.
-- `2026-12-17-consumption-db-design.md`: a status note: designed, not built.
+**Index wiring (fakes):**
+- The `historyPath` option and its validation.
+- Dispose closes intervals and the DB.
+- `/router cloud off` close-out.
+- `isolated.sh` sets `historyPath`.
+
+**`test/pacing.test.ts`:** as in revision 1. Expected values at the seeds (Q = 3, Q5 = 8) unless a fixture sets `burn`.
+- Changed values:
+  - "tight 5-hour" → **0** (B3);
+  - on-curve claude (5h 33% @2h, weekly 62% @2d) → **2**;
+  - empty provider at week start → **1**.
+- Every other value is re-derived by hand in a comment.
+- **Plan scaling (the owner's acceptance test):** identical readings with small / 5× / 20× `burn` give **1 / 2 / 8**; an override proves precedence.
+- **Invariant grid:**
+  - I1: slots ≤ max(1, C5);
+  - I2: slots ≤ max(1, floor((L − usedW) / (Q × 0.5)));
+  - I4: paced and not blocked → slots ≥ 1;
+  - I5: plan monotonicity;
+  - I6: conserve → ≤ 1, buffer-blocked → 0.
+- **Weekly landing simulations:** Q5 small, so C5 never binds. The four existing cases keep re-derived bounds, plus:
+  - large plan (Q = 0.25, start 65): exhausted within [reset − 30m, reset], or not before the reset with used ≥ 98;
+  - mis-measured (Q_set 1.5, Q_true 3): exhausted no earlier than reset − 1h.
+- **5-hour simulation:** Q5 = 4, cap 80, fresh window; C5 stays 4, ≈76% at reset − 15m, never 80.
+- A missed bound is reported back, not loosened.
+
+**`test/consumption-history.test.ts`:**
+- Table shape and filters, `--json`, empty or missing file.
+- `--calibration` equals `burn.calibrate` on the same rows.
+- `--landing` on a fixture week.
+
+`wiring.test.ts` stays unchanged (the protocol is untouched).
+
+## Part 4: What changed from revision 1, section by section
+
+| Revision 1 section | Status | Note |
+|---|---|---|
+| §1.1 definitions | unchanged | |
+| §1.2 data sources | **amended** | the DB is the store; the board and router are the writers; multiple instances are covered |
+| §1.3 segments | **amended** | formed from DB rows across instances; open intervals capped at `maxRunning` |
+| §1.4 estimator formulas and constants | unchanged | evaluated over rows instead of incrementally; mathematically equivalent; 14-day lookback added |
+| §1.5 plan change | **amended** | derived from the `plan_key` column instead of an in-memory event |
+| §1.6 cadence and persistence (`burn-state.json`) | **superseded** | the DB is the only store; recompute ≤ every 5 min after writes |
+| §1.7 flow into `slotsFor` | **amended** | `burn` comes from `history.calibration()`; same shape; same precedence |
+| §1.8 biases | **amended** | multi-instance correct; crash, unload and cloud-off interval rules |
+| §1.9 source parsing | unchanged | |
+| Part 2 slot model (C5, A_W, gates, B3, B4) | unchanged | |
+| Part 3 tests | **amended** | estimator tests over rows; new recorder, wiring and reader tests; pacing tests unchanged |
+| Boundary constraints | unchanged, made exact | `history.ts` is the only SQLite importer; routing never awaits the DB |
+
+**Part A's built code (`ca52ffe`) never touched persistence.** The DB decision changes nothing built. The only built code that changes is `pacing.ts`'s slot formula and its tests, exactly as revision 1 already planned (Part 2).
+
+## Part 5: Spec and doc updates
+
+Architect (with this revision):
+- `2026-12-17-consumption-db-design.md` and `plans/2026-12-17-consumption-db.md`: superseded banners pointing here.
+- `2026-12-21-burst-pacing-design.md` and `2026-12-21-capacity-redesign-design.md`: their amendment pointers now say "measured from the consumption DB".
 
 Implementing agent (when the code lands):
-- `README.md`, the pacing section: capacity from measured burn, the allowance and the gate, `burn-state.json`.
+- `README.md`: pacing, plus a short "Consumption history" section (what, where, 90 days, allowlist, `historyPath`, the reader script).
 - `skills/provider-consumption/SKILL.md`: the `N slots` row.
-- `src/pacing.ts` header and `slotsFor` doc comments.
+- `src/pacing.ts` doc comments.
+- `test/live/README.md`: the live check.
 
 ## Owner questions
 
-None of these blocks the build. The default is what gets built.
+O5 is answered: build it, integrated.
 
-- **O1 — Outside use of the same subscriptions.** Do you use claude.ai chat, the Claude Code CLI, the ChatGPT app or the Codex CLI on these accounts while OpenCode runs? That usage is measured as background and subtracted, but heavy or bursty outside use still blurs Q. *[Default: background correction only.]* Optional refinement: for Claude, count only the Claude Code surface of the weekly breakdown, if it turns out to be the surface OpenCode bills to.
-- **O2 — Learning period.** Right after the build, and briefly after a plan change without a plan key, slots stay near the conservative seeds (≈ Part A) until about 2 subagent-hours of weekly data and about 1 hour of 5-hour data exist. Acceptable, or would you rather state each plan once (a hint) to jump-start? *[Default: learn; reset on plan-key change.]*
-- **O3 — Mid-week front-loading.** Slots now spend up to the conserve line, so mid-week usage runs up to 5 points ahead of the ramp whenever work runs. A wider band means more mid-week parallelism and more front-loading. *[Default: keep 5.]*
-- **O4 — Landing statement.** "Exhaust at reset ±30m" stays the target of the final approach but is best-effort. It depends on a measured Q and on cloud work running near the reset. With a 2× mis-measure it can land up to about 1 hour early. Confirm this is "not to an extreme." *[Default: accept.]*
-- **O5 — The consumption DB.** It was designed and never built. This design does not need it. Build it later as an audit trail (it would make the landing measurable after the fact), or retire it? *[Default: leave it designed and unbuilt; revisit after a week of live measurement.]*
-- **Carried from Part A, unchanged:** Q2 (Claude's 80–100% reserve release; L stays 80) and Q3 (per-provider steering; slots stay advisory).
+**New:**
+- **N1 — Activity timeline.** The DB now also records *when* each routed cloud turn ran: start and end times, provider, subagent or primary. There are no session ids, models or content, and it is kept 90 days locally, mode 0600. It is what makes calibration possible. It also makes "what ran when" auditable. Is that within "include everything"? *[Default: yes.]*
+
+**Open at their defaults, unchanged by this revision:**
+- **O1 — outside use of the same accounts.** *[Default: background correction only.]*
+- **O2 — learning period near the seeds**, about 2 subagent-hours. The DB makes learning persist across restarts and instances, but does not shorten it. *[Default: learn; reset on plan-key change.]*
+- **O3 — mid-week front-loading** up to the conserve line. *[Default: band 5.]*
+- **O4 — best-effort landing**, up to about 1 hour early on a 2× mis-measure. *[Default: accept.]*
+- **Carried from Part A:** Q2 (Claude reserve release; L stays 80) and Q3 (per-provider steering; slots stay advisory).
 
 ## Next steps for the implementing agent (after owner sign-off)
 
-1. **Plan** (superpowers:writing-plans), in this order:
-   - (a) `burn.ts`, the pure estimator, with its tests;
-   - (b) board busy accounting, segments and `windowBaselines`, plus the router's `subagent` flag;
-   - (c) source parsing: precise % and `planKey`;
-   - (d) `burnStore` persistence in `index.ts`;
-   - (e) the `pacing.ts` formula, B3, and B4 in `fiveHourPace`;
-   - (f) tests: simulations, invariants, plan scaling;
-   - (g) docs.
-2. **TDD per task.** Run `bun test && bunx tsc --noEmit` after each task. Do not restart the OpenCode service.
-3. **Boundaries.** `choose()`, `policy.ts` caps and the buffer gate, the PACE text format and `wiring.ts` stay untouched. `pacing.ts` and `burn.ts` stay pure, and all file I/O goes through the injected store.
-4. **Verify the Claude credentials plan fields** without printing the file. If they are absent, ship without a Claude `planKey`.
-5. **Live check after release:** confirm `burn-state.json` appears with mode 0600 and holds only allowlisted fields, and that the measured Q and Q5 become plausible after a few hours of subagent work. Record the first measured values in this spec.
+Write one plan (superpowers:writing-plans) on `feat/capacity-redesign` with one commit per task and TDD throughout. Run `bun test && bunx tsc --noEmit` green after every task. Do not restart the OpenCode service.
+
+1. **`src/burn.ts`.** The pure `calibrate` over row fixtures: segments, busy integration across instances, decay, background, shrinkage, plan change, clamps, overrides.
+2. **`src/history.ts`.** The recorder (`bun:sqlite`):
+   - schema v1, 0600, WAL, lazy open, the runtime cloud gate, the allowlist;
+   - the readings throttle, busy open/close, events, the `calibrations` log;
+   - the queue with its deferred coalesced flush, the 50 ms lock wait with one retry, the bounded queue;
+   - 90-day retention, the no-op fallback, `calibration()` with recompute ≤ every 5 min.
+
+   Includes the real-contention test (the 2026-12-17 Task 1, extended).
+3. **Board and router emission.**
+   - `started(…, { subagent })`;
+   - busy interval transitions, including expiry at `markedAt + maxRunning`;
+   - `onReading` on fresh cloud reads;
+   - `onEvent` at the real transitions, plus `quota_error` from the router;
+   - `burn` attached from `calibration()`;
+   - `windowBaselines` (B4).
+
+   (The 2026-12-17 Task 2, extended.)
+4. **Sources.** Precise %, and `planKey` (openai `plan_type`; the Claude credentials field if present, verified without printing the file).
+5. **Wiring** (`index.ts`, `options.ts`, `scripts/isolated.sh`).
+   - The `historyPath` option and its validation.
+   - Construct `history` with the cloud getter and inject the hooks.
+   - Dispose: close intervals, flush, close the DB. `/router cloud off`: the close-out.
+   - `isolated.sh` sets `historyPath` inside the isolated directory.
+6. **`src/pacing.ts`.** The Part 2 formula, B3, and B4 in `fiveHourPace`. Tests: plan scaling, invariants, landing and 5-hour simulations.
+7. **`scripts/consumption-history.ts`.** The reader with `--busy`, `--events`, `--calibration`, `--landing` and `--json`. (The 2026-12-17 Task 3, extended.)
+8. **Docs and live check** (the 2026-12-17 Task 4, extended).
+   - README, skill, and comments.
+   - After release, confirm the DB at the default path:
+     - mode 0600, growing with activity;
+     - an allowlist grep over a dump (`key|token|bearer|http|@|ses_`) finds nothing;
+     - `--calibration` shows plausible Q and Q5 after a few subagent-hours.
+   - Record the first measured values in this spec.
+
+**Boundaries throughout:** `choose()`, the `policy.ts` caps and buffer gate, the PACE text format and `wiring.ts` stay untouched. `burn.ts` and `pacing.ts` stay pure. Only `history.ts` touches SQLite, and nothing on the routing path awaits it.

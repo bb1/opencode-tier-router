@@ -1,6 +1,17 @@
 # Consumption history: a local SQLite record of provider readings
 
-Status: short design, substance agreed with the owner in conversation 2026-12-17 ("Let's include everything"). **Not built** (checked 2026-12-21): there is no recorder in `src/`, no reader script and no `consumption.sqlite` on disk, and the plan `2026-12-17-consumption-db.md` is unexecuted. Burn measurement for pacing does not depend on it (see `2026-12-21-capacity-scaling-design.md` Part 1). Whether to build it as an audit trail is owner question O5 there. Motivation: readings are ephemeral today — nothing records when a weekly window crossed 50%, so "why did the budget run dry?" is unanswerable after the fact; pacing projections work from a single previous reading.
+> **SUPERSEDED 2026-12-21.** The owner answered O5: "B. Redesign the old DB spec to serve our slot calibration needs." This design is folded into `2026-12-21-capacity-scaling-design.md` Part 1, which is now the only spec for the DB.
+> - **Carried over unchanged:** the path, `bun:sqlite`, readings with `read_at_ms`, the throttle, events from real transitions, the allowlist, mode 0600, the runtime cloud gate, failures never affecting routing, 90-day retention, and the reader script.
+> - **Changed there:**
+>   - the DB becomes the calibration store, with new `busy` intervals, a `calibrations` log, `plan_key` and `meta`;
+>   - the lock wait is 50 ms, with a deferred flush that never runs on the routing path;
+>   - `success` events become `recovery_verified` / `contradiction_set`;
+>   - readings are recorded on fresh reads from the board, not by wrapping `snapshot`;
+>   - a `historyPath` option is added.
+>
+> Do not build from this document. The text below is kept as history.
+
+Status (historical): short design, substance agreed with the owner in conversation 2026-12-17 ("Let's include everything"). Never built (checked 2026-12-21): no recorder in `src/`, no reader script, no `consumption.sqlite` on disk. Motivation: readings are ephemeral today — nothing records when a weekly window crossed 50%, so "why did the budget run dry?" is unanswerable after the fact; pacing projections work from a single previous reading.
 
 ## Intent
 
