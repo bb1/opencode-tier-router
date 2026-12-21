@@ -384,15 +384,18 @@ calibration store behind the slot counts above, and the audit trail for them. Wh
 - **Readings:** per provider and window, the used % the source reported, its reset and the plan key,
   throttled so an unchanged reading is written at most every 5 minutes.
 - **Busy intervals:** when subagents and primary sessions ran, on which provider, with the OpenCode
-  **session id** — the join-ready handle for later attribution. Hours per role are the Q/Q5 evidence.
+  **session id** and the **model routed at open** (`busy.model`, allowlist-validated; NULL when absent
+  or invalid) — the join-ready handles for later attribution. Hours per role are the Q/Q5 evidence.
 - **Events:** exhaustion marks, quota errors, contradictions and verified recoveries.
 
 Where and how:
 
 - `historyPath` (default `~/.local/share/opencode-tier-router/consumption.sqlite`), like `codexHome`,
   may not point inside `~/.codex` or `~/.claude`. The file is mode 0600; every table keeps 90 days.
-- **Allowlisted columns only:** no model ids, no detail text, no tokens or URLs. Session ids appear
-  in `busy.session_id` and nowhere else; anything failing the id pattern is stored as NULL.
+- **Allowlisted columns only:** validated session ids in `busy.session_id` and validated routed cloud
+  model references in `busy.model` (revision 4) — both nullable, nothing else: no tier names, no
+  detail text, no message content, no tokens, URLs or emails. Anything failing its pattern is stored
+  as NULL, and the row is kept.
 - **Inert while cloud is off:** nothing is read or written; the one exception is closing the open
   intervals when cloud is switched off or the plugin unloads, so the hours stay honest.
 - Routing never waits on it: the hooks only enqueue, a deferred flush writes off the hot path, and a
@@ -405,6 +408,7 @@ filter; it never creates the file — an empty or missing database prints `no hi
 ```sh
 bun scripts/consumption-history.ts                     # the readings time table
 bun scripts/consumption-history.ts --busy              # subagent/primary hours per provider per day
+bun scripts/consumption-history.ts --busy --by-model   # hours by the model selected at open (revision 4)
 bun scripts/consumption-history.ts --intervals         # raw intervals, session ids included
 bun scripts/consumption-history.ts --events            # the mark and contradiction story
 bun scripts/consumption-history.ts --calibration       # the same calibrate() the router runs

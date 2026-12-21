@@ -373,23 +373,49 @@ On the real instance, after a few subagent-hours:
 
 1. **The DB exists and is private.** `ls -l ~/.local/share/opencode-tier-router/consumption.sqlite`
    — mode 0600; its size grows with activity (row counts rise between two reader runs).
-2. **The allowlist holds.** A dump grep finds nothing sensitive:
+2. **The allowlist holds (revision 4: column-aware queries, not a dump grep — a blanket grep
+   false-positives on `PRIMARY KEY` and `plan_key` schema text).** First confirm the migration ran
+   (it is lazy — the first writer open after release):
 
    ```sh
-   sqlite3 ~/.local/share/opencode-tier-router/consumption.sqlite .dump \
-     | grep -Ei 'key|token|bearer|http|@'          # empty
-   sqlite3 ~/.local/share/opencode-tier-router/consumption.sqlite .dump \
-     | grep -Eo 'claude-[a-z0-9-]+|gpt-[a-z0-9.-]+|qwen[a-z0-9.-]*|opus[a-z0-9.-]*|sonnet[a-z0-9.-]*' \
-     | sort -u                                      # only "claude-agent" — the provider id — may appear
+   DB=~/.local/share/opencode-tier-router/consumption.sqlite
+   sqlite3 "$DB" "SELECT count(*) FROM pragma_table_info('busy') WHERE name='model';"   # 1 — 0 means the migration has not run yet; run the rest after it has
    ```
 
-   Any other fragment is a model id leaking into the DB: a failure, not a note.
+   Then every count must be 0:
+
+   ```sh
+   # a) routed models live in busy.model only, and match the allowlist shape
+   sqlite3 "$DB" "SELECT count(*) FROM busy WHERE model IS NOT NULL AND (model NOT GLOB '*/*' OR model LIKE 'tier/%' OR model LIKE '%@%' OR model LIKE '%http%' OR model LIKE 'sk-%' OR length(model) > 160);"
+   # b) no model-shaped or free text in the other tables and the other busy columns
+   sqlite3 "$DB" "SELECT count(*) FROM calibrations WHERE window NOT IN ('weekly','5-hour');"
+   sqlite3 "$DB" "SELECT count(*) FROM events WHERE kind NOT IN ('mark_set','mark_expired','mark_cleared','quota_error','contradiction_set','recovery_verified');"
+   sqlite3 "$DB" "SELECT count(*) FROM readings WHERE window NOT IN ('weekly','5-hour','session','overall') AND window NOT GLOB '* cap';"
+   sqlite3 "$DB" "SELECT count(*) FROM busy WHERE end_reason IS NOT NULL AND end_reason NOT IN ('idle','failed','moved','expired','unload','cloud_off');"
+   sqlite3 "$DB" "SELECT count(*) FROM busy WHERE instance LIKE '%gpt%' OR instance LIKE '%claude-%' OR instance LIKE '%opus%' OR instance LIKE '%sonnet%' OR instance LIKE '%qwen%';"
+   # c) no secrets or content in the collected columns
+   sqlite3 "$DB" "SELECT count(*) FROM busy WHERE session_id LIKE '%http%' OR session_id LIKE '%@%' OR session_id LIKE '%token%';"
+   ```
+
+   Then eyeball what was collected — NULL is legitimate for historical rows and rejected refs;
+   everything else must be a well-formed `provider/id[#variant]`:
+
+   ```sh
+   sqlite3 "$DB" "SELECT provider, model, count(*) AS n FROM busy WHERE model IS NOT NULL GROUP BY provider, model ORDER BY n DESC LIMIT 10;"
+   ```
+
+   A non-zero count is a failure, not a note — investigate before dismissing it.
 3. **Session ids live in one column only (revision 3).** `ses_` appears in the dump, and only on
    `busy` rows (`busy.session_id`): the `readings`, `events` and `calibrations` dumps contain no
-   `ses_` at all.
+   `ses_` at all, and:
+
+   ```sh
+   sqlite3 "$DB" "SELECT count(*) FROM busy WHERE session_id IS NOT NULL AND session_id NOT GLOB 'ses_*';"   # 0
+   ```
 4. **Calibration is real.** `bun scripts/consumption-history.ts --calibration` shows `measured`
    sources with plausible Q (weekly) and Q5 (5-hour) — not `seed` — after a few subagent-hours;
-   `--busy` hours and `--intervals` agree by eye.
+   `--busy` hours and `--intervals` agree by eye. After a few cloud turns,
+   `--busy --by-model` shows non-NULL models with plausible hours (revision 4).
 5. **Landing is measurable.** After the first weekly reset,
    `bun scripts/consumption-history.ts --landing` answers "did it land at ±30m?" per window
    instance. Record the first measured Q/Q5 and the landing verdicts in

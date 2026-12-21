@@ -1,5 +1,7 @@
 # Capacity Scaling Implementation Plan
 
+> **Supersession note (2026-12-21, revision 4):** this historical execution record predates the routed-model amendment. The model-exclusion rule it cites ("no model ids" in the consumption DB) is superseded by revision 4 of `2026-12-21-capacity-scaling-design.md`; see `2026-12-21-history-model-attribution.md` for the plan that built `busy.model`. The body below is kept as the record of what revision 3 executed — do not rewrite it.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. Execution method: **native** (in-session, owner decision 2026-12-21), one fresh reviewer on the whole branch at the end.
 
 **Goal:** Measure burn rates (Q weekly, Q5 per 5-hour) from a local SQLite consumption DB and scale per-provider cloud slots with plan capacity: `slots = clamp(min(C5, A_W), 1, 15)`, gated by the pace mode.
