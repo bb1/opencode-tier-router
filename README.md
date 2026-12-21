@@ -79,6 +79,7 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
 | `quietHours` | `{}` | Per-provider local-time windows `"HH:MM-HH:MM"` (may cross midnight), for example `{ "corridor-inference": "22:50-01:00" }`. Inside a window the plugin does not touch the provider's host at all: no liveness probes, no assignments; a session on it moves away at its next prompt. A turn already in flight when the window opens still reaches the host until it ends. |
 | `maxRunningMinutes` | `120` | A session counted as running for this long with no new prompt is no longer counted. See "Slots" below. |
 | `codexHome` | `~/.local/share/opencode-tier-router/codex` | Where the plugin's own Codex login lives. It may not be `~/.codex` or `~/.claude` or inside them (symlinks are followed); such a value is a config error and the default is used. |
+| `historyPath` | `~/.local/share/opencode-tier-router/consumption.sqlite` | Where the consumption history (the calibration store behind the slot counts) lives. It may not be `~/.codex` or `~/.claude` or inside them; such a value is a config error and the default is used. See "Consumption history" below. |
 | `tiers.<name>.models` | — | The tier's real models. They are equals: the one with the most headroom serves (see "Policy"). |
 | `tiers.<name>.fallback` | `[]` | An ordered list of models, local or cloud, tried in order only when no entry in `models` is eligible. |
 | `tiers.<name>.requireLocal` | `true` | `false` lets the tier have no local model at all. Such a tier refuses while cloud is off. |
@@ -320,13 +321,19 @@ its first six days and 80%→100% across the final day — with a mode (`normal`
 cloud-dispatch signal: it dispatches up to that total and never reasons about providers, because the
 router places each cloud subagent on the provider with the most headroom.
 
-A provider's slot count is **min(weekly landing demand, 5-hour absorption)**, floored at 1 and capped
-at 15 (see `docs/superpowers/specs/2026-12-21-burst-pacing-design.md`). The weekly landing demand is
-the burn that returns the remaining budget to the weekly curve right at the reset (±30m), divided by a
-per-provider factor Q — the weekly-% one busy subagent burns per hour, seeded at 3. The 5-hour room
-term is the absorption **ceiling**: a provider tops out around 7 slots (8 for openai), so a burst can
-never race to 15. Claude's general slots pace to its 80% landing limit (the architect reserve), openai
-to 100%. Three rules back it:
+A provider's slot count is **clamp(min(C5, A_W), 1, 15)** — the capacity the windows can carry,
+limited by the pace allowance and gated by the mode (see
+`docs/superpowers/specs/2026-12-21-capacity-scaling-design.md`). **C5**, the 5-hour capacity, spends
+the room to the provider's 5-hour cap evenly up to the window's reset. **A_W**, the weekly allowance,
+is the burn that puts the weekly budget back on its landing curve — capped at the provider's landing
+limit (claude's 80% architect reserve releases to 100% in the weekly window's last 3 hours; others
+land at 100%) — over the next wave. Both terms divide by the measured burn: **Q**, the weekly-% one
+busy subagent burns per hour, and **Q5**, its 5-hour analogue, are calibrated from the consumption
+DB; manual overrides take precedence, the seeds (3 and 8) are the fallback. A bigger subscription
+funds more slots: identical readings that give a small plan 1 slot give a 20× plan 8. Gates: a
+provider in conserve, contradicted ("recovery unverified") or carrying an expired weekly reading
+gets 1; one at or over its 5-hour cap gets 0 until the buffer releases; the paid overflow gets 0.
+Three rules back it:
 
 - **5-hour buffer:** a cloud provider at or over its 5-hour cap — 100% for every provider by
   default, `claude-agent` at 80% (its headroom reserve; the 80–100% band stays architect-only) — is
@@ -368,6 +375,41 @@ has nothing left to delegate; call `router_status` before a substantial dispatch
 quota failure, follow its PACE block, in CONSERVE keep local lanes running and defer only optional
 cloud-bound work, never drop a required gate — and make no budget calculations yourself. Budget
 figures are never pushed into the context entry; only the static protocol is.
+
+## Consumption history
+
+While cloud is on, the plugin records its own consumption to a local SQLite database — the
+calibration store behind the slot counts above, and the audit trail for them. What lands in it:
+
+- **Readings:** per provider and window, the used % the source reported, its reset and the plan key,
+  throttled so an unchanged reading is written at most every 5 minutes.
+- **Busy intervals:** when subagents and primary sessions ran, on which provider, with the OpenCode
+  **session id** — the join-ready handle for later attribution. Hours per role are the Q/Q5 evidence.
+- **Events:** exhaustion marks, quota errors, contradictions and verified recoveries.
+
+Where and how:
+
+- `historyPath` (default `~/.local/share/opencode-tier-router/consumption.sqlite`), like `codexHome`,
+  may not point inside `~/.codex` or `~/.claude`. The file is mode 0600; every table keeps 90 days.
+- **Allowlisted columns only:** no model ids, no detail text, no tokens or URLs. Session ids appear
+  in `busy.session_id` and nowhere else; anything failing the id pattern is stored as NULL.
+- **Inert while cloud is off:** nothing is read or written; the one exception is closing the open
+  intervals when cloud is switched off or the plugin unloads, so the hours stay honest.
+- Routing never waits on it: the hooks only enqueue, a deferred flush writes off the hot path, and a
+  missing, corrupt or unwritable database degrades to a no-op recorder — the seed constants stay in
+  charge and nothing about routing changes.
+
+The reader audits it without OpenCode (`--json` for every view; `--provider`, `--since`/`--until`
+filter; it never creates the file — an empty or missing database prints `no history yet`):
+
+```sh
+bun scripts/consumption-history.ts                     # the readings time table
+bun scripts/consumption-history.ts --busy              # subagent/primary hours per provider per day
+bun scripts/consumption-history.ts --intervals         # raw intervals, session ids included
+bun scripts/consumption-history.ts --events            # the mark and contradiction story
+bun scripts/consumption-history.ts --calibration       # the same calibrate() the router runs
+bun scripts/consumption-history.ts --landing           # did each window land at its reset?
+```
 
 ## Skills
 

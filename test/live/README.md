@@ -358,3 +358,40 @@ Correctness is unaffected: every stream reads the same host state, and attributi
 host-global, so no cross-location over-commit is possible. Cost is N SSE connections with a log
 replay each — trivial for llama-swap. Reducing to one stream would require a shared feeder
 outside the plugin's per-location lifecycle; not worth it.
+
+## Capacity-scaling live check (after the next deploy)
+
+The `feat/capacity-redesign` branch ships the consumption DB and the capacity slot model. The DB
+does not exist until the owner deploys the branch — this check runs after that deploy, once a few
+hours of live subagent work have accumulated.
+
+**Isolation first:** `isolated.sh` now passes `historyPath=$LIVE/state/history/consumption.sqlite`
+(the lazy open creates the directory), so any live run inside an isolated instance writes to the
+test directory and never to the real calibration data.
+
+On the real instance, after a few subagent-hours:
+
+1. **The DB exists and is private.** `ls -l ~/.local/share/opencode-tier-router/consumption.sqlite`
+   — mode 0600; its size grows with activity (row counts rise between two reader runs).
+2. **The allowlist holds.** A dump grep finds nothing sensitive:
+
+   ```sh
+   sqlite3 ~/.local/share/opencode-tier-router/consumption.sqlite .dump \
+     | grep -Ei 'key|token|bearer|http|@'          # empty
+   sqlite3 ~/.local/share/opencode-tier-router/consumption.sqlite .dump \
+     | grep -Eo 'claude-[a-z0-9-]+|gpt-[a-z0-9.-]+|qwen[a-z0-9.-]*|opus[a-z0-9.-]*|sonnet[a-z0-9.-]*' \
+     | sort -u                                      # only "claude-agent" — the provider id — may appear
+   ```
+
+   Any other fragment is a model id leaking into the DB: a failure, not a note.
+3. **Session ids live in one column only (revision 3).** `ses_` appears in the dump, and only on
+   `busy` rows (`busy.session_id`): the `readings`, `events` and `calibrations` dumps contain no
+   `ses_` at all.
+4. **Calibration is real.** `bun scripts/consumption-history.ts --calibration` shows `measured`
+   sources with plausible Q (weekly) and Q5 (5-hour) — not `seed` — after a few subagent-hours;
+   `--busy` hours and `--intervals` agree by eye.
+5. **Landing is measurable.** After the first weekly reset,
+   `bun scripts/consumption-history.ts --landing` answers "did it land at ±30m?" per window
+   instance. Record the first measured Q/Q5 and the landing verdicts in
+   `docs/superpowers/specs/2026-12-21-capacity-scaling-design.md` — the owner's acceptance test for
+   the capacity model is the post-facto landing, not the seeds.
