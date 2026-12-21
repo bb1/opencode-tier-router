@@ -11,7 +11,9 @@
  *
  * Per-provider cloud slots are min(weekly landing demand, 5-hour absorption) — the burn that puts
  * the weekly budget back on its landing curve at the reset, bounded by what the 5-hour window can
- * take. See docs/superpowers/specs/2026-12-21-burst-pacing-design.md.
+ * take. A capped landing limit (claude's 80 reserve) releases to 100% in the weekly window's last
+ * 3 hours; nothing aims at the released limit before the frame (owner 2026-12-21).
+ * See docs/superpowers/specs/2026-12-21-burst-pacing-design.md.
  */
 import { choose, fiveHourCapFor, formatReset } from "./policy.ts"
 import { formatModel, isCloud, type Options, type ProviderState, type Snapshot, type Tier, type UsageWindow } from "./types.ts"
@@ -35,6 +37,7 @@ const LANDING_TOLERANCE_H = 0.5 // horizon floor = the owner's ±30m; caps the e
 const CONSERVE_BAND_PCT = 5 // the weekly conserve band, tapering to 0 at the reset on the final day
 const DEFAULT_LANDING_LIMIT = 100 // where a provider's weekly landing aims
 const WEEKLY_LANDING_PCT: Record<string, number> = { "claude-agent": 80 } // claude's architect reserve; others land at 100
+const WEEKLY_RELEASE_H = 3 // owner 2026-12-21: a capped landing limit releases to 100% in the weekly window's last hours
 
 export type PaceMode = "normal" | "conserve" | "burst"
 
@@ -146,12 +149,23 @@ function fiveHourPace(w: UsageWindow, used: number, at: number, st: ProviderStat
   return { name: w.name, usedPct: used, resetsAt, targetPct: 100, mode }
 }
 
-const landingLimitFor = (providerID: string): number => WEEKLY_LANDING_PCT[providerID] ?? DEFAULT_LANDING_LIMIT
+/**
+ * The weekly landing limit: a provider's reserve (below 100) releases to 100 once the last
+ * WEEKLY_RELEASE_H hours of the weekly window begin (owner 2026-12-21: "even with Claude I'll allow
+ * exhausting the consumption to 100% within the last 3 hours. But we should not aim towards this
+ * before that frame."). Gated on the hours left NOW, so nothing aims at the released limit before
+ * the frame.
+ */
+const landingLimitFor = (providerID: string, hoursLeft: number): number => {
+  const base = WEEKLY_LANDING_PCT[providerID] ?? DEFAULT_LANDING_LIMIT
+  return base < DEFAULT_LANDING_LIMIT && hoursLeft <= WEEKLY_RELEASE_H ? DEFAULT_LANDING_LIMIT : base
+}
 const pctPerSlotH = (providerID: string): number => WEEKLY_PCT_PER_SLOT_H[providerID] ?? DEFAULT_PCT_PER_SLOT_H
 
-/** The weekly landing curve at τ: the ramp capped at the provider's landing limit L (claude 80, others 100). */
-function landingCurve(weekly: WindowPace, providerID: string, tau: number): number {
-  return Math.min(landingLimitFor(providerID), weeklyTargetAt(weekly.resetsAt!, weekly.lengthMs, tau))
+/** The weekly landing curve at τ: the ramp capped at the provider's landing limit L (claude 80, others 100; a reserve releases to 100 in the last 3h). */
+function landingCurve(weekly: WindowPace, providerID: string, now: number, tau: number): number {
+  const hoursLeft = Math.max(0, (weekly.resetsAt! - now) / HOUR)
+  return Math.min(landingLimitFor(providerID, hoursLeft), weeklyTargetAt(weekly.resetsAt!, weekly.lengthMs, tau))
 }
 
 /**
@@ -163,7 +177,7 @@ function neededRate(weekly: WindowPace, providerID: string, now: number): number
   const resetsAt = weekly.resetsAt!
   const hoursLeft = Math.max(0, (resetsAt - now) / HOUR)
   const h = Math.min(Math.max(hoursLeft, LANDING_TOLERANCE_H), WEEKLY_HORIZON_H)
-  return Math.max(0, landingCurve(weekly, providerID, now + h * HOUR) - weekly.usedPct) / h
+  return Math.max(0, landingCurve(weekly, providerID, now, now + h * HOUR) - weekly.usedPct) / h
 }
 
 const clampSlots = (n: number): number => Math.min(MAX_SLOTS, Math.max(1, n))

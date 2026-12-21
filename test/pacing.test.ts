@@ -238,6 +238,26 @@ test("slots: Claude's general slots pace to the 80 reserve; openai to 100", () =
   expect(over.slots["claude-agent"]).toBe(1)
 })
 
+test("slots: Claude's reserve releases in the last 3 hours — aims at 100 inside the frame, never before it", () => {
+  // Owner 2026-12-21: "even with Claude I'll allow exhausting the consumption to 100% within the last
+  // 3 hours. But we should not aim towards this before that frame."
+  // Before the frame (3h05m out): L stays 80 → need (80−60)/3.083 = 6.49/h → ceil(6.49/3) = 3
+  const before = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(0, 5 * HOUR), weekly(60, 3 * HOUR + 5 * 60_000)] }) })
+  expect(before.slots["claude-agent"]).toBe(3)
+  // At the boundary (3h00m out, inclusive): L releases to 100 → need (100−60)/3 = 13.33/h → ceil(13.33/3) = 5
+  const atFrame = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(0, 5 * HOUR), weekly(60, 3 * HOUR)] }) })
+  expect(atFrame.slots["claude-agent"]).toBe(5)
+  // Inside the frame (2h55m out): need (100−60)/2.917 = 13.71/h → 5
+  const inside = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(0, 5 * HOUR), weekly(60, 3 * HOUR - 5 * 60_000)] }) })
+  expect(inside.slots["claude-agent"]).toBe(5)
+  // Inside the frame and past the reserve: 85 used, 2h out → need (100−85)/2 = 7.5/h → 3 (the old formula floored at 1)
+  const past = report({ "claude-agent": cloud({ usedPct: 85, windows: [five(0, 5 * HOUR), weekly(85, 2 * HOUR)] }) })
+  expect(past.slots["claude-agent"]).toBe(3)
+  // The absorption ceiling still binds inside the frame: 5h at 79 → absorb ceil(1/13) = 1
+  const capped = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(79, 5 * HOUR), weekly(60, 2 * HOUR)] }) })
+  expect(capped.slots["claude-agent"]).toBe(1)
+})
+
 test("slots: a contradicted (recovery unverified) provider never accelerates", () => {
   const r = report({ openai: cloud({ usedPct: 60, contradiction: { sinceMs: AT - HOUR, usedPct: 40 }, windows: [five(10, 2 * HOUR), weekly(60, 2 * HOUR)] }) })
   expect(r.slots["openai"]).toBe(1) // without the contradiction this state demands 7
@@ -273,7 +293,7 @@ test("cloudSlotsTotal reaches the 15 cap with claude + openai at the reset", () 
 
 test("slots invariants I1/I2/I4 hold over a grid of states (burst-pacing design §A3)", () => {
   const cap = (id: string) => (id === "openai" ? 100 : 80) // fiveHourCapFor
-  const landing = (id: string) => (id === "openai" ? 100 : 80) // L: the architect reserve for claude
+  const landing = (id: string, hoursLeft: number) => (id === "openai" ? 100 : hoursLeft <= 3 ? 100 : 80) // L: claude's reserve releases to 100 in the last 3h (owner 2026-12-21)
   const Q = 3
   for (const id of ["claude-agent", "openai"]) {
     for (const used5h of [0, 40, 79, 80, 100]) {
@@ -288,7 +308,7 @@ test("slots invariants I1/I2/I4 hold over a grid of states (burst-pacing design 
           // I1: never more than the 5-hour window can absorb (or the floor of 1)
           expect(slots).toBeLessThanOrEqual(Math.max(1, absorb))
           // I2: never more than the remaining weekly budget can fund over the ±30m floor
-          expect(slots).toBeLessThanOrEqual(Math.max(1, Math.ceil((landing(id) - usedW) / (Q * 0.5))))
+          expect(slots).toBeLessThanOrEqual(Math.max(1, Math.ceil((landing(id, hoursLeft) - usedW) / (Q * 0.5))))
         }
       }
     }
