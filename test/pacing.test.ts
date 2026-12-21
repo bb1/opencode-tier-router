@@ -89,20 +89,43 @@ test("the 5-hour conserve threshold is 100 by default and 80 for claude-agent (h
   expect(modeOf("openai", 100)).toBe("conserve") // 100 >= 100
 })
 
-test("projection from a previous reading flags exhaustion before reset", () => {
-  // 50% two hours ago, 80% now, reset in 2h → 15%/h → 110% projected: conserve.
-  const projected = report({
-    openai: cloud({ usedPct: 80, readAtMs: AT, prev: { usedPct: 50, readAtMs: AT - 2 * HOUR }, windows: [five(80, 2 * HOUR)] }),
-  }).providers["openai"]!
-  expect(projected.status === "paced" && projected.windows[0]!.mode).toBe("conserve")
-  // 70% → 75% now, reset in 2h → 2.5%/h → 90% projected: normal.
-  const fine = report({
-    openai: cloud({ usedPct: 75, readAtMs: AT, prev: { usedPct: 70, readAtMs: AT - 2 * HOUR }, windows: [five(75, 2 * HOUR)] }),
-  }).providers["openai"]!
-  expect(fine.status === "paced" && fine.windows[0]!.mode).toBe("normal")
-  // no previous reading: no projection, 79% stays normal.
-  const noPrev = report({ openai: cloud({ usedPct: 79, windows: [five(79, 2 * HOUR)] }) }).providers["openai"]!
-  expect(noPrev.status === "paced" && noPrev.windows[0]!.mode).toBe("normal")
+// B4: the 5-hour projection reads `windowBaselines` (the board's same-window, same-instance
+// baselines, ≥15 min old) — never `st.prev`, which can be a reading of a different window.
+const base5 = (usedPct: number, ageMs: number) => ({ "5-hour": { usedPct, readAtMs: AT - ageMs } })
+const paceMode = (st: Partial<ProviderState>) => {
+  const p = report({ openai: cloud(st) }).providers["openai"]!
+  return p.status === "paced" ? p.windows[0]!.mode : "none"
+}
+
+test("a 5-hour baseline ≥15 min old in the same instance projecting exhaustion flags conserve", () => {
+  // 50% two hours ago, 80% now, reset in 2h → 15%/h → 80 + 15×1.5 = 102.5 ≥ 100: conserve.
+  expect(paceMode({ usedPct: 80, readAtMs: AT, windowBaselines: base5(50, 2 * HOUR), windows: [five(80, 2 * HOUR)] })).toBe("conserve")
+  // 70% → 75% now, reset in 2h → 2.5%/h → 78.75 projected: normal.
+  expect(paceMode({ usedPct: 75, readAtMs: AT, windowBaselines: base5(70, 2 * HOUR), windows: [five(75, 2 * HOUR)] })).toBe("normal")
+  // no baseline: no projection, 79% stays normal.
+  expect(paceMode({ usedPct: 79, windows: [five(79, 2 * HOUR)] })).toBe("normal")
+})
+
+test("the projection ignores st.prev entirely — a prev from another window cannot drive it", () => {
+  // prev would project 30 → 80 in 2h = 25%/h → 117.5: the old bug said conserve. The 5-hour
+  // baseline (60 → 80 = 10%/h → 95) says the window is fine, and prev must not change that.
+  const st = { usedPct: 80, readAtMs: AT, prev: { usedPct: 30, readAtMs: AT - 2 * HOUR }, windowBaselines: base5(60, 2 * HOUR), windows: [five(80, 2 * HOUR)] }
+  expect(paceMode(st)).toBe("normal")
+  // prev alone (no baseline): still no projection — prev is no longer read here at all.
+  expect(paceMode({ usedPct: 80, readAtMs: AT, prev: { usedPct: 30, readAtMs: AT - 2 * HOUR }, windows: [five(80, 2 * HOUR)] })).toBe("normal")
+})
+
+test("a baseline younger than 15 minutes gives no projection", () => {
+  // 10 minutes old: the board would never have exposed it; fiveHourPace re-checks the age floor.
+  expect(paceMode({ usedPct: 80, readAtMs: AT, windowBaselines: base5(50, 10 * 60_000), windows: [five(80, 2 * HOUR)] })).toBe("normal")
+})
+
+test("projected exhaustion within 30 minutes of the reset is not conserve", () => {
+  // 76% an hour ago, 88% now, reset in 1h → 12%/h → 88 + 12×(1 − 0.5) = 94 < 100: normal
+  // (without the 30-minute margin it would be 88 + 12×1 = 100: conserve).
+  expect(paceMode({ usedPct: 88, readAtMs: AT, windowBaselines: base5(76, HOUR), windows: [five(88, HOUR)] })).toBe("normal")
+  // The same rate with 2h left: 88 + 12×1.5 = 106 ≥ 100 → conserve.
+  expect(paceMode({ usedPct: 88, readAtMs: AT, windowBaselines: base5(76, HOUR), windows: [five(88, 2 * HOUR)] })).toBe("conserve")
 })
 
 // ---- unreliable readings ----
@@ -153,31 +176,42 @@ test("unknown never recommends acceleration", () => {
 
 // ---- per-provider cloud slots and tiers ----
 
-// Slots = min(weekly landing demand, 5-hour absorption), floored at 1 and capped at 15 — see
-// docs/superpowers/specs/2026-12-21-burst-pacing-design.md. The burn factor Q is seeded at 3.
+// Slots = clamp(min(C5, A_W), 1, 15): the 5-hour capacity the window can carry (C5, the burn that
+// spends the 5-hour room evenly up to its reset) limited by the weekly pace allowance (A_W, the
+// burn that puts the weekly budget back on its landing curve), gated by the mode — seeds Q = 3,
+// Q5 = 8; a fixture's `burn` overrides them. See docs/superpowers/specs/2026-12-21-capacity-scaling-design.md §2.
+const burnOf = (q: number, q5: number) => ({
+  weekly: { pctPerSubagentH: q, basisH: 24, backgroundPctH: 0, source: "measured" as const },
+  fiveHour: { pctPerSubagentH: q5, basisH: 24, backgroundPctH: 0, source: "measured" as const },
+})
 
-test("slots: a tight 5-hour provider gets 1 even with an empty weekly", () => {
-  // claude-agent: 5h 80% (cap 80 → absorb 0) → floor 1; the weekly is far under its own curve too
+test("slots: a 5-hour window at the cap blocks the provider — no phantom slot (B3)", () => {
+  // claude-agent 5h at 80 = its cap: fiveHourBuffer blocks until 15 min before the reset → 0,
+  // whatever the weekly says (the old absorption formula floored this at 1).
   const r = report({ "claude-agent": cloud({ usedPct: 80, windows: [five(80, 2 * HOUR), weekly(52, 5 * DAY)] }) })
-  expect(r.slots["claude-agent"]).toBe(1)
+  expect(r.slots["claude-agent"]).toBe(0)
 })
 
-test("slots: an on-curve claude mid-week gets what the curve needs (1)", () => {
+test("slots: an on-curve claude mid-week gets what the curve needs (2)", () => {
+  // C5 = floor((80 − 33)/(8 × 2)) = floor(47/16) = 2; A_W: h = 1, line = min(80, 67.22 + 5) = 72.22
+  // → floor((72.22 − 62)/3) = 3; min(2, 3) = 2.
   const r = report({ "claude-agent": cloud({ usedPct: 62, windows: [five(33, 2 * HOUR), weekly(62, 2 * DAY)] }) })
-  expect(r.slots["claude-agent"]).toBe(1) // need = (69.4 − 62)/5 = 1.49 → ceil(1.49/3) = 1; absorb 4
+  expect(r.slots["claude-agent"]).toBe(2)
 })
 
-test("slots: a behind provider near the reset is bounded by absorption, not raced to the cap", () => {
-  // final day, 6h left, weekly 70: openai's landing needs 2 (absorb 5); claude's reserve (L=80) needs 1
+test("slots: a behind provider near the reset is bounded by its 5-hour capacity, not raced to the cap", () => {
+  // final day, 6h left, weekly 70, 5h 40 @2h: openai C5 = floor(60/16) = 3, A_W = floor((96.88 − 70)/3) = 8 → 3;
+  // claude C5 = floor(40/16) = 2, its landing line is the 80 reserve → A_W = floor(10/3) = 3 → 2.
   const oai = report({ openai: cloud({ usedPct: 70, windows: [five(40, 2 * HOUR), weekly(70, 6 * HOUR)] }) })
-  expect(oai.slots["openai"]).toBe(2)
+  expect(oai.slots["openai"]).toBe(3)
   const cl = report({ "claude-agent": cloud({ usedPct: 70, windows: [five(40, 2 * HOUR), weekly(70, 6 * HOUR)] }) })
-  expect(cl.slots["claude-agent"]).toBe(1)
+  expect(cl.slots["claude-agent"]).toBe(2)
 })
 
 test("slots: an empty provider at week start gets 1 (the curve needs only the slope), 0 for a blocked one", () => {
+  // line at week start +1h = target 0.56 + band 5 = 5.56 → A_W = floor(5.56/3) = 1; C5 = 2 (claude) / 2 (openai).
   const buffered = report({ "claude-agent": cloud({ usedPct: 0, windows: [five(0, 5 * HOUR), weekly(0, 7 * DAY)] }) })
-  expect(buffered.slots["claude-agent"]).toBe(1) // need = ramp slope 0.56/h → ceil(0.56/3) = 1
+  expect(buffered.slots["claude-agent"]).toBe(1)
   const oai = report({ openai: cloud({ usedPct: 0, windows: [five(0, 5 * HOUR), weekly(0, 7 * DAY)] }) })
   expect(oai.slots["openai"]).toBe(1)
   const blocked = report({ "claude-agent": cloud({ state: "exhausted", windows: [five(99, HOUR)] }) })
@@ -186,54 +220,56 @@ test("slots: an empty provider at week start gets 1 (the curve needs only the sl
 
 test("cloudSlotsTotal sums the per-provider slots, capped at 15", () => {
   const r = report({
-    "claude-agent": cloud({ usedPct: 62, windows: [five(33, 2 * HOUR), weekly(62, 2 * DAY)] }), // 1
-    openai: cloud({ usedPct: 10, windows: [five(10, 2 * HOUR), weekly(10, 5 * DAY)] }), // need 3.88/h → ceil(3.88/3) = 2
+    "claude-agent": cloud({ usedPct: 62, windows: [five(33, 2 * HOUR), weekly(62, 2 * DAY)] }), // 2
+    openai: cloud({ usedPct: 10, windows: [five(10, 2 * HOUR), weekly(10, 5 * DAY)] }), // C5 = floor(90/16) = 5; A_W = floor((27.22 + 5 − 10)/3) = 7 → 5
   })
-  expect(r.slots["claude-agent"]).toBe(1)
-  expect(r.cloudSlotsTotal).toBe(3) // 1 + 2, under the cap
+  expect(r.slots["claude-agent"]).toBe(2)
+  expect(r.slots["openai"]).toBe(5)
+  expect(r.cloudSlotsTotal).toBe(7) // 2 + 5, under the cap
 })
 
-// ---- absorption bounds and guards (burst-pacing design §A3, §A8) ----
+// ---- capacity bounds and guards (capacity-scaling spec §2.3) ----
 
-test("slots I1 (5-hour absorption): a 2h-out behind provider is capped by its 5-hour room, not its demand", () => {
-  // openai 5h 40 (absorb ceil(60/13)=5), weekly 60 @2h → demand 7, absorb 5 → 5 (the old formula said 15)
+test("slots I1 (5-hour capacity): a 2h-out behind provider is capped by its 5-hour room, not its demand", () => {
+  // openai 5h 40 (C5 = floor(60/16) = 3), weekly 60 @2h → A_W = floor((99.38 − 60)/3) = 13 → 3.
   const oai = report({ openai: cloud({ usedPct: 60, windows: [five(40, 2 * HOUR), weekly(60, 2 * HOUR)] }) })
-  expect(oai.slots["openai"]).toBe(5)
-  // claude 5h 75 (absorb ceil(5/13)=1), weekly 60 @2h → demand 4, absorb 1 → 1
+  expect(oai.slots["openai"]).toBe(3)
+  // claude 5h 75 (C5 = floor(5/16) = 0), weekly 60 @2h → A_W = 13 → the floor of 1.
   const cl = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(75, 2 * HOUR), weekly(60, 2 * HOUR)] }) })
   expect(cl.slots["claude-agent"]).toBe(1)
 })
 
-test("slots I2 (weekly absorption): demand never exceeds what the remaining weekly budget can fund", () => {
-  // openai 5h 10, weekly 98 @2h → only 2 points left → need 1/h → 1
+test("slots I2 (weekly allowance): demand never exceeds what the remaining weekly budget can fund", () => {
+  // openai 5h 10, weekly 98 @2h → line 99.38 → A_W = floor((99.38 − 98)/3) = 0 → the floor of 1.
   const r = report({ openai: cloud({ usedPct: 98, windows: [five(10, 2 * HOUR), weekly(98, 2 * HOUR)] }) })
   expect(r.slots["openai"]).toBe(1)
 })
 
-test("slots: the horizon floors at 30 minutes, capping the end-of-window burst", () => {
-  // openai 5h 10, weekly 97 @20min → h floored at 0.5 → need 6/h → 2 (without the floor it would be 3)
+test("slots: the wave horizon floors at 30 minutes, capping the end-of-window burst", () => {
+  // openai 5h 10 @20min, weekly 97 @20min → h = 0.5, line = 100 → A_W = floor(3/(3 × 0.5)) = 2.
   const r = report({ openai: cloud({ usedPct: 97, windows: [five(10, 20 * 60_000), weekly(97, 20 * 60_000)] }) })
   expect(r.slots["openai"]).toBe(2)
 })
 
-test("slots I3 (no cliffs): equal slots either side of the old 24h and 3h marks", () => {
+test("slots I3 (no cliffs): equal slots either side of the day boundary and the release frame", () => {
   const at = (weeklyUsed: number, resetsInMs: number) =>
     report({ openai: cloud({ usedPct: weeklyUsed, windows: [five(10, 2 * HOUR), weekly(weeklyUsed, resetsInMs)] }) }).slots["openai"]
-  // straddle the old 24h boost mark: weekly 70 → 1 at 24h05m and 23h55m (the old formula gave 3 and 7)
-  expect(at(70, 24 * HOUR + 5 * 60_000)).toBe(1)
-  expect(at(70, 24 * HOUR - 5 * 60_000)).toBe(1)
-  // straddle the old 3h release mark: weekly 85 → 2 at 3h05m and 2h55m
-  expect(at(85, 3 * HOUR + 5 * 60_000)).toBe(2)
-  expect(at(85, 3 * HOUR - 5 * 60_000)).toBe(2)
+  // straddle the day boundary: weekly 70 → 5 at 24h05m (line 85.57) and 23h55m (line 85.68).
+  expect(at(70, 24 * HOUR + 5 * 60_000)).toBe(5)
+  expect(at(70, 24 * HOUR - 5 * 60_000)).toBe(5)
+  // straddle the 3h frame (openai's landing limit is 100 either side): weekly 85 → 4 at 3h05m and 2h55m.
+  expect(at(85, 3 * HOUR + 5 * 60_000)).toBe(4)
+  expect(at(85, 3 * HOUR - 5 * 60_000)).toBe(4)
 })
 
 test("slots: Claude's general slots pace to the 80 reserve; openai to 100", () => {
-  // 10h out, weekly 70: claude's landing limit is 80 → need (80−70)/5 = 2 → 1; openai's is 100 → 2
+  // 10h out, weekly 70, 5h 10 @2h: claude's landing line is the 80 reserve → A_W = floor(10/3) = 3 (C5 = 4);
+  // openai's line is target+band = 94.38 → A_W = floor(24.38/3) = 8, C5 = 5 → 5.
   const cl = report({ "claude-agent": cloud({ usedPct: 70, windows: [five(10, 2 * HOUR), weekly(70, 10 * HOUR)] }) })
-  expect(cl.slots["claude-agent"]).toBe(1)
+  expect(cl.slots["claude-agent"]).toBe(3)
   const oai = report({ openai: cloud({ usedPct: 70, windows: [five(10, 2 * HOUR), weekly(70, 10 * HOUR)] }) })
-  expect(oai.slots["openai"]).toBe(2)
-  // claude already above its 80 landing limit → need 0 → floor 1
+  expect(oai.slots["openai"]).toBe(5)
+  // claude already above its 80 landing limit → A_W = 0 → the floor of 1.
   const over = report({ "claude-agent": cloud({ usedPct: 82, windows: [five(10, 2 * HOUR), weekly(82, 10 * HOUR)] }) })
   expect(over.slots["claude-agent"]).toBe(1)
 })
@@ -241,32 +277,34 @@ test("slots: Claude's general slots pace to the 80 reserve; openai to 100", () =
 test("slots: Claude's reserve releases in the last 3 hours — aims at 100 inside the frame, never before it", () => {
   // Owner 2026-12-21: "even with Claude I'll allow exhausting the consumption to 100% within the last
   // 3 hours. But we should not aim towards this before that frame."
-  // Before the frame (3h05m out): L stays 80 → need (80−60)/3.083 = 6.49/h → ceil(6.49/3) = 3
-  const before = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(0, 5 * HOUR), weekly(60, 3 * HOUR + 5 * 60_000)] }) })
-  expect(before.slots["claude-agent"]).toBe(3)
-  // At the boundary (3h00m out, inclusive): L releases to 100 → need (100−60)/3 = 13.33/h → ceil(13.33/3) = 5
-  const atFrame = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(0, 5 * HOUR), weekly(60, 3 * HOUR)] }) })
-  expect(atFrame.slots["claude-agent"]).toBe(5)
-  // Inside the frame (2h55m out): need (100−60)/2.917 = 13.71/h → 5
-  const inside = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(0, 5 * HOUR), weekly(60, 3 * HOUR - 5 * 60_000)] }) })
-  expect(inside.slots["claude-agent"]).toBe(5)
-  // Inside the frame and past the reserve: 85 used, 2h out → need (100−85)/2 = 7.5/h → 3 (the old formula floored at 1)
-  const past = report({ "claude-agent": cloud({ usedPct: 85, windows: [five(0, 5 * HOUR), weekly(85, 2 * HOUR)] }) })
-  expect(past.slots["claude-agent"]).toBe(3)
-  // The absorption ceiling still binds inside the frame: 5h at 79 → absorb ceil(1/13) = 1
-  const capped = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(79, 5 * HOUR), weekly(60, 2 * HOUR)] }) })
-  expect(capped.slots["claude-agent"]).toBe(1)
+  // Q5 = 0.2 so C5 (80 at a fresh 5h window) never binds: the numbers are pure A_W.
+  const burn = { fiveHour: { pctPerSubagentH: 0.2, basisH: 50, backgroundPctH: 0, source: "measured" as const } }
+  const slotsWith = (usedW: number, resetsInMs: number, used5 = 0) =>
+    report({ "claude-agent": cloud({ usedPct: usedW, burn, windows: [five(used5, 5 * HOUR), weekly(usedW, resetsInMs)] }) }).slots["claude-agent"]
+  // Before the frame (3h05m out): L stays 80 → A_W = floor((80 − 60)/3) = 6.
+  expect(slotsWith(60, 3 * HOUR + 5 * 60_000)).toBe(6)
+  // At the boundary (3h00m out, inclusive): L releases to 100 → line 98.75 → A_W = floor(38.75/3) = 12.
+  expect(slotsWith(60, 3 * HOUR)).toBe(12)
+  // Inside the frame (2h55m out): line 98.80 → A_W = 12.
+  expect(slotsWith(60, 3 * HOUR - 5 * 60_000)).toBe(12)
+  // Inside the frame and past the reserve: 85 used, 2h out → line 99.38 → A_W = floor(14.38/3) = 4.
+  expect(slotsWith(85, 2 * HOUR)).toBe(4)
+  // The 5-hour capacity still binds inside the frame: 5h at 79 → C5 = floor(1/(0.2 × 5)) = 1.
+  expect(slotsWith(60, 2 * HOUR, 79)).toBe(1)
 })
 
 test("slots: a contradicted (recovery unverified) provider never accelerates", () => {
   const r = report({ openai: cloud({ usedPct: 60, contradiction: { sinceMs: AT - HOUR, usedPct: 40 }, windows: [five(10, 2 * HOUR), weekly(60, 2 * HOUR)] }) })
-  expect(r.slots["openai"]).toBe(1) // without the contradiction this state demands 7
+  expect(r.slots["openai"]).toBe(1) // without the contradiction this state takes 5 (C5 = floor(90/16))
 })
 
-test("slots: the paid overflow provider is never a consumption target", () => {
-  // openrouter is the default overflow provider (options.ts): paid, so never paced for consumption
+test("slots: the paid overflow provider is never a consumption target — not even with measured burn", () => {
+  // openrouter is the default overflow provider (options.ts): paid, so never paced for consumption.
   const r = report({ openrouter: cloud({ usedPct: 10, windows: [five(10, 2 * HOUR), weekly(10, 2 * DAY)] }) })
   expect(r.slots["openrouter"]).toBe(0)
+  // Review focus 3: even a measured burn that would fund many slots leaves the overflow at 0.
+  const rich = report({ openrouter: cloud({ usedPct: 10, burn: burnOf(0.25, 0.5), windows: [five(10, 2 * HOUR), weekly(10, 2 * DAY)] }) })
+  expect(rich.slots["openrouter"]).toBe(0)
 })
 
 test("slots: an expired weekly reading (reset already past) floors at 1, never accelerates", () => {
@@ -274,41 +312,75 @@ test("slots: an expired weekly reading (reset already past) floors at 1, never a
   expect(r.slots["openai"]).toBe(1)
 })
 
-test("slots: a 5-hour-only provider keeps today's absorption behaviour", () => {
-  // openai with only a 5-hour window at 10% → absorb ceil(90/13) = 7 (no weekly to pace against)
+test("slots: a 5-hour-only provider is paced by its 5-hour capacity", () => {
+  // openai with only a 5-hour window at 10%, reset in 2h → C5 = floor(90/(8 × 2)) = 5.
   const r = report({ openai: cloud({ usedPct: 10, windows: [five(10, 2 * HOUR)] }) })
-  expect(r.slots["openai"]).toBe(7)
+  expect(r.slots["openai"]).toBe(5)
 })
 
-test("cloudSlotsTotal reaches the 15 cap with claude + openai at the reset", () => {
-  // 1h out, both empty: claude absorb 7 + openai absorb 8 = 15
+test("cloudSlotsTotal reaches the 15 cap when both providers are at the reset", () => {
+  // 30min out, both empty: claude C5 = floor(80/(8 × 0.5)) = 20, openai C5 = floor(100/4) = 25;
+  // A_W = floor(100/(3 × 0.5)) = 66 for both → each clamps to 15, the total caps at 15.
   const r = report({
-    "claude-agent": cloud({ usedPct: 0, windows: [five(0, 2 * HOUR), weekly(0, 1 * HOUR)] }),
-    openai: cloud({ usedPct: 0, windows: [five(0, 2 * HOUR), weekly(0, 1 * HOUR)] }),
+    "claude-agent": cloud({ usedPct: 0, windows: [five(0, 30 * 60_000), weekly(0, 30 * 60_000)] }),
+    openai: cloud({ usedPct: 0, windows: [five(0, 30 * 60_000), weekly(0, 30 * 60_000)] }),
   })
-  expect(r.slots["claude-agent"]).toBe(7)
-  expect(r.slots["openai"]).toBe(8)
+  expect(r.slots["claude-agent"]).toBe(15)
+  expect(r.slots["openai"]).toBe(15)
   expect(r.cloudSlotsTotal).toBe(15)
 })
 
-test("slots invariants I1/I2/I4 hold over a grid of states (burst-pacing design §A3)", () => {
-  const cap = (id: string) => (id === "openai" ? 100 : 80) // fiveHourCapFor
-  const landing = (id: string, hoursLeft: number) => (id === "openai" ? 100 : hoursLeft <= 3 ? 100 : 80) // L: claude's reserve releases to 100 in the last 3h (owner 2026-12-21)
-  const Q = 3
+test("plan scaling (the owner's acceptance test): a bigger subscription funds more slots — 1 / 2 / 8", () => {
+  // Identical readings (claude, mid-week on curve: weekly 46% with 84h left, fresh 5h window),
+  // three measured burn fixtures. C5 = floor(80/(Q5 × 5)): 0 / 2 / 8; A_W = floor(6.22/Q) ≥ the
+  // C5 values for every plan, so the capacity term is what scales: clamp(min(C5, A_W), 1, 15).
+  const slotsWith = (burn: ProviderState["burn"]) =>
+    report({ "claude-agent": cloud({ usedPct: 46, burn, windows: [five(0, 5 * HOUR), weekly(46, 3.5 * DAY)] }) }).slots["claude-agent"]
+  expect(slotsWith({ weekly: { pctPerSubagentH: 5, basisH: 24, backgroundPctH: 0, source: "measured" }, fiveHour: { pctPerSubagentH: 40, basisH: 24, backgroundPctH: 0, source: "measured" } })).toBe(1) // small: C5 = 0 → the floor
+  expect(slotsWith({ weekly: { pctPerSubagentH: 1, basisH: 24, backgroundPctH: 0, source: "measured" }, fiveHour: { pctPerSubagentH: 8, basisH: 24, backgroundPctH: 0, source: "measured" } })).toBe(2) // 5×: C5 = 2
+  expect(slotsWith({ weekly: { pctPerSubagentH: 0.25, basisH: 24, backgroundPctH: 0, source: "measured" }, fiveHour: { pctPerSubagentH: 2, basisH: 24, backgroundPctH: 0, source: "measured" } })).toBe(8) // 20×: C5 = 8
+  // No burn at all: the seeds (Q 3, Q5 8) → C5 = floor(80/40) = 2, A_W = floor(6.22/3) = 2 → 2.
+  expect(slotsWith(undefined)).toBe(2)
+  // An override-sourced estimate reaches the formula the same way a measured one does.
+  expect(slotsWith({ weekly: { pctPerSubagentH: 0.25, basisH: 24, backgroundPctH: 0, source: "override" }, fiveHour: { pctPerSubagentH: 2, basisH: 24, backgroundPctH: 0, source: "override" } })).toBe(8)
+})
+
+test("slots invariants I1/I2/I4/I5/I6 hold over a grid of states (capacity-scaling spec Part 3)", () => {
+  const cap = (id: string) => (id === "claude-agent" ? 80 : 100) // fiveHourCapFor
+  const landing = (id: string, hoursLeft: number) => (id === "claude-agent" && hoursLeft > 3 ? 80 : 100) // L: claude's reserve releases to 100 in the last 3h
+  const plans: Array<[number, number]> = [[5, 40], [3, 8], [1, 4], [0.25, 2]] // Q, Q5 — decreasing along the array
+  const slotsOf = (id: string, used5h: number, usedW: number, hoursLeft: number, q: number, q5: number) => {
+    const r = report({ [id]: cloud({ usedPct: usedW, burn: burnOf(q, q5), windows: [five(used5h, 5 * HOUR), weekly(usedW, hoursLeft * HOUR)] }) })
+    return { slots: r.slots[id]!, pace: r.providers[id]! }
+  }
   for (const id of ["claude-agent", "openai"]) {
     for (const used5h of [0, 40, 79, 80, 100]) {
       for (const usedW of [0, 40, 70, 85, 98, 100]) {
         for (const hoursLeft of [0.5, 2, 6, 24, 168]) {
-          const r = report({ [id]: cloud({ usedPct: usedW, windows: [five(used5h, 5 * HOUR), weekly(usedW, hoursLeft * HOUR)] }) })
-          const slots = r.slots[id]!
-          const absorb = Math.ceil(Math.max(0, cap(id) - used5h) / 13)
-          // I4: a paced, non-overflow provider is always within [1, 15]
-          expect(slots).toBeGreaterThanOrEqual(1)
-          expect(slots).toBeLessThanOrEqual(15)
-          // I1: never more than the 5-hour window can absorb (or the floor of 1)
-          expect(slots).toBeLessThanOrEqual(Math.max(1, absorb))
-          // I2: never more than the remaining weekly budget can fund over the ±30m floor
-          expect(slots).toBeLessThanOrEqual(Math.max(1, Math.ceil((landing(id, hoursLeft) - usedW) / (Q * 0.5))))
+          for (const [q, q5] of plans) {
+            const { slots, pace } = slotsOf(id, used5h, usedW, hoursLeft, q, q5)
+            const c5 = Math.floor(Math.max(0, cap(id) - used5h) / (q5 * 5)) // the grid's 5h window resets in 5h → T5 = 5
+            const i2 = Math.floor(Math.max(0, landing(id, hoursLeft) - usedW) / (q * 0.5))
+            const bufferBlocked = used5h >= cap(id)
+            // I4: a paced, not-buffer-blocked provider is always within [1, 15]; a buffer block or
+            // an unpaced provider gets 0
+            if (pace.status === "paced" && !bufferBlocked) {
+              expect(slots).toBeGreaterThanOrEqual(1)
+              expect(slots).toBeLessThanOrEqual(15)
+            } else {
+              expect(slots).toBe(0)
+            }
+            // I1: never more than the 5-hour capacity can carry (or the floor of 1)
+            expect(slots).toBeLessThanOrEqual(Math.max(1, c5))
+            // I2: never more than the remaining weekly budget can fund over the ±30m floor
+            expect(slots).toBeLessThanOrEqual(Math.max(1, i2))
+            // I6: a buffer-blocked provider gets 0; conserve caps at 1
+            if (bufferBlocked) expect(slots).toBe(0)
+            else if (pace.status === "paced" && pace.mode === "conserve") expect(slots).toBeLessThanOrEqual(1)
+          }
+          // I5: plan monotonicity — for fixed readings, slots never decrease as Q or Q5 decrease
+          const seq = plans.map(([q, q5]) => slotsOf(id, used5h, usedW, hoursLeft, q, q5).slots)
+          for (let i = 1; i < seq.length; i++) expect(seq[i]!).toBeGreaterThanOrEqual(seq[i - 1]!)
         }
       }
     }
@@ -319,14 +391,16 @@ test("landing simulation: the final day lands at the reset within the owner's to
   const RESET = AT + 24 * HOUR
   const STEP_MS = 10 * 60_000
   const STEP_H = STEP_MS / HOUR
-  // openai over the final 24h, 5-hour window held at 0% (not binding). Each step reads the slots and
-  // weekly mode the model advertises, then burns slots × Q_true × step into `used`. Q (the model's
-  // assumption) is 3; Q_true is the actual burn, so a mismatch stresses the feedback control.
-  const simulate = (startUsed: number, qTrue: number) => {
+  // openai over the final 24h, 5-hour window held at 0% with Q5 = 0.2 so C5 never binds. Each
+  // step reads the slots and weekly mode the model advertises, then burns slots × qTrue × step
+  // into `used`. qSet is the model's assumption (via `burn`), qTrue the actual burn, so a mismatch
+  // stresses the feedback control.
+  const simulate = (startUsed: number, qTrue: number, qSet: number) => {
+    const burn = burnOf(qSet, 0.2)
     let used = startUsed
     let exhaustedAt: number | undefined
     for (let at = RESET - 24 * HOUR; at <= RESET; at += STEP_MS) {
-      const r = pacingReport(snap({ openai: cloud({ usedPct: used, windows: [five(0, 5 * HOUR), weekly(used, 24 * HOUR)] }) }, { at }), baseOpts)
+      const r = pacingReport(snap({ openai: cloud({ usedPct: used, burn, windows: [five(0, 5 * HOUR), weekly(used, 24 * HOUR)] }) }, { at }), baseOpts)
       const p = r.providers["openai"]!
       const weeklyMode = p.status === "paced" ? p.windows.find((w) => w.name === "weekly")?.mode : undefined
       if (weeklyMode !== "conserve") used = Math.min(100, used + r.slots["openai"]! * qTrue * STEP_H)
@@ -335,23 +409,71 @@ test("landing simulation: the final day lands at the reset within the owner's to
     return { exhaustedAt, finalUsed: used }
   }
   const MIN = 60_000
-  // A slow actual burn (Q_true 1.5 < Q 3) from a high start: lands at the reset, exhausted in the last 30m.
+  // A slow actual burn (qTrue 1.5 < qSet 3) from a high start: lands at the reset, exhausted in the last 30m.
   for (const start of [80, 65]) {
-    const s = simulate(start, 1.5)
+    const s = simulate(start, 1.5, 3)
     expect(s.finalUsed).toBeGreaterThanOrEqual(98) // every case: the budget is spent at the reset
     if (s.exhaustedAt !== undefined) {
       expect(s.exhaustedAt).toBeGreaterThanOrEqual(RESET - 30 * MIN) // not more than 30m early
       expect(s.exhaustedAt).toBeLessThanOrEqual(RESET)
     }
   }
-  // A matched burn (Q_true = Q = 3): single-slot granularity, exhausted no earlier than reset − 60m.
-  const matched = simulate(80, 3)
+  // A matched burn (qTrue = qSet = 3): single-slot granularity, exhausted no earlier than reset − 60m.
+  const matched = simulate(80, 3, 3)
   expect(matched.finalUsed).toBeGreaterThanOrEqual(98)
   if (matched.exhaustedAt !== undefined) expect(matched.exhaustedAt).toBeGreaterThanOrEqual(RESET - 60 * MIN)
-  // A fast actual burn (Q_true 6 > Q 3) from a low start: no earlier than reset − 2h (§A10 granularity).
-  const fast = simulate(50, 6)
+  // A fast actual burn (qTrue 6 > qSet 3) from a low start: no earlier than reset − 2h (§A10 granularity).
+  const fast = simulate(50, 6, 3)
   expect(fast.finalUsed).toBeGreaterThanOrEqual(98)
   if (fast.exhaustedAt !== undefined) expect(fast.exhaustedAt).toBeGreaterThanOrEqual(RESET - 2 * HOUR)
+  // A large plan (qSet = qTrue = 0.25) from 65: the small-Q landing is precise too — exhausted
+  // within [reset − 30m, reset], or not before the reset with the budget spent (used ≥ 98).
+  const large = simulate(65, 0.25, 0.25)
+  expect(large.finalUsed).toBeGreaterThanOrEqual(98)
+  if (large.exhaustedAt !== undefined) {
+    expect(large.exhaustedAt).toBeGreaterThanOrEqual(RESET - 30 * MIN)
+    expect(large.exhaustedAt).toBeLessThanOrEqual(RESET)
+  }
+  // A mis-measured plan (qSet 1.5, qTrue 3 — the model underestimates its burn): no earlier than
+  // reset − 1h; the allowance formula's floor of 1 keeps feeding the window until it lands.
+  const mis = simulate(80, 3, 1.5)
+  expect(mis.finalUsed).toBeGreaterThanOrEqual(98)
+  if (mis.exhaustedAt !== undefined) expect(mis.exhaustedAt).toBeGreaterThanOrEqual(RESET - HOUR)
+})
+
+test("5-hour simulation: a fresh window spends its room evenly and never hits the cap early (B1)", () => {
+  // claude (cap 80), Q5 = 4, fresh 5h window, weekly Q tiny so A_W never binds: C5 = 4 (~16%/h)
+  // while T5 ≥ 0.5, then the T5 floor of 0.5 shrinks C5. 5-minute steps, the baseline fed from the
+  // simulation's own history. Hand-derived: 16%/h → 72% at reset − 30m, ≈76% at reset − 15m,
+  // never 80 before the reset.
+  const RESET = AT + 5 * HOUR
+  const STEP_MS = 5 * 60_000
+  const STEP_H = STEP_MS / HOUR
+  const burn = { fiveHour: { pctPerSubagentH: 4, basisH: 24, backgroundPctH: 0, source: "measured" as const }, weekly: { pctPerSubagentH: 0.01, basisH: 24, backgroundPctH: 0, source: "measured" as const } }
+  let used = 0
+  let maxC5BeforeLastHalfHour = 0
+  let usedAt15: number | undefined
+  let hitCapEarly = false
+  const history: Array<{ at: number; used: number }> = [] // the simulation's own reading history
+  for (let at = AT; at <= RESET; at += STEP_MS) {
+    // The board exposes the most recent reading at least 15 minutes old, same instance.
+    const past = [...history].reverse().find((s) => at - s.at >= 15 * 60_000)
+    const r = pacingReport(snap({ "claude-agent": cloud({ usedPct: used, burn, ...(past === undefined ? {} : { windowBaselines: { "5-hour": { usedPct: past.used, readAtMs: past.at, resetsAt: RESET } } }), windows: [five(used, 5 * HOUR), weekly(0, 5 * 24 * HOUR)] }) }, { at }), baseOpts)
+    const slots = r.slots["claude-agent"]!
+    if (RESET - at > 30 * 60_000) maxC5BeforeLastHalfHour = Math.max(maxC5BeforeLastHalfHour, slots)
+    if (used >= 80 && at < RESET - 30 * 60_000) hitCapEarly = true
+    if (Math.abs(RESET - at - 15 * 60_000) < STEP_MS / 2) usedAt15 = used
+    history.push({ at, used })
+    used = Math.min(80, used + slots * 4 * STEP_H) // the actual burn: Q5_true = 4, matched
+  }
+  expect(maxC5BeforeLastHalfHour).toBe(4) // C5 stays 4 (~16%/h) until the last half hour
+  // ≈76% at reset − 15m: the continuous ideal is 76 (16%/h × 4.75h), the discrete reading at this
+  // step is 75 (T5 floors at 0.5, so the last half hour spends slower than 16%/h), and floor
+  // quantization loses up to 1/3 per rounded-down step — the band covers it (observed 74.67).
+  expect(usedAt15).toBeGreaterThanOrEqual(74)
+  expect(usedAt15).toBeLessThanOrEqual(77)
+  expect(hitCapEarly).toBe(false) // the cap is not reached before reset − 30m
+  expect(used).toBeLessThanOrEqual(80) // and never beyond it
 })
 
 test("tiers name choose() destinations; overflow is never recommended", () => {
