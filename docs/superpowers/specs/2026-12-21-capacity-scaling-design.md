@@ -598,3 +598,14 @@ Write one plan (superpowers:writing-plans) on `feat/capacity-redesign` with one 
    - Record the first measured values in this spec.
 
 **Boundaries throughout:** `choose()`, the `policy.ts` caps and buffer gate, the PACE text format and `wiring.ts` stay untouched. `burn.ts` and `pacing.ts` stay pure. Only `history.ts` touches SQLite, and nothing on the routing path awaits it.
+
+## First measured values (recorded post-deploy, 2026-12-21)
+
+The live check's "record the first measured values in this spec" — recorded after the v0.10.0 deploy, a few subagent-hours in, and re-read after v0.11.0:
+
+- **claude-agent:** Q5 = 51.5 %/h (5-hour), Q = 6.1 %/h (weekly) — measured. The 5-hour estimate is arch-heavy per the owner's read (the DB carries no model dimension by design; revision 4's `busy.model` is the audit handle for exactly this skew). Decay self-corrects as ordinary work accumulates.
+- **openai:** Q5 = 51.7 %/h, Q = 4.5 %/h — measured.
+- **First landing verdict:** openai 5-hour "landed ±30m" (100% hit 13 minutes before its reset). The weekly verdicts await the first weekly reset.
+- **First production model row (v0.11.0):** `openai/gpt-6.2-sol#low` — the release-verification subagent's interval, migration and attribution proven end-to-end on the live DB.
+
+The column-aware live check in `test/live/README.md` is the procedure.

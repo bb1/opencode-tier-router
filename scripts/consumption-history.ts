@@ -19,14 +19,17 @@
  *   --by-model   (with --busy only) groups the same aggregate by the model the interval opened
  *                with; NULL is its own bucket. Limitation: hours by the model SELECTED at open —
  *                not consumption per model, and two tiers sharing a model are indistinguishable.
+ *                Hours are rounded per row, so the buckets reconcile with the ordinary --busy
+ *                totals within per-row rounding (±0.001 h per bucket).
  *   --intervals  the raw interval rows — id, start, end, provider, role, end reason, instance,
  *                session id — as a table or --json. The join-ready export for later attribution
  *                against opencode.db.
  *   --events     the mark and contradiction story.
  *   --calibration[--at <ms>]
  *                the same burn.calibrate the router runs, over the rows as they were at --at
- *                (default: now): readings up to --at; busy intervals ending after --at excluded,
- *                open ones truncated at min(--at, start + maxRunningMs). This reproduces exactly
+ *                (default: now): readings up to --at; busy intervals that started before --at are
+ *                included — one closing after --at was open at the replay point and is truncated at
+ *                min(--at, start + maxRunningMs), like any open interval. This reproduces exactly
  *                what the router used.
  *   --landing    per weekly and 5-hour window instance (provider + window + resets_at): when usage
  *                first reached ≥ 99% (or the provider's 5-hour cap), minutes before the reset, and
@@ -233,8 +236,9 @@ export function eventsView(db: Database, args: Args): Row[] {
 
 /**
  * The same `burn.calibrate` the router runs, over the rows as they were at `at`: readings up to
- * `at`; busy intervals ending after `at` excluded, open ones left open (calibrate truncates them
- * at min(now, start + maxRunningMs) itself). Seeds and overrides are the wiring's, so this is
+ * `at`; a busy interval that started before `at` is included even when it closed after — it was
+ * open at the replay point, so its end maps to "open" and calibrate truncates it at
+ * min(now, start + maxRunningMs) itself. Seeds and overrides are the wiring's, so this is
  * exactly what the plugin would have computed at that moment.
  */
 export function calibrationAt(
