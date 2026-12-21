@@ -1,0 +1,65 @@
+---
+name: capacity
+description: Use when the user asks what is running right now, what has room, what is busy, which lanes or providers have free slots, or whether there is capacity to dispatch more work — "what's running?", "what's busy?", "what has room?", "do I have capacity?", "is there a free slot?". Reports the present state of the local hosts and cloud providers. For consumption over time, runway, pace, or when a tier runs dry, use provider-consumption instead; for a per-model Claude token drill-down, use claude-consumption.
+---
+
+# Capacity
+
+## Overview
+
+Answers "what's running where, and what still has room?" from a single
+`router_status` call. It reports the **present** — used %, running sessions, host
+state — and closes with a one-line verdict on what has room. It does not forecast;
+for runway and projections see `provider-consumption`.
+
+**Take every number from `router_status`.** Do not probe hosts, read provider
+usage endpoints, or work out ceilings by hand — a hand call puts account data in
+the transcript.
+
+## How to answer
+
+1. Call `router_status` (or run `/router`). It is the only source.
+2. Report each provider as a lane, grouped **local** vs **cloud**:
+   - **Local** (`basalt`, `corridor-inference`): `N/M used` against its slot cap,
+     the source (`host` or `sessions`), and the state. **A quiet or down host is
+     not free even at `0/M`** — say so plainly.
+   - **Cloud** (`claude-agent`, `openai`, `openrouter`): `X% used`, `running R`,
+     the reset time, and the pacing mode from the PACE block. **Cloud has no slot
+     count — never invent one.**
+3. Close with one verdict line: which lanes have room, and which are full, quiet,
+   or down.
+
+## Example
+
+```
+Local
+  basalt               3/3 used   host · full
+  corridor-inference   0/1 used   quiet hours 22:50-01:00 · not free
+Cloud
+  claude-agent         62% used · 0 running · resets Tue 03:00 · normal
+  openai               80% used · 0 running · resets 03:23 · conserve
+Room now: no free local slots; claude has room, openai is conserved.
+```
+
+## Rules
+
+- Free local slots = `slots − running`. For an events-tracked host the status
+  shows `running ours/slots (host total)`; the cap counts **ours**, so free is
+  `slots − ours`. Show the count, but treat a quiet/down host as not free.
+- `recovery unverified` in the PACE block means a quota failure contradicted a
+  healthy reading and no successful work has confirmed recovery yet — mention it,
+  and do not present that provider as fully available.
+- Runway, pace, projections, and "which tier runs dry first" belong to
+  `provider-consumption`; point there rather than computing them here.
+- Report a provider line that shows an error or `unknown` as unreadable, not as a
+  number.
+
+## Common mistakes
+
+| Mistake | Reality |
+|---|---|
+| Probing a host or calling a provider usage endpoint by hand | `router_status` already reads them with the right logins and prints no identifiers. |
+| Giving a cloud provider a slot count | Cloud is bounded by usage and pacing, not slots. Report `X% used · running R`. |
+| Calling a quiet/down host "free" because it shows `0/M` | Nothing may touch it in that window; it is not free. |
+| Forecasting runway or "runs dry" times here | That is `provider-consumption`; this skill reports the present only. |
+| Turning this into a dispatch decision | Report capacity; the orchestrator's pacing protocol decides dispatch. |
