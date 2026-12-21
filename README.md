@@ -314,17 +314,29 @@ bun <plugin dir>/scripts/consumption.ts [--config <opencode.jsonc>] [--json]
 
 `router_status` (and the `/router` command) ends with a **PACE** block: the plugin's pacing view.
 Per provider it shows each usage window against its target — the weekly target ramps 0%→80% over
-its first six days and 80%→100% across the final day, 20 points reserved — with a mode
-(`normal` / `conserve` / `burst`), plus a suggested bound on concurrent cloud dispatches and a
-per-tier destination. Two hard rules back it:
+its first six days and 80%→100% across the final day — with a mode (`normal` / `conserve` /
+`burst`), that provider's **cloud slot** count, and a per-tier destination. It closes with the
+**total cloud slots** — the sum across providers, capped at 15 — which is the orchestrator's whole
+cloud-dispatch signal: it dispatches up to that total and never reasons about providers, because the
+router places each cloud subagent on the provider with the most headroom.
 
-- **5-hour buffer:** a cloud provider over 80% used on its 5-hour window is blocked for every
-  tier until the window's last 15 minutes, when the remainder may be spent (it expires at reset).
+A provider's slot count is computed from its live consumption against the goals — spend the weekly
+budget fully, keep Claude's weekly 80–100% reserve for the architect, hold Claude 15% under its
+5-hour limit: headroom to the binding cap buys a base, and a provider behind its weekly target as
+the reset nears gets a catch-up boost toward the ceiling. Three rules back it:
+
+- **5-hour buffer:** a cloud provider at or over its 5-hour cap — 85% for `claude-agent`, 80% for
+  the others — is blocked for every tier until the window's last 15 minutes, when the remainder may
+  be spent (it expires at reset).
+- **Weekly final-burst release:** inside the last 3 hours of the weekly window the catch-up boost
+  targets 100%, giving a behind-schedule provider its maximum slots to spend before the reset.
 - **Unverified recovery:** after a quota failure that contradicts a healthy reading, advice stays
-  conservative ("recovery unverified") until real work succeeds on that provider.
+  conservative ("recovery unverified") until real work succeeds on that provider. A credit-gated
+  model's (fable) credit exhaustion is isolated to that model — it never marks the provider, so
+  opus/sonnet keep routing.
 
-Pacing is advisory: it never changes which model a session is served. Ceilings, slots and quota
-marks still enforce the limits.
+Pacing and the slot counts are advisory: they never change which model a session is served. Ceilings,
+local slots and quota marks still enforce the limits.
 
 The `orchestrator` agent is declared in **your config**, not registered by the plugin: a live spike
 (2026-12-17) proved that a plugin-side agent update clobbers a same-id config agent — the user's
@@ -344,12 +356,13 @@ instead tells orchestrator sessions the delegation and pacing protocol through t
 The protocol says: you plan, dispatch, review and decide, and never implement, research or verify
 work yourself — every unit of work goes to a `tier/*` subagent matched to its complexity; when a
 child reports back, dispatch its follow-up or the next task in the plan, keeping dispatching while
-capacity is free (a local slot with room, or cloud-bound work within the concurrency the PACE block
-states) and stopping when capacity is exhausted or the plan has nothing left to delegate; call
-`router_status` before a substantial dispatch wave and after any quota failure, follow its PACE
-block, in CONSERVE keep local lanes running and defer only optional cloud-bound work, never drop a
-required gate — and make no budget calculations yourself. Budget figures are never pushed into the context entry; only the static
-protocol is.
+capacity is free (a local slot with room, or cloud-bound work up to the **total cloud slots** the
+PACE block states — that total is the orchestrator's whole cloud signal; it does not choose or reason
+about providers, the router places each subagent) and stopping when capacity is exhausted or the plan
+has nothing left to delegate; call `router_status` before a substantial dispatch wave and after any
+quota failure, follow its PACE block, in CONSERVE keep local lanes running and defer only optional
+cloud-bound work, never drop a required gate — and make no budget calculations yourself. Budget
+figures are never pushed into the context entry; only the static protocol is.
 
 ## Skills
 
