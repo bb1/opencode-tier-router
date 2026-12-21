@@ -1,10 +1,33 @@
 # Capacity scaling from measured burn, with the consumption DB as the calibration store: design
 
-**Status.** Architect design, 2026-12-21, revision 2 (integrated). It waits for owner sign-off as one unit; nothing is built before that.
+**Status.** Architect design, 2026-12-21, revision 3. **Revision 2 was owner-signed-off 2026-12-21** ("Go ahead"; N1 yes, O1–O4 and Q2/Q3 at their stated defaults). Revision 3 is a targeted, owner-directed amendment: session ids on busy intervals (see "Revision 3 amendment" below). Build plan: `docs/superpowers/plans/2026-12-21-capacity-scaling.md`.
 
 - Revision 1 measured burn with an in-process estimator and a `burn-state.json` sidecar.
 - The owner then answered O5: **"B. Redesign the old DB spec to serve our slot calibration needs."**
-- This revision makes the consumption DB the single store for calibration data and the source of Q and Q5. It **folds in and supersedes** `2026-12-17-consumption-db-design.md` and its unexecuted plan.
+- Revision 2 makes the consumption DB the single store for calibration data and the source of Q and Q5. It **folds in and supersedes** `2026-12-17-consumption-db-design.md` and its unexecuted plan.
+- Revision 3 records the OpenCode session id on every busy interval, so intervals can later be joined to OpenCode's own session data.
+
+## Revision 3 amendment: session ids on busy intervals
+
+**Owner (verbatim):** "Although lets add session ids for better attribution later on." N1 is answered yes, with session ids. Nothing is built yet, so this is a schema-v1 decision, not a migration.
+
+**Changes, each applied inline in the sections named:**
+
+1. **`busy.session_id`** (§1.3): a new column with an index `busy_sid (session_id)` for the later join against `opencode.db`.
+   - The random 16-hex `busy.id` **stays the primary key**: one session has several intervals (one per turn, plus provider moves).
+   - The value is the router's `sessionID` as given (opaque `ses_…`). It is validated against an id pattern; a non-matching value is stored as NULL, and the interval itself is still recorded so busy time is never lost.
+2. **`events` stay provider-level** (no session id). Every event kind is a provider-state transition (mark, contradiction, recovery). The one session-caused kind, `quota_error`, comes from the retry hook, whose `RetryEvent` (`router.ts:28`) carries no session id, so adding it would need new plumbing. The failing session is already recoverable from `opencode.db` (the errored assistant message) by provider and time. YAGNI.
+3. **Allowlist** (§1.3): OpenCode session ids become an allowed field, in `busy.session_id` only.
+4. **Hook interface** (§1.2): `onBusy` `open` carries `sessionID`.
+   - The board already keys its counted sessions by session id, so no new plumbing is needed.
+   - `history` deps are unchanged.
+   - **`burn.calibrate` does not receive session ids.** Its busy input is `{ provider, role, start_ms, end_ms }` only, and the Q/Q5 math is unchanged.
+5. **Reader** (§1.9): `--busy` stays the per-day aggregate. A new `--intervals` lists raw interval rows including `session_id` (table or `--json`) as the join-ready export. A `--session <id>` filter is **not** added: YAGNI until the attribution tool that consumes the join is designed. Filtering the JSON covers ad-hoc use.
+6. **Live check** (Next steps, step 8): the `ses_` grep is replaced. `ses_` is now expected, and only in `busy.session_id`. The grep for tokens, URLs, emails and model ids still finds nothing.
+7. **Retention and size** (§1.7): unchanged. About 30 bytes per busy row plus its index; `busy` stays under about 1 MB over 90 days.
+8. **Tests** (Part 3): `history`, `board` and reader tests gain session-id assertions.
+
+**Not changed:** the runtime path (c), the calibration math, the slot model, the boundaries, and everything else signed off in revision 2.
 
 **Supersedes, once built:**
 - From `2026-12-21-burst-pacing-design.md` Part A (built at `ca52ffe`):
@@ -23,6 +46,7 @@
 
 - "Bigger subscription → more parallel cloud slots, adapting from measured burn." (confirmed "Y")
 - "B. Redesign the old DB spec to serve our slot calibration needs." (O5)
+- "Although lets add session ids for better attribution later on." (N1, revision 3)
 - Still standing: "Don't burst more than the window can cover. At least not to an extreme." and "Try to exhaust the limit just on time or +-30m" (both windows).
 - From 2026-12-17: "Let's include everything."
 
@@ -129,7 +153,7 @@ pacing.ts ── slotsFor reads st.burn (pure)
   ```
   type HistoryHooks = {
     onReading(providerID: string, st: ProviderState, readAtMs: number): void
-    onBusy(e: { kind: "open"; id: string; providerID: string; role: "subagent" | "primary"; atMs: number }
+    onBusy(e: { kind: "open"; id: string; sessionID: string; providerID: string; role: "subagent" | "primary"; atMs: number }
              | { kind: "close"; id: string; atMs: number; reason: BusyEndReason }): void
     onEvent(providerID: string, kind: EventKind, atMs: number): void
     calibration(): Calibration | undefined        // cached; never touches disk
@@ -161,11 +185,13 @@ readings(read_at_ms INTEGER NOT NULL, ts_ms INTEGER NOT NULL,             -- obs
          plan_key TEXT)                                                   -- allowlisted ^[a-z0-9_.-]{1,40}$ else NULL
   INDEX readings_pw (provider, window, read_at_ms)
 
-busy(id TEXT PRIMARY KEY,                                                 -- random 16-hex interval id (no session id)
+busy(id TEXT PRIMARY KEY,                                                 -- random 16-hex interval id (a session has several intervals)
+     session_id TEXT,                                                     -- OpenCode session id (ses_…), pattern-checked; NULL if it fails the pattern
      instance TEXT NOT NULL,                                              -- random 16-hex per plugin generation
      provider TEXT NOT NULL, role TEXT NOT NULL,                          -- role ∈ subagent|primary
      start_ms INTEGER NOT NULL, end_ms INTEGER, end_reason TEXT)          -- end_reason ∈ idle|failed|moved|expired|unload|cloud_off
   INDEX busy_ps (provider, start_ms)
+  INDEX busy_sid (session_id)                                             -- the later join to opencode.db sessions/messages
 
 events(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, kind TEXT NOT NULL)
   -- kind ∈ mark_set|mark_expired|mark_cleared|quota_error|contradiction_set|recovery_verified
@@ -177,20 +203,24 @@ calibrations(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NUL
 ```
 
 **Changes from the 2026-12-17 schema:**
-- **New:** `busy` (calibration), `calibrations` (audit of derived values), `plan_key` on readings, `meta`.
+- **New:** `busy` (calibration, with `session_id` for later attribution, revision 3), `calibrations` (audit of derived values), `plan_key` on readings, `meta`.
 - **`used_pct`:** carries the precise value.
 - **`detail`:** stays removed (Revision 1 there: allowlisted fields only).
 - **`events`:** `success` is replaced by `recovery_verified` (written only when a success clears a contradiction) and `contradiction_set` is added. The `http.response` hook fires on every 2xx, and recording each one would be unbounded. The audit-relevant transition is the recovery.
 
-**Allowlist:** timestamps, provider ids, window names, percentages, state enums, reset times, plan keys matching the pattern, fixed enums, and random opaque ids. Nothing else: no session ids, model ids, detail text, tokens, URLs or emails.
+**Allowlist:** timestamps, provider ids, window names, percentages, state enums, reset times, plan keys matching the pattern, fixed enums, random opaque ids, and **OpenCode session ids, in `busy.session_id` only** (revision 3).
+
+- Session ids must match `^ses_[A-Za-z0-9]{1,64}$`. Verify the alphabet against live ids before fixing it; widen only to the observed id alphabet, never to free text.
+- Nothing else: no model ids, detail text, message content, tokens, URLs or emails.
+- Session ids are opaque and local-only, and already appear in the router's log lines. Their purpose is to make the timeline **joinable** to `opencode.db`, which holds content. This DB itself still holds none.
 
 ### 1.4 Busy-time recording
 
 - **Router:** `deps.board.started(sessionID, providerID, { subagent: session.parentID !== undefined })`.
-- **The board owns the intervals.** It already holds the exact transitions. Each counted session carries its open interval id.
-  - **`started`, not counted yet** → open an interval (`onBusy open`, role from the flag).
+- **The board owns the intervals.** It already holds the exact transitions. Each counted session (keyed by session id, as today) carries its open interval id.
+  - **`started`, not counted yet** → open an interval (`onBusy open` with the session id; role from the flag).
   - **`started`, already counted on the same provider** → the same interval stays open (idempotent, as the count is).
-  - **`started` on another provider** → close the old interval as `moved` and open a new one.
+  - **`started` on another provider** → close the old interval as `moved` and open a new one with the same session id.
   - **`finished`** → close as `idle`.
   - **The router's catch path** → close as `failed`.
   - **Expiry** → close as `expired` at `markedAt + maxRunningMs` (the board's own notion of when it stopped counting).
@@ -209,7 +239,7 @@ calibrations(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NUL
 
 ### 1.6 Calibration (`src/burn.ts`, pure): estimator math unchanged, now evaluated over rows
 
-`calibrate({ readings, busy, now, maxRunningMs, seeds, overrides }) → Calibration`. Per cloud provider and window kind (`5-hour`, `weekly`):
+`calibrate({ readings, busy, now, maxRunningMs, seeds, overrides }) → Calibration`. The busy input is `{ provider, role, start_ms, end_ms }` only. Session ids never reach `burn.ts` and play no part in the math (revision 3). Per cloud provider and window kind (`5-hour`, `weekly`):
 
 1. **Segments.** Recorded readings of that provider and window, ordered by `read_at_ms` across all instances.
    - A consecutive pair forms a segment when both readings belong to the same window instance (`resets_at_ms` within 2 minutes) and Δused ≥ 0. Otherwise the segment is dropped.
@@ -262,7 +292,7 @@ calibrations(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NUL
   | Table | Rows per day | 90-day total |
   |---|---|---|
   | `readings` | ≤ 3–4 k (throttled) | ~30 MB |
-  | `busy` | hundreds | under 1 MB |
+  | `busy` | hundreds | under 1 MB (including `session_id` and its index, about 30 bytes per row) |
   | `events` | a handful | negligible |
   | `calibrations` | ≤ 12 per provider-window per hour while active | under 1 MB |
 
@@ -289,7 +319,8 @@ calibrations(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NUL
 Built on the 2026-12-17 Task 3, extended. It runs read-only and never creates the file.
 
 - **Default:** a per-provider and per-window time table: read time, reading age, used %, reset, state, plan key.
-- **`--busy`:** subagent and primary hours per provider per day.
+- **`--busy`:** subagent and primary hours per provider per day (aggregate; no session ids).
+- **`--intervals`** (revision 3): raw interval rows (start, end, provider, role, end reason, instance, session id), as a table or `--json`. This is the join-ready export for later attribution against `opencode.db`. No `--session` filter (YAGNI until the attribution tool exists).
 - **`--events`:** the mark and contradiction story.
 - **`--calibration`:** runs the **same** `burn.calibrate` over the DB at a chosen `--at` time, printing Q, Q5, basis, background and source. This reproduces exactly what the router used.
 - **`--landing`:** per weekly and 5-hour window instance, when usage first reached ≥ 99% (or the cap) against `resets_at`, and the % at the reset. This answers "did it land at ±30m?" and "why did the budget run dry?".
@@ -392,9 +423,13 @@ Part A gives 1 / 1 / 1.
 
 **`test/history.test.ts`:** the recorder. Temp paths only, fake clock.
 - The schema is created with mode 0600 and WAL; `schema_version` is written; a newer version gives a no-op recorder.
-- Allowlisted columns only: a dump contains no session ids or detail text; a bad `plan_key` is stored as NULL.
+- Allowlisted columns only:
+  - a dump contains session ids **only** in `busy.session_id`;
+  - it contains no model ids, detail text, tokens or URLs;
+  - a bad `plan_key` is stored as NULL;
+  - a session id failing the pattern is stored as NULL, with the interval still recorded.
 - **Readings:** written only via `onReading`. The throttle: same values within 5 minutes → one row; a change in %, reset or plan → written; 5 minutes later → written.
-- **Busy:** open/close rows; a dispose close-out (`unload`); a `cloud_off` close-out.
+- **Busy:** open/close rows carrying the session id; a dispose close-out (`unload`); a `cloud_off` close-out.
 - **Events:** unthrottled; the fixed kinds only.
 - **Cloud gate:** off → no file, no reads; on → resumes.
 - **Hooks:** never throw and never touch SQLite synchronously (the queue is drained only by the deferred flush).
@@ -411,6 +446,7 @@ Part A gives 1 / 1 / 1.
 **`test/board.test.ts` and router tests:**
 - The `subagent` flag comes from `parentID`.
 - Interval transitions: start, idempotent re-start, move, finish, failure (catch path), expiry at `markedAt + maxRunning`.
+- `onBusy open` carries the session id, and a move opens the new interval with the same session id.
 - `onReading` fires on fresh cloud reads only, never on cached snapshots.
 - `burn` comes from `calibration()`; `windowBaselines` are maintained.
 - A throwing hook never breaks `snapshot` or routing.
@@ -443,6 +479,7 @@ Part A gives 1 / 1 / 1.
 **`test/consumption-history.test.ts`:**
 - Table shape and filters, `--json`, empty or missing file.
 - `--calibration` equals `burn.calibrate` on the same rows.
+- `--intervals --json` includes `session_id`; `--busy` does not.
 - `--landing` on a fixture week.
 
 `wiring.test.ts` stays unchanged (the protocol is untouched).
@@ -482,8 +519,8 @@ Implementing agent (when the code lands):
 
 O5 is answered: build it, integrated.
 
-**New:**
-- **N1 — Activity timeline.** The DB now also records *when* each routed cloud turn ran: start and end times, provider, subagent or primary. There are no session ids, models or content, and it is kept 90 days locally, mode 0600. It is what makes calibration possible. It also makes "what ran when" auditable. Is that within "include everything"? *[Default: yes.]*
+**Answered:**
+- **N1 — Activity timeline: yes, with session ids** (revision 3). "Although lets add session ids for better attribution later on." The DB records when each routed cloud turn ran (start and end times, provider, subagent or primary) **and its OpenCode session id**, so the timeline can later be joined to `opencode.db`. There are no models and no content in this DB; it is kept 90 days locally, mode 0600.
 
 **Open at their defaults, unchanged by this revision:**
 - **O1 — outside use of the same accounts.** *[Default: background correction only.]*
@@ -499,14 +536,14 @@ Write one plan (superpowers:writing-plans) on `feat/capacity-redesign` with one 
 1. **`src/burn.ts`.** The pure `calibrate` over row fixtures: segments, busy integration across instances, decay, background, shrinkage, plan change, clamps, overrides.
 2. **`src/history.ts`.** The recorder (`bun:sqlite`):
    - schema v1, 0600, WAL, lazy open, the runtime cloud gate, the allowlist;
-   - the readings throttle, busy open/close, events, the `calibrations` log;
+   - the readings throttle, busy open/close with `session_id` (pattern-checked, indexed), events, the `calibrations` log;
    - the queue with its deferred coalesced flush, the 50 ms lock wait with one retry, the bounded queue;
    - 90-day retention, the no-op fallback, `calibration()` with recompute ≤ every 5 min.
 
    Includes the real-contention test (the 2026-12-17 Task 1, extended).
 3. **Board and router emission.**
    - `started(…, { subagent })`;
-   - busy interval transitions, including expiry at `markedAt + maxRunning`;
+   - busy interval transitions, carrying the session id on `open`, including expiry at `markedAt + maxRunning`;
    - `onReading` on fresh cloud reads;
    - `onEvent` at the real transitions, plus `quota_error` from the router;
    - `burn` attached from `calibration()`;
@@ -520,12 +557,13 @@ Write one plan (superpowers:writing-plans) on `feat/capacity-redesign` with one 
    - Dispose: close intervals, flush, close the DB. `/router cloud off`: the close-out.
    - `isolated.sh` sets `historyPath` inside the isolated directory.
 6. **`src/pacing.ts`.** The Part 2 formula, B3, and B4 in `fiveHourPace`. Tests: plan scaling, invariants, landing and 5-hour simulations.
-7. **`scripts/consumption-history.ts`.** The reader with `--busy`, `--events`, `--calibration`, `--landing` and `--json`. (The 2026-12-17 Task 3, extended.)
+7. **`scripts/consumption-history.ts`.** The reader with `--busy`, `--intervals` (revision 3), `--events`, `--calibration`, `--landing` and `--json`. (The 2026-12-17 Task 3, extended.)
 8. **Docs and live check** (the 2026-12-17 Task 4, extended).
    - README, skill, and comments.
    - After release, confirm the DB at the default path:
      - mode 0600, growing with activity;
-     - an allowlist grep over a dump (`key|token|bearer|http|@|ses_`) finds nothing;
+     - an allowlist grep over a dump for `key|token|bearer|http|@` and for model-id fragments (`claude-|gpt-|qwen|opus|sonnet`) finds nothing;
+     - `ses_` appears, and only in `busy.session_id` (revision 3);
      - `--calibration` shows plausible Q and Q5 after a few subagent-hours.
    - Record the first measured values in this spec.
 

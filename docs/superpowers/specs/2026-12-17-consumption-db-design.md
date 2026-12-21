@@ -1,7 +1,7 @@
 # Consumption history: a local SQLite record of provider readings
 
 > **SUPERSEDED 2026-12-21.** The owner answered O5: "B. Redesign the old DB spec to serve our slot calibration needs." This design is folded into `2026-12-21-capacity-scaling-design.md` Part 1, which is now the only spec for the DB.
-> - **Carried over unchanged:** the path, `bun:sqlite`, readings with `read_at_ms`, the throttle, events from real transitions, the allowlist, mode 0600, the runtime cloud gate, failures never affecting routing, 90-day retention, and the reader script.
+> - **Carried over unchanged:** the path, `bun:sqlite`, readings with `read_at_ms`, the throttle, events from real transitions, the allowlist (extended there in revision 3: OpenCode session ids on busy intervals), mode 0600, the runtime cloud gate, failures never affecting routing, 90-day retention, and the reader script.
 > - **Changed there:**
 >   - the DB becomes the calibration store, with new `busy` intervals, a `calibrations` log, `plan_key` and `meta`;
 >   - the lock wait is 50 ms, with a deferred flush that never runs on the routing path;
