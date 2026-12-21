@@ -38,7 +38,7 @@
 - The whole of `2026-12-17-consumption-db-design.md`, and the plan `2026-12-17-consumption-db.md`.
 
 **Keeps:**
-- Part A §A4 (Claude L = 80), §A5 (the final-day band taper, the line the allowance aims at) and §A6 (the guards).
+- Part A §A4 (Claude L = 80 — **time-dependent since 2026-12-21**: it releases to 100% in the weekly window's last 3 hours, owner ruling, landed in Part A at `1f04dd2`), §A5 (the final-day band taper, the line the allowance aims at) and §A6 (the guards).
 - The floor of 1, the cap of 15, `cloudSlotsTotal`, the PACE text format.
 - `choose()` as the only routing authority.
 
@@ -48,6 +48,7 @@
 - "B. Redesign the old DB spec to serve our slot calibration needs." (O5)
 - "Although lets add session ids for better attribution later on." (N1, revision 3)
 - "Regarding the percent: let's flip it. 100% is the default target.. For claude we reserve some headroom." (the 5-hour cap flip — implemented in `policy.ts` at `53e9ea2` **before this build**: every provider defaults to 100%; claude-agent is the one reserved provider at 80%. Weekly landing unchanged: L is 100 by default, 80 for claude; Q2 stays open at its default — the reserve stands.)
+- "Although even with Claude I'll allow exhausting the consumption to 100% within the last 3 hours. But we should not aim towards this before that frame." (the **reserve release** — Q2 answered; implemented in Part A at `1f04dd2` **before this build**: `landingLimitFor` releases a capped L to 100 once the last 3 hours of the weekly window begin, gated on the hours left NOW, so nothing aims at the released limit before the frame. The 5-hour cap keeps its own 15-minute release; tier ceilings are untouched — the release is a pacing-level signal.)
 - Still standing: "Don't burst more than the window can cover. At least not to an extreme." and "Try to exhaust the limit just on time or +-30m" (both windows).
 - From 2026-12-17: "Let's include everything."
 
@@ -355,7 +356,7 @@ C5 spends the 5-hour room evenly up to its reset, which is the 5-hour landing. I
 ### 2.2 Weekly allowance A_W
 
 ```
-line(τ)  = min( L(p), weeklyTargetAt(τ) + band(τ) )       // band = 5 × min(1, hoursLeft(τ)/24); L: claude 80, others 100
+line(τ)  = min( L(p, hoursLeft(now)), weeklyTargetAt(τ) + band(τ) )  // band = 5 × min(1, hoursLeft(τ)/24); L: claude 80, others 100; a capped L releases to 100 once the last 3 hours begin (gated on the hours left NOW — nothing aims at the released limit before the frame; owner ruling 2026-12-21, landed at 1f04dd2)
 h        = clamp(hours to the weekly reset, LANDING_TOLERANCE_H, PACE_WAVE_H)     // 0.5 .. 1
 A_W      = floor( max(0, line(now + h) − usedW) / (Q × h) )
 ```
@@ -528,7 +529,8 @@ O5 is answered: build it, integrated.
 - **O2 — learning period near the seeds**, about 2 subagent-hours. The DB makes learning persist across restarts and instances, but does not shorten it. *[Default: learn; reset on plan-key change.]*
 - **O3 — mid-week front-loading** up to the conserve line. *[Default: band 5.]*
 - **O4 — best-effort landing**, up to about 1 hour early on a 2× mis-measure. *[Default: accept.]*
-- **Carried from Part A:** Q2 (Claude reserve release; L stays 80) and Q3 (per-provider steering; slots stay advisory).
+- **Q2 — answered by owner ruling 2026-12-21:** Claude's reserve releases to 100% in the weekly window's last 3 hours; nothing aims at the released limit before the frame (landed in Part A at `1f04dd2`; carried into the capacity model's `line`). Tier ceilings stay as they are — the release is a pacing-level signal.
+- **Carried from Part A:** Q3 (per-provider steering; slots stay advisory).
 
 ## Next steps for the implementing agent (after owner sign-off)
 

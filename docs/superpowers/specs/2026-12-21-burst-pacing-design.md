@@ -6,7 +6,7 @@ Supersedes, once built: the slot formula of `docs/superpowers/specs/2026-12-21-c
 
 > **Amended 2026-12-21 (capacity scaling, architect; Part A is built at `ca52ffe`):** the owner confirmed "Bigger subscription → more parallel cloud slots, adapting from measured burn." `docs/superpowers/specs/2026-12-21-capacity-scaling-design.md` will supersede the following once built:
 > - **Superseded:** §A2–§A3 (slots = the weekly landing *demand*), the `ROOM_PER_SLOT` absorption term, `WEEKLY_HORIZON_H`, and the seeded-only Q. Slots become `min(5-hour capacity C5, weekly allowance to the conserve line A_W)`, gated by the pace mode. Q and Q5 are measured from the consumption DB (the calibration store: readings plus subagent busy intervals) and cached off the routing path.
-> - **Kept:** §A4 (Claude L = 80), §A5 (the final-day band taper, now the line the allowance aims at) and §A6 (the guards).
+> - **Kept:** §A4 (Claude L = 80 — time-dependent since 2026-12-21: it releases to 100% in the weekly window's last 3 hours, owner ruling, landed at `1f04dd2`; see the capacity-scaling spec), §A5 (the final-day band taper, now the line the allowance aims at) and §A6 (the guards).
 > - **Folded in:** Part B items B1–B5.
 > - **Correction:** "Calibrating Q" and the production acceptance check below reference the consumption DB, which was never built. That DB is now redesigned as the calibration store and is to be built (capacity-scaling spec Part 1; its reader's `--landing` provides the acceptance check).
 
