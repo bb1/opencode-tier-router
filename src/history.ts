@@ -12,7 +12,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs"
 import { dirname } from "node:path"
 import { Database } from "bun:sqlite"
 import { BURN, calibrate, type BusyRow, type Calibration, type ReadingRow } from "./burn.ts"
-import { isCloud, type ModelRef, type ProviderState } from "./types.ts"
+import { formatModel, isCloud, type ModelRef, type ProviderState } from "./types.ts"
 
 export type BusyEndReason = "idle" | "failed" | "moved" | "expired" | "unload" | "cloud_off"
 export type EventKind = "mark_set" | "mark_expired" | "mark_cleared" | "quota_error" | "contradiction_set" | "recovery_verified"
@@ -37,6 +37,36 @@ export const PLAN_KEY_PATTERN = /^[a-z0-9_.-]{1,40}$/
 const CANONICAL_WINDOWS = new Set(["weekly", "5-hour", "session", "overall"])
 const SCOPED_WINDOW_PATTERN = /^[a-z0-9][a-z0-9_.-]{0,38} cap$/
 
+/** Routed-model allowlist (revision 4): `busy.model` only, at interval open. The id pattern with
+ *  the [1m] suffix; the two-segment form only for openrouter; a `tier` segment rejected anywhere;
+ *  session-shaped and credential-shaped components rejected; the formatted value ≤ 160 chars.
+ *  Anything else becomes NULL — the row is kept, nothing is logged. */
+const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}(?:\[1m\])?$/
+const MODEL_SEGMENTED_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}\/[A-Za-z0-9][A-Za-z0-9._-]{0,95}(?:\[1m\])?$/
+const MODEL_VARIANT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/
+const MODEL_MAX_LEN = 160
+const MODEL_CREDENTIAL_PATTERN = /^sk-/
+
+/** The formatModel string for a routed model at interval open, or null when it fails the allowlist. */
+const busyModel = (model: ModelRef | undefined, providerID: string): string | null => {
+  if (model === undefined) return null
+  if (typeof model.providerID !== "string" || typeof model.id !== "string") return null
+  if (model.variant !== undefined && typeof model.variant !== "string") return null
+  if (model.providerID !== providerID) return null // the interval's provider passed the isCloud gate; equality carries it to the model
+  const segments = model.id.split("/")
+  const idOk = segments.length === 1
+    ? MODEL_ID_PATTERN.test(model.id)
+    : segments.length === 2 && providerID === "openrouter" && MODEL_SEGMENTED_ID_PATTERN.test(model.id)
+  if (!idOk || segments.some((seg) => seg === "tier")) return null
+  if (model.variant !== undefined && !MODEL_VARIANT_PATTERN.test(model.variant)) return null
+  const components = model.variant === undefined ? segments : [...segments, model.variant]
+  for (const comp of components) {
+    if (SESSION_ID_PATTERN.test(comp) || MODEL_CREDENTIAL_PATTERN.test(comp)) return null
+  }
+  const formatted = formatModel(model)
+  return formatted.length <= MODEL_MAX_LEN ? formatted : null
+}
+
 const RETENTION_DAYS = 90
 const DAY = 86_400_000
 const QUEUE_MAX = 10_000
@@ -50,7 +80,7 @@ const LOG = "[tier-router]"
 
 type Queued =
   | { kind: "reading"; readAtMs: number; tsMs: number; provider: string; window: string; usedPct: number; resetsAtMs: number | null; state: string; planKey: string | null }
-  | { kind: "busyOpen"; id: string; sessionId: string | null; provider: string; role: "subagent" | "primary"; atMs: number }
+  | { kind: "busyOpen"; id: string; sessionId: string | null; provider: string; role: "subagent" | "primary"; atMs: number; model: string | null }
   | { kind: "busyClose"; id: string; atMs: number; reason: BusyEndReason }
   | { kind: "event"; tsMs: number; provider: string; kindName: EventKind }
 
@@ -58,7 +88,7 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS readings(read_at_ms INTEGER NOT NULL, ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NULL, used_pct REAL, resets_at_ms INTEGER, state TEXT NOT NULL, plan_key TEXT);
 CREATE INDEX IF NOT EXISTS readings_pw ON readings(provider, window, read_at_ms);
-CREATE TABLE IF NOT EXISTS busy(id TEXT PRIMARY KEY, session_id TEXT, instance TEXT NOT NULL, provider TEXT NOT NULL, role TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER, end_reason TEXT);
+CREATE TABLE IF NOT EXISTS busy(id TEXT PRIMARY KEY, session_id TEXT, instance TEXT NOT NULL, provider TEXT NOT NULL, role TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER, end_reason TEXT, model TEXT);
 CREATE INDEX IF NOT EXISTS busy_ps ON busy(provider, start_ms);
 CREATE INDEX IF NOT EXISTS busy_sid ON busy(session_id);
 CREATE TABLE IF NOT EXISTS events(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, kind TEXT NOT NULL);
@@ -184,8 +214,8 @@ export function createHistory(deps: {
           .run(it.readAtMs, it.tsMs, it.provider, it.window, it.usedPct, it.resetsAtMs, it.state, it.planKey)
         break
       case "busyOpen":
-        d.query("INSERT INTO busy(id, session_id, instance, provider, role, start_ms, end_ms, end_reason) VALUES(?,?,?,?,?,?,NULL,NULL)")
-          .run(it.id, it.sessionId, instanceId, it.provider, it.role, it.atMs)
+        d.query("INSERT INTO busy(id, session_id, instance, provider, role, start_ms, end_ms, end_reason, model) VALUES(?,?,?,?,?,?,NULL,NULL,?)")
+          .run(it.id, it.sessionId, instanceId, it.provider, it.role, it.atMs, it.model)
         break
       case "busyClose":
         d.query("UPDATE busy SET end_ms=?, end_reason=? WHERE id=? AND end_ms IS NULL").run(it.atMs, it.reason, it.id)
@@ -383,7 +413,7 @@ export function createHistory(deps: {
     if (!cloudOn()) return
     if (e.kind === "open") {
       if (!isCloud(e.providerID)) return // cloud providers only (§1.4)
-      enqueue({ kind: "busyOpen", id: e.id, sessionId: SESSION_ID_PATTERN.test(e.sessionID) ? e.sessionID : null, provider: e.providerID, role: e.role, atMs: e.atMs })
+      enqueue({ kind: "busyOpen", id: e.id, sessionId: SESSION_ID_PATTERN.test(e.sessionID) ? e.sessionID : null, provider: e.providerID, role: e.role, atMs: e.atMs, model: busyModel(e.model, e.providerID) })
     } else {
       enqueue({ kind: "busyClose", id: e.id, atMs: e.atMs, reason: e.reason })
     }

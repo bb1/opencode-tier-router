@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
 import { createHistory, type History } from "../src/history.ts"
-import type { ProviderState } from "../src/types.ts"
+import type { ModelRef, ProviderState } from "../src/types.ts"
 
 const HOUR = 3_600_000
 const DAY = 86_400_000
@@ -499,5 +499,115 @@ test("the calibrations log stores the canonical window name (5-hour, not fiveHou
   const windows = rowsOf(p, "calibrations").map((r) => String(r.window))
   expect(windows).toContain("5-hour")
   expect(windows).not.toContain("fiveHour")
+  h.close()
+})
+
+// ---- revision 4: the routed model on busy intervals ----
+
+test("stores the formatted routed model for valid cloud refs", () => {
+  const p = tmpPath()
+  const h = mk(p)
+  const cases: Array<[ModelRef, string]> = [
+    [{ providerID: "openai", id: "gpt-6.3-astra", variant: "medium" }, "openai/gpt-6.3-astra#medium"],
+    [{ providerID: "openai", id: "gpt-6.3-astra" }, "openai/gpt-6.3-astra"],
+    [{ providerID: "claude-agent", id: "claude-fable-5-2[1m]", variant: "medium" }, "claude-agent/claude-fable-5-2[1m]#medium"],
+    [{ providerID: "openrouter", id: "openai/gpt-6.3-astra", variant: "high" }, "openrouter/openai/gpt-6.3-astra#high"],
+  ]
+  cases.forEach(([model], i) => {
+    h.onBusy({ kind: "open", id: `iv_v${i}`, sessionID: `ses_v${i}`, providerID: model.providerID, role: "subagent", atMs: nowMs, model })
+  })
+  h.flushSync()
+  const rows = rowsOf(p, "busy")
+  expect(rows).toHaveLength(4)
+  for (let i = 0; i < cases.length; i++) expect(rows[i]!.model).toBe(cases[i]![1])
+  h.close()
+})
+
+test("stores NULL for refs that are not valid routed cloud models, keeping the row", () => {
+  const p = tmpPath()
+  const logs: string[] = []
+  const h = mk(p, { logs })
+  const cases: Array<[ModelRef, string, string]> = [
+    [{ providerID: "claude-agent", id: "misrefm9" }, "openai", "misrefm9"],                       // provider mismatch
+    [{ providerID: "tier", id: "tierprovem9" }, "openai", "tierprovem9"],                           // tier provider
+    [{ providerID: "openai", id: "tier/gptmarker9" }, "openai", "gptmarker9"],                      // tier namespace in the id
+    [{ providerID: "claude-agent", id: "twosegm9/a" }, "claude-agent", "twosegm9"],                 // two segments, not openrouter
+    [{ providerID: "openai", id: "hashm9#x" }, "openai", "hashm9"],                                 // # inside the id
+    [{ providerID: "openai", id: "spacem9 gpt" }, "openai", "spacem9"],                             // whitespace
+    [{ providerID: "openai", id: "urlm9://x" }, "openai", "urlm9"],                                 // URL-shaped
+    [{ providerID: "openai", id: "emailm9@x" }, "openai", "emailm9"],                               // email-shaped
+    [{ providerID: "openai", id: "sk-credm9ant" }, "openai", "credm9"],                             // credential-shaped id
+    [{ providerID: "openai", id: "gpt-ok1", variant: "sk-variantcredm9" }, "openai", "variantcredm9"], // credential-shaped variant
+    [{ providerID: "openai", id: "ses_sesshape123456" }, "openai", "sesshape123456"],               // session-id-shaped id
+    [{ providerID: "openai", id: "longidm9" + "a".repeat(89) }, "openai", "longidm9"],              // id segment of 97
+    [{ providerID: "openai", id: "gpt", variant: "longvarm9" + "v".repeat(24) }, "openai", "longvarm9"], // variant of 33
+    [{ providerID: "openrouter", id: "overlenm9" + "a".repeat(87) + "/" + "b".repeat(96) }, "openrouter", "overlenm9"], // formatted > 160
+  ]
+  cases.forEach(([model, intervalProvider], i) => {
+    h.onBusy({ kind: "open", id: `iv_bad${i}`, sessionID: `ses_bad${i}`, providerID: intervalProvider, role: "subagent", atMs: nowMs, model })
+  })
+  // component type checks come before formatting
+  h.onBusy({ kind: "open", id: "iv_badtype", sessionID: "ses_badtype", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: 42 as unknown as string } })
+  h.flushSync()
+  const rows = rowsOf(p, "busy")
+  expect(rows).toHaveLength(cases.length + 1)
+  for (const row of rows) {
+    expect(row.model).toBeNull() // the row is kept; only the model is NULL
+    expect(row.role).toBe("subagent")
+    expect(String(row.provider)).toBeTruthy()
+  }
+  const text = JSON.stringify(rows) + "\n" + logs.join("\n")
+  for (const [, , marker] of cases) expect(text).not.toContain(marker)
+  h.close()
+})
+
+test("an absent model stores NULL and keeps the row", () => {
+  const p = tmpPath()
+  const h = mk(p)
+  h.onBusy({ kind: "open", id: "iv_nomodel", sessionID: "ses_nomodel", providerID: "openai", role: "subagent", atMs: nowMs })
+  h.onBusy({ kind: "open", id: "iv_withmodel", sessionID: "ses_wm", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: "gpt-5", variant: "low" } })
+  h.flushSync()
+  const rows = rowsOf(p, "busy")
+  expect(rows).toHaveLength(2)
+  expect(rows[0]!.model).toBeNull()
+  expect(rows[1]!.model).toBe("openai/gpt-5#low")
+  h.close()
+})
+
+test("a rejected model value never reaches the logs", () => {
+  const p = tmpPath()
+  const logs: string[] = []
+  const h = mk(p, { logs })
+  h.onBusy({ kind: "open", id: "iv_bad1", sessionID: "ses_bad1", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: "sk-logmarker9ant" } })
+  h.onBusy({ kind: "open", id: "iv_bad2", sessionID: "ses_bad2", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "claude-agent", id: "mismatchlogm9" } })
+  h.flushSync()
+  const rows = rowsOf(p, "busy")
+  h.close()
+  expect(rows).toHaveLength(2)
+  const text = logs.join("\n") + "\n" + JSON.stringify(rows)
+  expect(text).not.toContain("logmarker9")
+  expect(text).not.toContain("mismatchlogm9")
+})
+
+test("routed model refs never appear outside busy.model", () => {
+  const p = tmpPath()
+  const h = mk(p)
+  h.onReading("openai", cloudState({ usedPct: 40, windows: [{ name: "weekly", usedPct: 40 }, { name: "testscope cap", usedPct: 6 }] }), nowMs)
+  h.onBusy({ kind: "open", id: "iv_c1", sessionID: "ses_c1", providerID: "claude-agent", role: "subagent", atMs: nowMs, model: { providerID: "claude-agent", id: "claude-fable-5-2[1m]", variant: "medium" } })
+  h.onBusy({ kind: "open", id: "iv_c2", sessionID: "ses_c2", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: "gpt-6.3-astra", variant: "high" } })
+  h.onBusy({ kind: "open", id: "iv_c3", sessionID: "ses_c3", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: "ses_marker123456" } }) // rejected: session-shaped
+  h.onBusy({ kind: "close", id: "iv_c1", atMs: nowMs + 1000, reason: "idle" })
+  h.onEvent("openai", "mark_set", nowMs)
+  h.flushSync()
+  const busyRows = rowsOf(p, "busy")
+  const busySansModel = busyRows.map((r) => ({ id: r.id, session_id: r.session_id, instance: r.instance, provider: r.provider, role: r.role, start_ms: r.start_ms, end_ms: r.end_ms, end_reason: r.end_reason }))
+  const others = [...rowsOf(p, "readings"), ...rowsOf(p, "events"), ...rowsOf(p, "calibrations")]
+  const everything = JSON.stringify({ busySansModel, others })
+  expect(everything).not.toContain("gpt-6.3-astra")
+  expect(everything).not.toContain("claude-fable")
+  expect(everything).not.toContain("marker123456")
+  expect(busyRows.find((r) => r.id === "iv_c1")!.model).toBe("claude-agent/claude-fable-5-2[1m]#medium")
+  expect(busyRows.find((r) => r.id === "iv_c2")!.model).toBe("openai/gpt-6.3-astra#high")
+  expect(busyRows.find((r) => r.id === "iv_c3")!.model).toBeNull()
   h.close()
 })
