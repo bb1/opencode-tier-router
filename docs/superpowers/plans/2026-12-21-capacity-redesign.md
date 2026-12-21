@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Partly superseded (2026-12-21, after execution):** this plan was executed (Tasks 1–6, commits `3ef2613..809cd57`). The owner then revised two points — see the amendment note in the spec (`docs/superpowers/specs/2026-12-21-capacity-redesign-design.md`) and the SDD ledger. (1) The 5-hour stop is **80% for every provider, Claude included** (the "Claude 85%" below is superseded), with **openai exempted upward to 100%** as the one exception. (2) **fable left the plan** and is removed from model selection; architect runs on OAI first. The 85%/fable references below are historical.
+
 **Goal:** Make cloud capacity per-provider, goal-driven and dynamic (hard-capped at 15), isolate fable's separate credit limit from opus/sonnet, let architect run dry instead of falling back to local qwen4, and add a `capacity` visibility skill.
 
 **Architecture:** The orchestrator keeps getting one dispatch signal from the PACE block; the plugin does all provider reasoning. Cloud slots become a per-provider number computed from live consumption against the owner's goals, replacing the single global `cloudConcurrency()`. Fable's credit exhaustion is detected proactively in the claude source and expressed through the existing `scoped`/`effectiveUsage` machinery so it blocks only fable models. Claude's 5-hour ceiling moves to 85%; a weekly final-burst release (last 3 hrs) is added.
