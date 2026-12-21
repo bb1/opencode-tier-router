@@ -1,5 +1,5 @@
 import { describeError, type LimitBoard } from "./board.ts"
-import { choose } from "./policy.ts"
+import { choose, isCreditGated } from "./policy.ts"
 import { formatModel, TIER_PROVIDER, type ModelRef, type Options, type OverflowSpend, type Tier } from "./types.ts"
 
 export type SessionView = { id: string; parentID?: string; model: ModelRef; agent?: string }
@@ -277,6 +277,13 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
         }
         if (!isQuotaError(e.error)) return
         veto(e.decision) // first, so a failure below cannot leave the retry enabled
+        // A credit-gated model's (fable) quota error is a credit-pool signal, not a provider-health
+        // signal. The proactive creditsExhausted block already removes it from routing, and the
+        // provider stays guarded by its usage readings and by any opus/sonnet error; marking the
+        // whole provider here would take opus/sonnet down with fable — exactly what fable isolation
+        // forbids (owner 2026-12-21). The source's normal re-read re-checks the pool, so a
+        // replenishment is picked up without holding a mark for the stated reset.
+        if (isCreditGated(e.model)) return
         deps.board.noteQuotaError(e.model.providerID, deps.now()) // a healthy reading would contradict this error
         const wait = Math.min(positiveMs(e.error.retryAfterMs) ?? getOptions().cooldownMinutes * 60_000, MAX_MARK_MS)
         const status = e.error.status === undefined ? "" : ` (${e.error.status})`

@@ -325,6 +325,13 @@ export const scopeApplies = (modelId: string, key: string): boolean => key !== "
 /** The claude models gated by the separate usage-credit pool (owner 2026-12-21): fable. A credit-out blocks only these. */
 const CREDIT_GATED_SCOPE = "fable"
 
+/**
+ * Whether a model is gated by the claude usage-credit pool (fable). Its quota errors are credit
+ * signals, not provider-health signals: the router vetoes the retry but must not mark the provider,
+ * which would take opus/sonnet down with it.
+ */
+export const isCreditGated = (model: ModelRef): boolean => scopeApplies(model.id, CREDIT_GATED_SCOPE)
+
 /** Max of `usedPct` (missing = 0) and the matching scoped caps. A NaN anywhere wins. */
 function effectiveUsage(model: ModelRef, st: ProviderState): Usage {
   const id = model.id.toLowerCase()

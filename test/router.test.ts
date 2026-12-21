@@ -297,6 +297,29 @@ test("onRetry plain 429 → decision untouched; markExhausted not called", () =>
   expect(calls.marked).toEqual([])
 })
 
+test("onRetry quota on a credit-gated model (fable) → vetoed, but the provider is neither marked nor contradicted", () => {
+  const { router, calls } = setup("tier/mid")
+  const e = retryEvent("claude-agent/claude-fable-5-2#medium", {
+    status: 429,
+    message: "You're out of usage credits.",
+    retryAfterMs: 365 * 24 * 3_600_000, // the stated reset (1/1/2027); a mark would hold the provider for MAX_MARK_MS
+  })
+  router.onRetry(e)
+  expect(e.decision).toEqual({ retry: false }) // the retry is vetoed
+  expect(calls.marked).toEqual([])             // fable's credit error must not exhaust the whole provider
+  expect(calls.contradicted).toEqual([])       // ...nor set a provider-wide contradiction (recovery unverified)
+})
+
+test("onRetry quota on a non-gated claude model (opus) → the provider is still marked and contradicted", () => {
+  const { router, calls } = setup("tier/mid")
+  const e = retryEvent("claude-agent/opus#high", { status: 429, message: "usage limit exceeded" })
+  router.onRetry(e)
+  expect(e.decision).toEqual({ retry: false })
+  expect(calls.marked).toHaveLength(1)
+  expect(calls.marked[0]![0]).toBe("claude-agent")
+  expect(calls.contradicted).toEqual(["claude-agent"])
+})
+
 test("onIdle and onRetry never throw", () => {
   const { router } = setup("tier/mid")
   expect(() => router.onRetry({} as RetryEvent)).not.toThrow()
