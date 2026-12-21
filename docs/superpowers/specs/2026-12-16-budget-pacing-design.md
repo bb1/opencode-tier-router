@@ -42,7 +42,7 @@ Defaults (the owner's three decisions below make them final):
 - Days 1 to 6 of a provider's weekly window: linear target from 0% to 80% used. 20 points are reserved for the final day.
 - Final day: the last 24 hours before that provider's actual weekly reset. Linear target from 80% to 100%.
 - Daily allowance: capacity left to 80%, divided by days until the final day, floored at zero. On the final day: remaining capacity and the hourly pace needed.
-- Mode `normal`: at or below target plus 5 points. `conserve`: more than 5 points ahead of target. `burst`: final day with usable remaining capacity.
+- Mode `normal`: at or below target plus 5 points. `conserve`: more than 5 points ahead of target. `burst`: final day with usable remaining capacity. *(Amended 2026-12-21, burst pacing §A5: on the final day the +5 band shrinks linearly to 0 at the reset, `band = 5 × min(1, hoursLeft/24)`, so the conserve line meets 100% at the reset instead of letting a provider run out ~6 hours early. Mid-week is unchanged.)*
 - 5-hour override: `conserve` at 80% used or more, or when the projection exhausts the window before its reset. Spread work, do not launch everything at once.
 - Computed per provider from actual reset times; works from mid-week start with no local history. Per-model caps (Fable) apply only to matching models.
 
