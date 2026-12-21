@@ -207,7 +207,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     const held = deps.board.counted(sessionID)
     const decision = choose(tier, snap, { ...options, cloud: on }, current, held)
     if (decision.kind === "refuse") throw new RouterRefusal(decision.message)
-    deps.board.started(sessionID, decision.model.providerID, { subagent: session.parentID !== undefined })
+    deps.board.started(sessionID, decision.model.providerID, { subagent: session.parentID !== undefined, model: decision.model })
 
     try {
       // The record first: if it cannot be written, the session is still on its tier model and is routed again.

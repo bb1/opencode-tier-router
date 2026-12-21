@@ -12,14 +12,14 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs"
 import { dirname } from "node:path"
 import { Database } from "bun:sqlite"
 import { BURN, calibrate, type BusyRow, type Calibration, type ReadingRow } from "./burn.ts"
-import { isCloud, type ProviderState } from "./types.ts"
+import { isCloud, type ModelRef, type ProviderState } from "./types.ts"
 
 export type BusyEndReason = "idle" | "failed" | "moved" | "expired" | "unload" | "cloud_off"
 export type EventKind = "mark_set" | "mark_expired" | "mark_cleared" | "quota_error" | "contradiction_set" | "recovery_verified"
 
 export type HistoryHooks = {
   onReading(providerID: string, st: Omit<ProviderState, "running">, readAtMs: number): void
-  onBusy(e: { kind: "open"; id: string; sessionID: string; providerID: string; role: "subagent" | "primary"; atMs: number }
+  onBusy(e: { kind: "open"; id: string; sessionID: string; providerID: string; role: "subagent" | "primary"; atMs: number; model?: ModelRef }
     | { kind: "close"; id: string; atMs: number; reason: BusyEndReason }): void
   onEvent(providerID: string, kind: EventKind, atMs: number): void
   calibration(): Calibration | undefined // cached; never touches disk

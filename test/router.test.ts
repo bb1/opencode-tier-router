@@ -46,6 +46,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
     snapshot: [] as boolean[],
     started: [] as [string, string][],
     startedOpts: [] as (boolean | undefined)[],
+    startedModels: [] as (ModelRef | undefined)[],
     finished: [] as string[],
     finishedReasons: [] as (string | undefined)[],
     marked: [] as [string, number, string][],
@@ -90,7 +91,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
       },
       markExhausted(providerID, untilMs, detail) { calls.marked.push([providerID, untilMs, detail]) },
       noteQuotaError(providerID) { calls.contradicted.push(providerID) },
-      started(sessionID, providerID, opts) { calls.started.push([sessionID, providerID]); calls.startedOpts.push(opts?.subagent); counted.set(sessionID, providerID) },
+      started(sessionID, providerID, opts) { calls.started.push([sessionID, providerID]); calls.startedOpts.push(opts?.subagent); calls.startedModels.push(opts?.model); counted.set(sessionID, providerID) },
       finished(sessionID, reason) { calls.finished.push(sessionID); calls.finishedReasons.push(reason); counted.delete(sessionID) },
       recount: (snap) => snap, // running counts come from `providers` in these tests
       counted: (sessionID) => counted.get(sessionID),
@@ -108,6 +109,23 @@ test("session on tier/mid → switchModel called once with basalt/q#xhigh; recor
   expect(calls.switchModel).toEqual([m("basalt/q#xhigh")])
   expect(kv.get(KEY)).toEqual({ tier: "mid", current: m("basalt/q#xhigh"), via: "models" })
   expect(calls.started).toEqual([[S, "basalt"]])
+})
+
+test("the route passes the chosen model, not the session's", async () => {
+  const { router, calls } = setup("tier/mid") // the session's model is the tier synthetic itself
+  await router.onPrompt(S)
+  expect(calls.startedModels.at(-1)).toEqual(m("basalt/q#xhigh"))
+  expect(calls.startedModels.at(-1)).not.toEqual(m("tier/mid"))
+})
+
+test("no routed model is ever a tier synthetic", async () => {
+  const { router, calls } = setup("tier/mid")
+  await router.onPrompt(S)
+  for (const model of calls.startedModels) {
+    expect(model).toBeDefined()
+    expect(model!.providerID).not.toBe("tier")
+    expect(model!.id.startsWith("tier/")).toBe(false)
+  }
 })
 
 test("second prompt, session now on basalt/q#xhigh, still eligible → no switchModel; record unchanged (sticky)", async () => {

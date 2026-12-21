@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto"
-import type { ProviderState, Snapshot, UsageWindow } from "./types.ts"
+import type { ModelRef, ProviderState, Snapshot, UsageWindow } from "./types.ts"
 import type { HostStatusSource } from "./hoststatus.ts"
 import type { InflightCounts } from "./eventstream.ts"
 import type { BusyEndReason, HistoryHooks } from "./history.ts"
@@ -189,9 +189,11 @@ export class LimitBoard {
   /**
    * Counts the session as running on the provider, marked now. Idempotent apart from the mark;
    * a session started on another provider moves there: its busy interval closes as "moved" and a
-   * new one opens carrying the same session id. `subagent` marks the busy role for calibration.
+   * new one opens carrying the same session id. `subagent` marks the busy role for calibration;
+   * `model` is forwarded on the open emit for the consumption history and never interpreted here
+   * (revision 4 — attribution at open time: a same-provider re-start keeps the opening model).
    */
-  started(sessionID: string, providerID: string, opts?: { subagent?: boolean }): void {
+  started(sessionID: string, providerID: string, opts?: { subagent?: boolean; model?: ModelRef }): void {
     const at = this.now()
     const existing = this.sessions.get(sessionID)
     if (existing !== undefined) {
@@ -205,7 +207,7 @@ export class LimitBoard {
     const intervalId = randomBytes(8).toString("hex")
     const role: "subagent" | "primary" = opts?.subagent === true ? "subagent" : "primary"
     this.sessions.set(sessionID, { providerID, markedAt: at, role, intervalId })
-    this.emit((h) => h.onBusy({ kind: "open", id: intervalId, sessionID, providerID, role, atMs: at }))
+    this.emit((h) => h.onBusy({ kind: "open", id: intervalId, sessionID, providerID, role, atMs: at, model: opts?.model }))
   }
 
   /**

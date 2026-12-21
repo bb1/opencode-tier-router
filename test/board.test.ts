@@ -3,7 +3,7 @@ import { describeError, LimitBoard, type LimitSource, type LocalProbe, type Sour
 import type { HostStatusSource } from "../src/hoststatus.ts"
 import type { HistoryHooks } from "../src/history.ts"
 import type { Calibration } from "../src/burn.ts"
-import type { ProviderState } from "../src/types.ts"
+import type { ModelRef, ProviderState } from "../src/types.ts"
 
 const T0 = Date.parse("2026-12-15T12:00:00Z")
 const SEC = 1_000
@@ -779,7 +779,7 @@ type BusyEvent = Parameters<HistoryHooks["onBusy"]>[0]
 
 class FakeHistory implements HistoryHooks {
   readings: Array<{ providerID: string; readAtMs: number; st: ProviderState }> = []
-  busy: Array<{ kind: string; atMs: number; id: string; sessionID?: string; providerID?: string; role?: string; reason?: string }> = []
+  busy: Array<{ kind: string; atMs: number; id: string; sessionID?: string; providerID?: string; role?: string; reason?: string; model?: ModelRef }> = []
   events: Array<{ providerID: string; kind: string; atMs: number }> = []
   calib: Calibration | undefined
   throws = false
@@ -790,7 +790,7 @@ class FakeHistory implements HistoryHooks {
   onBusy(e: BusyEvent) {
     if (this.throws) throw new Error("hook down")
     this.busy.push(e.kind === "open"
-      ? { kind: e.kind, atMs: e.atMs, id: e.id, sessionID: e.sessionID, providerID: e.providerID, role: e.role }
+      ? { kind: e.kind, atMs: e.atMs, id: e.id, sessionID: e.sessionID, providerID: e.providerID, role: e.role, model: e.model }
       : { kind: e.kind, atMs: e.atMs, id: e.id, reason: e.reason })
   }
   onEvent(providerID: string, kind: string, atMs: number) {
@@ -812,6 +812,46 @@ test("started opens a busy interval carrying the session id, provider and role",
   expect(h.busy[0]!.id).toMatch(/^[0-9a-f]{16}$/)
   b.started("s2", "openai") // no opts: a primary session
   expect(h.busy[1]!.role).toBe("primary")
+})
+
+test("started forwards the routed model on the open emit", () => {
+  const h = new FakeHistory()
+  const { b } = board({ history: h })
+  const model = { providerID: "openai", id: "gpt-6.3-astra", variant: "medium" }
+  b.started("ses_m1", "openai", { subagent: true, model })
+  expect(h.busy.length).toBe(1)
+  expect(h.busy[0]!.kind).toBe("open")
+  expect(h.busy[0]!.model).toEqual(model)
+})
+
+test("a same-provider re-start does not re-emit; the opening model stands", () => {
+  const h = new FakeHistory()
+  const { b } = board({ history: h })
+  b.started("ses_m3", "openai", { model: { providerID: "openai", id: "gpt-6.3-astra", variant: "medium" } })
+  b.started("ses_m3", "openai", { model: { providerID: "openai", id: "gpt-6.3-astra", variant: "high" } })
+  const opens = h.busy.filter((e) => e.kind === "open")
+  expect(opens).toHaveLength(1)
+  expect(opens[0]!.model).toEqual({ providerID: "openai", id: "gpt-6.3-astra", variant: "medium" })
+})
+
+test("a provider move opens with the new model", () => {
+  const h = new FakeHistory()
+  const { b } = board({ history: h })
+  const claudeRef = { providerID: "claude-agent", id: "claude-fable-5-2[1m]", variant: "medium" }
+  const openaiRef = { providerID: "openai", id: "gpt-6.3-astra", variant: "medium" }
+  b.started("ses_m2", "claude-agent", { model: claudeRef })
+  b.started("ses_m2", "openai", { model: openaiRef })
+  expect(h.busy.map((e) => e.kind)).toEqual(["open", "close", "open"])
+  expect(h.busy[1]!.reason).toBe("moved")
+  expect(h.busy[2]!.model).toEqual(openaiRef)
+})
+
+test("started without a model emits no model field", () => {
+  const h = new FakeHistory()
+  const { b } = board({ history: h })
+  b.started("ses_m4", "openai", {})
+  expect(h.busy.length).toBe(1)
+  expect(h.busy[0]!.model).toBeUndefined()
 })
 
 test("a re-start on the same provider is idempotent: one interval, no close", () => {
