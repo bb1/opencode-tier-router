@@ -849,3 +849,37 @@ test("a cloud_off close-out open skips retention pruning; the next cloud-on flus
   expect(rows2.find((r) => r.id === "iv_q")).toBeDefined()
   h.close()
 })
+
+// ---- release follow-ups: bounded validation, migration race (review round) ----
+
+test("the model validation is bounded and its accept boundary is exact", () => {
+  const p = tmpPath()
+  const h = mk(p)
+  // formatted = provider + "/" + id: "openrouter" (10) + "/" + 96 + "/" + 52 = exactly 160 → stored
+  h.onBusy({ kind: "open", id: "iv_cap_ok", sessionID: "ses_cap_ok", providerID: "openrouter", role: "subagent", atMs: nowMs, model: { providerID: "openrouter", id: "a".repeat(96) + "/" + "b".repeat(52) } })
+  // one char more → 161 → NULL
+  h.onBusy({ kind: "open", id: "iv_cap_over", sessionID: "ses_cap_over", providerID: "openrouter", role: "subagent", atMs: nowMs, model: { providerID: "openrouter", id: "a".repeat(96) + "/" + "b".repeat(53) } })
+  // a pathological id never stores (and the guard rejects it before any split or pattern scan)
+  h.onBusy({ kind: "open", id: "iv_huge", sessionID: "ses_huge", providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: "x".repeat(200_000) } })
+  h.flushSync()
+  const rows = rowsOf(p, "busy")
+  expect(rows.find((r) => r.id === "iv_cap_ok")!.model).toBe(`openrouter/${"a".repeat(96)}/${"b".repeat(52)}`)
+  expect(rows.find((r) => r.id === "iv_cap_over")!.model).toBeNull()
+  expect(rows.find((r) => r.id === "iv_huge")!.model).toBeNull()
+  h.close()
+})
+
+test("concurrent recorders on one legacy file migrate it once and keep every row", () => {
+  const p = legacyV1Path()
+  const mkWriter = (inst: string) => createHistory({ path: p, cloudOn: () => true, now: clock, instanceId: inst, maxRunningMs: 2 * HOUR, seeds: { weekly: 3, fiveHour: 8 }, log: () => {} })
+  const writers = ["w1", "w2", "w3"].map(mkWriter)
+  writers.forEach((h, i) => h.onBusy({ kind: "open", id: `iv_w${i}`, sessionID: `ses_w${i}`, providerID: "openai", role: "subagent", atMs: nowMs, model: { providerID: "openai", id: `gpt-w${i}` } }))
+  writers.forEach((h) => h.flushSync()) // the opens race the migration: one ALTERs, the others see the column under lock
+  writers.forEach((h) => h.close())
+  const rows = rowsOf(p, "busy")
+  expect(rows).toHaveLength(4) // the legacy fixture row + three writers
+  for (let i = 0; i < 3; i++) expect(rows.find((r) => r.id === `iv_w${i}`)!.model).toBe(`openai/gpt-w${i}`)
+  const check = new Database(p, { readonly: true })
+  expect((check.query("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check).toBe("ok")
+  check.close()
+})

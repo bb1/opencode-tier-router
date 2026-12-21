@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test"
-import { LimitBoard } from "../src/board.ts"
+import { Database } from "bun:sqlite"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { LimitBoard, type LimitSource } from "../src/board.ts"
+import { createHistory } from "../src/history.ts"
 import { parseModel, parseOptions } from "../src/options.ts"
 import { choose } from "../src/policy.ts"
 import { createRouter, isQuotaError, RouterFault, RouterRefusal, type RetryEvent, type RouterDeps, type SessionView } from "../src/router.ts"
@@ -33,7 +38,7 @@ const allUp = (): Record<string, ProviderState> => ({
  * Fake deps that record every call. The board returns `providers` as a snapshot and,
  * like LimitBoard, counts running sessions in a map of session → provider.
  */
-function setup(model: string, init: { record?: unknown; options?: Options } = {}) {
+function setup(model: string, init: { record?: unknown; options?: Options; board?: RouterDeps["board"]; failSwitch?: boolean } = {}) {
   const initial = m(model)
   const models = new Map<string, ModelRef>() // sessionID → model set by switchModel; others report `initial`
   const kv = new Map<string, unknown>()
@@ -68,6 +73,10 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
       return view
     },
     async switchModel(id, model) {
+      if (init.failSwitch) {
+        await Promise.resolve()
+        throw new Error("switch failed")
+      }
       await Promise.resolve()
       calls.switchModel.push(model)
       models.set(id, model)
@@ -83,7 +92,7 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
       async set(k, v) { calls.set.push([k, v]); kv.set(k, v) },
       async remove(k) { calls.remove.push(k); kv.delete(k) },
     },
-    board: {
+    board: init.board ?? {
       async snapshot(cloud) {
         calls.snapshot.push(cloud)
         await Promise.resolve()
@@ -1120,4 +1129,26 @@ test("a routed outcome carries the session's agent for the context entry", async
   const outcome = await router.onPrompt("s-agent")
   expect(outcome?.kind).toBe("routed")
   expect(outcome !== undefined && outcome.kind === "routed" ? outcome.agent : undefined).toBe("orchestrator")
+})
+
+// ---- release follow-up: failed-switch attribution, end to end (router → real board → real recorder) ----
+
+test("a failed model switch persists the interval with the opening model", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tier-router-e2e-"))
+  const historyPath = join(dir, "h.sqlite")
+  const history = createHistory({ path: historyPath, cloudOn: () => true, now: () => NOW, instanceId: "e2e", maxRunningMs: 120 * 60_000, seeds: { weekly: 3, fiveHour: 8 }, log: () => {} })
+  const openai: LimitSource = { providerID: "openai", ttlMs: 180_000, read: async () => ({ state: "ok", usedPct: 10, detail: "fine" }) }
+  const board = new LimitBoard({ sources: [openai], probes: [], hasLogin: async () => true, now: () => NOW, history })
+  const { router } = setup("tier/senior", { failSwitch: true, board })
+  await expect(router.onPrompt(S)).rejects.toThrow()
+  history.flushSync()
+  const db = new Database(historyPath, { readonly: true })
+  const rows = db.query("SELECT provider, role, model, end_reason FROM busy").all() as Array<{ provider: string; role: string; model: string | null; end_reason: string }>
+  db.close()
+  history.close()
+  rmSync(dir, { recursive: true, force: true })
+  // The decision's model rode started() into the recorder; the failed switch closed the interval
+  // "failed" with the row intact — attribution at open, per the spec.
+  expect(rows).toHaveLength(1)
+  expect(rows[0]).toEqual({ provider: "openai", role: "primary", model: "openai/sol#medium", end_reason: "failed" })
 })

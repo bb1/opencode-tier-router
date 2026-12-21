@@ -76,6 +76,10 @@ const busyModel = (model: ModelRef | undefined, providerID: string): string | nu
   if (typeof provider !== "string" || typeof id !== "string") return null
   if (variant !== undefined && typeof variant !== "string") return null
   if (provider !== providerID) return null // the interval's provider passed the isCloud gate; equality carries it to the model
+  // Bounded work: the formatted value is capped at MODEL_MAX_LEN and formatted = provider + "/" + id
+  // [+ "#variant"], so an id longer than the cap can never yield a valid stored value — reject it
+  // before splitting or pattern-scanning (review follow-up; acceptance unchanged).
+  if (id.length > MODEL_MAX_LEN) return null
   // The [1m] suffix is checked through as well as stripped: a reserved or session-shaped component
   // must not smuggle past the exclusions by carrying it (review fix pass).
   const base = (seg: string): string => (seg.endsWith("[1m]") ? seg.slice(0, -4) : seg)
@@ -285,8 +289,9 @@ export function createHistory(deps: {
     }
   }
 
-  /** Write `items` in one transaction. On a busy lock the items go back to the queue front and ONE
-   *  retry is scheduled after 2 s; any other error is logged once and the items are dropped. */
+  /** Write `items` in one transaction. On a busy lock the items go back to the queue front and a
+   *  retry is scheduled after 2 s — one outstanding timer, re-armed on each failure, so the queue
+   *  keeps retrying until it drains; any other error is logged once and the items are dropped. */
   const writeAll = (items: Queued[]): void => {
     if (items.length === 0 || db === null) return
     try {

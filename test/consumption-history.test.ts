@@ -362,13 +362,18 @@ test("--by-model outside --busy is an error", () => {
 
 test("filters and the open-interval cap apply to by-model rows", () => {
   const f = fixture()
-  f.insertBusy({ id: "o1", provider: "openai", role: "subagent", startMs: T0 - 2 * HOUR, model: "openai/gpt-a#low" }) // open: capped at start + 120m = now
+  // Open five hours back: the default 120m cap makes it 2h — an implementation that ignored the
+  // cap would report 5h, so the assertion distinguishes capped from uncapped.
+  f.insertBusy({ id: "o1", provider: "openai", role: "subagent", startMs: T0 - 5 * HOUR, model: "openai/gpt-a#low" })
   f.insertBusy({ id: "o2", provider: "openai", role: "subagent", startMs: T0 - 3 * HOUR, endMs: T0 - 2 * HOUR, endReason: "idle", model: "openai/gpt-b#low" })
   f.insertBusy({ id: "o3", provider: "claude-agent", role: "subagent", startMs: T0 - HOUR, endMs: T0, endReason: "idle", model: "claude-agent/claude-fable-5-2[1m]#medium" })
   f.insertBusy({ id: "s1", provider: "openai", role: "subagent", startMs: T0 - 30 * MIN, endMs: T0 - 15 * MIN, endReason: "idle", model: "openai/gpt-c#low" })
   const all = byModelRows(f.path)
   expect(all).toHaveLength(4)
-  expect(all.find((r) => r.model === "openai/gpt-a#low")!.subagentH).toBe(2) // the crash cap, not an open span
+  expect(all.find((r) => r.model === "openai/gpt-a#low")!.subagentH).toBe(2) // the crash cap, not the 5h open span
+  // an explicit shorter cap changes the answer: start + 30m = 0.5h
+  const capped = byModelRows(f.path, ["--max-running-minutes", "30"])
+  expect(capped.find((r) => r.model === "openai/gpt-a#low")!.subagentH).toBe(0.5)
   const only = byModelRows(f.path, ["--provider", "claude-agent"])
   expect(only).toHaveLength(1)
   expect(only[0]!.model).toBe("claude-agent/claude-fable-5-2[1m]#medium")
@@ -376,6 +381,20 @@ test("filters and the open-interval cap apply to by-model rows", () => {
   const since = byModelRows(f.path, ["--since", String(T0 - 45 * MIN)])
   expect(since).toHaveLength(1)
   expect(since[0]!.model).toBe("openai/gpt-c#low")
+  // --until narrows by start too: o1 (T0-5h) and o2 (T0-3h) start at or before T0-90m.
+  const until = byModelRows(f.path, ["--until", String(T0 - 90 * MIN)])
+  expect(until).toHaveLength(2)
+})
+
+test("--landing calls a hit far after the reset late, not landed", () => {
+  const f = fixture()
+  const R = T0 + 24 * HOUR
+  f.insertReading({ at: R - 60 * MIN, provider: "openai", window: "weekly", usedPct: 50, resetsAtMs: R })
+  f.insertReading({ at: R + 45 * MIN, provider: "openai", window: "weekly", usedPct: 100, resetsAtMs: R }) // stale reset stamp: the hit lands 45m AFTER
+  const rows = jsonOf<Array<{ provider: string; verdict: string; minutesBeforeReset: number | null }>>(cli(["--path", f.path, "--json", "--landing"]).text)
+  const row = rows.find((r) => r.provider === "openai")!
+  expect(row.minutesBeforeReset).toBe(-45)
+  expect(row.verdict).toBe("late by 45m")
 })
 
 test("a pre-migration v1 file renders all-NULL models without migrating it", () => {
