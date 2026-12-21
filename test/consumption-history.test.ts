@@ -1,0 +1,224 @@
+import { expect, test } from "bun:test"
+import { Database } from "bun:sqlite"
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { calibrationAt, run } from "../scripts/consumption-history.ts"
+import { calibrate, type BusyRow, type ReadingRow } from "../src/burn.ts"
+import { createHistory } from "../src/history.ts"
+import { DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H, DEFAULT_PCT_PER_SLOT_H, FIVE_HOUR_PCT_PER_SLOT_H, WEEKLY_PCT_PER_SLOT_H } from "../src/pacing.ts"
+
+// ---- fixtures ----
+
+const T0 = Date.parse("2026-12-15T12:00:00Z")
+const MIN = 60_000
+const HOUR = 3_600_000
+
+/**
+ * A fixture DB: createHistory materialises the schema (one flush of a schema-seed event no query
+ * asks for), then direct inserts shape the rows the tests need.
+ */
+const fixture = () => {
+  const dir = mkdtempSync(join(tmpdir(), "tier-router-reader-"))
+  const path = join(dir, "consumption.sqlite")
+  const h = createHistory({
+    path,
+    cloudOn: () => true,
+    now: () => T0,
+    instanceId: "fixture",
+    maxRunningMs: 120 * MIN,
+    seeds: { weekly: DEFAULT_PCT_PER_SLOT_H, fiveHour: DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H },
+    log: () => {},
+  })
+  h.onEvent("schema-seed", "mark_set", T0)
+  h.flushSync()
+  h.close()
+  const db = new Database(path)
+  const insertReading = (r: { at: number; provider: string; window: string; usedPct?: number; resetsAtMs?: number; state?: string; planKey?: string }) =>
+    db
+      .query("INSERT INTO readings(read_at_ms, ts_ms, provider, window, used_pct, resets_at_ms, state, plan_key) VALUES(?,?,?,?,?,?,?,?)")
+      .run(r.at, r.at, r.provider, r.window, r.usedPct ?? null, r.resetsAtMs ?? null, r.state ?? "ok", r.planKey ?? null)
+  const insertBusy = (r: { id: string; provider: string; role: string; startMs: number; endMs?: number; endReason?: string; sessionId?: string }) =>
+    db
+      .query("INSERT INTO busy(id, session_id, instance, provider, role, start_ms, end_ms, end_reason) VALUES(?,?,?,?,?,?,?,?)")
+      .run(r.id, r.sessionId ?? null, "fixture", r.provider, r.role, r.startMs, r.endMs ?? null, r.endReason ?? null)
+  const insertEvent = (r: { at: number; provider: string; kind: string }) =>
+    db.query("INSERT INTO events(ts_ms, provider, kind) VALUES(?,?,?)").run(r.at, r.provider, r.kind)
+  return { dir, path, db, insertReading, insertBusy, insertEvent }
+}
+
+/** Run the script with a fixed clock; collect its output lines. */
+const cli = (argv: string[], now = T0) => {
+  const out: string[] = []
+  const code = run(argv, (l) => out.push(l), () => now)
+  return { code, text: out.join("\n") }
+}
+
+const jsonOf = <T>(text: string): T => JSON.parse(text) as T
+
+// ---- the tests ----
+
+test("a missing or empty file prints 'no history yet' and exits 0, creating nothing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tier-router-reader-"))
+  const missing = join(dir, "nope.sqlite")
+  const m = cli(["--path", missing])
+  expect(m.code).toBe(0)
+  expect(m.text).toContain("no history yet")
+  expect(existsSync(missing)).toBe(false) // read-only: it never creates the file
+  const empty = join(dir, "empty.sqlite")
+  writeFileSync(empty, "")
+  const e = cli(["--path", empty])
+  expect(e.code).toBe(0)
+  expect(e.text).toContain("no history yet")
+})
+
+test("the default view is the readings time table; --provider, --since/--until and --json filter it", () => {
+  const f = fixture()
+  const R = T0 + 3 * 24 * HOUR
+  f.insertReading({ at: T0 - 2 * HOUR, provider: "openai", window: "weekly", usedPct: 10, resetsAtMs: R, planKey: "plus" })
+  f.insertReading({ at: T0 - HOUR, provider: "openai", window: "5-hour", usedPct: 20, resetsAtMs: T0 + 4 * HOUR })
+  f.insertReading({ at: T0, provider: "claude-agent", window: "weekly", usedPct: 30, resetsAtMs: R })
+  const all = jsonOf<Array<Record<string, unknown>>>(cli(["--path", f.path, "--json"]).text)
+  expect(all).toHaveLength(3)
+  expect(all[2]).toMatchObject({ provider: "claude-agent", window: "weekly", state: "ok" })
+  expect(typeof all[2]!.readAt).toBe("string")
+  expect(all[2]!.ageMin).toBe(0)
+  const oai = jsonOf<Array<Record<string, unknown>>>(cli(["--path", f.path, "--json", "--provider", "openai"]).text)
+  expect(oai).toHaveLength(2)
+  // --since takes ISO or ms; both carve the same window.
+  const sinceMs = jsonOf<Array<unknown>>(cli(["--path", f.path, "--json", "--since", String(T0 - 90 * MIN)]).text)
+  const sinceIso = jsonOf<Array<unknown>>(cli(["--path", f.path, "--json", "--since", "2026-12-15T11:00:00Z"]).text)
+  expect(sinceMs).toHaveLength(2)
+  expect(sinceIso).toHaveLength(2)
+  const until = jsonOf<Array<unknown>>(cli(["--path", f.path, "--json", "--until", String(T0 - 90 * MIN)]).text)
+  expect(until).toHaveLength(1)
+  // The table view names the providers and windows.
+  const table = cli(["--path", f.path]).text
+  expect(table).toContain("openai")
+  expect(table).toContain("weekly")
+})
+
+test("--busy aggregates subagent and primary hours per provider per day, without session ids", () => {
+  const f = fixture()
+  f.insertBusy({ id: "b1", provider: "openai", role: "subagent", startMs: T0 - 4 * HOUR, endMs: T0 - 2 * HOUR, endReason: "idle", sessionId: "ses_secret1" })
+  f.insertBusy({ id: "b2", provider: "openai", role: "subagent", startMs: T0 - HOUR, endMs: T0, endReason: "idle" })
+  f.insertBusy({ id: "b3", provider: "openai", role: "primary", startMs: T0 - 30 * MIN, endMs: T0, endReason: "idle" })
+  // An open interval counts to now, capped at maxRunningMs: 5h old → 2h counted.
+  f.insertBusy({ id: "b4", provider: "claude-agent", role: "subagent", startMs: T0 - 5 * HOUR, sessionId: "ses_secret2" })
+  const rows = jsonOf<Array<{ provider: string; day: string; subagentH: number; primaryH: number }>>(cli(["--path", f.path, "--json", "--busy"]).text)
+  const oai = rows.find((r) => r.provider === "openai")!
+  expect(oai.subagentH).toBeCloseTo(3, 6)
+  expect(oai.primaryH).toBeCloseTo(0.5, 6)
+  expect(oai.day).toBe("2026-12-15")
+  const cl = rows.find((r) => r.provider === "claude-agent")!
+  expect(cl.subagentH).toBeCloseTo(2, 6) // capped at maxRunningMs
+  // Revision 3: the aggregate never carries session ids.
+  const text = cli(["--path", f.path, "--busy"]).text
+  expect(text).not.toContain("ses_secret1")
+  expect(text).not.toContain("ses_secret2")
+})
+
+test("--intervals exports the raw rows with the session id; --busy does not carry it", () => {
+  const f = fixture()
+  f.insertBusy({ id: "b1", provider: "openai", role: "subagent", startMs: T0 - 2 * HOUR, endMs: T0 - HOUR, endReason: "moved", sessionId: "ses_abc123" })
+  f.insertBusy({ id: "b2", provider: "openai", role: "primary", startMs: T0 - 30 * MIN }) // open
+  const rows = jsonOf<Array<Record<string, unknown>>>(cli(["--path", f.path, "--json", "--intervals"]).text)
+  expect(rows).toHaveLength(2)
+  const closed = rows.find((r) => r.endReason === "moved")!
+  expect(closed).toMatchObject({ provider: "openai", role: "subagent", sessionId: "ses_abc123", instance: "fixture" })
+  const open = rows.find((r) => r.id === "b2")!
+  expect(open.end).toBeNull()
+  expect(cli(["--path", f.path, "--busy"]).text).not.toContain("ses_abc123")
+})
+
+test("--events shows the mark and contradiction story", () => {
+  const f = fixture()
+  f.insertEvent({ at: T0 - HOUR, provider: "claude-agent", kind: "mark_set" })
+  f.insertEvent({ at: T0 - 50 * MIN, provider: "claude-agent", kind: "quota_error" })
+  f.insertEvent({ at: T0 - 40 * MIN, provider: "claude-agent", kind: "contradiction_set" })
+  f.insertEvent({ at: T0 - 30 * MIN, provider: "claude-agent", kind: "recovery_verified" })
+  const rows = jsonOf<Array<{ kind: string; provider: string }>>(cli(["--path", f.path, "--json", "--events", "--provider", "claude-agent"]).text)
+  expect(rows.map((r) => r.kind)).toEqual(["mark_set", "quota_error", "contradiction_set", "recovery_verified"])
+  const other = jsonOf<Array<unknown>>(cli(["--path", f.path, "--json", "--events", "--provider", "openai"]).text)
+  expect(other).toHaveLength(0)
+})
+
+test("--calibration runs the same burn.calibrate over the rows at --at", () => {
+  const f = fixture()
+  const AT = T0
+  // Ten hours of weekly readings (+1.5% every 30 min) under ten hours of subagent busy time.
+  for (let i = 20; i >= 0; i--) {
+    f.insertReading({ at: AT - i * 30 * MIN, provider: "openai", window: "weekly", usedPct: (20 - i) * 1.5, resetsAtMs: AT + 3 * 24 * HOUR, planKey: "plus" })
+  }
+  for (let i = 0; i < 10; i++) {
+    f.insertBusy({ id: `b${i}`, provider: "openai", role: "subagent", startMs: AT - (10 - i) * HOUR, endMs: AT - (9 - i) * HOUR, endReason: "idle" })
+  }
+  // The script's replay equals calibrate() run by hand over the same rows, at the same --at.
+  const cal = calibrationAt(f.db, { provider: undefined, sinceMs: undefined, untilMs: undefined, at: AT, maxRunningMs: 120 * MIN })
+  const readings = (f.db.query("SELECT read_at_ms, provider, window, used_pct, resets_at_ms, state, plan_key FROM readings WHERE read_at_ms <= ? ORDER BY read_at_ms").all(AT) as Array<{
+    read_at_ms: number; provider: string; window: string; used_pct: number | null; resets_at_ms: number | null; state: string; plan_key: string | null
+  }>).map(
+    (r): ReadingRow => ({
+      readAtMs: r.read_at_ms, provider: r.provider, window: r.window,
+      ...(r.used_pct === null ? {} : { usedPct: r.used_pct }), ...(r.resets_at_ms === null ? {} : { resetsAtMs: r.resets_at_ms }),
+      state: r.state as ReadingRow["state"], ...(r.plan_key === null ? {} : { planKey: r.plan_key }),
+    }),
+  )
+  const busy = (f.db.query("SELECT provider, role, start_ms, end_ms FROM busy WHERE start_ms <= ? AND (end_ms IS NULL OR end_ms <= ?) ORDER BY start_ms").all(AT, AT) as Array<{
+    provider: string; role: string; start_ms: number; end_ms: number | null
+  }>).map((r): BusyRow => ({ provider: r.provider, role: r.role as BusyRow["role"], startMs: r.start_ms, ...(r.end_ms === null ? {} : { endMs: r.end_ms }) }))
+  const direct = calibrate({
+    readings, busy, now: AT, maxRunningMs: 120 * MIN,
+    seeds: { weekly: DEFAULT_PCT_PER_SLOT_H, fiveHour: DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H },
+    overrides: { weekly: WEEKLY_PCT_PER_SLOT_H, fiveHour: FIVE_HOUR_PCT_PER_SLOT_H },
+  })
+  expect(cal).toEqual(direct)
+  // The fixture is rich enough to be measured, not a seed.
+  const rows = jsonOf<Array<{ provider: string; window: string; pctPerSubagentH: number; basisH: number; source: string }>>(
+    cli(["--path", f.path, "--json", "--calibration", "--at", String(AT)]).text,
+  )
+  const weekly = rows.find((r) => r.provider === "openai" && r.window === "weekly")!
+  expect(weekly.source).toBe("measured")
+  expect(weekly.basisH).toBeGreaterThan(0)
+})
+
+test("--landing: a window that lands at the reset, one that runs dry early, and the 5-hour cap", () => {
+  const f = fixture()
+  const R = T0 + 24 * HOUR
+  // openai weekly: 99.5% ten minutes before the reset → landed ±30m.
+  for (const s of [
+    { off: 300, pct: 50 }, { off: 240, pct: 70 }, { off: 120, pct: 85 }, { off: 30, pct: 95 }, { off: 10, pct: 99.5 }, { off: 2, pct: 100 },
+  ]) {
+    f.insertReading({ at: R - s.off * MIN, provider: "openai", window: "weekly", usedPct: s.pct, resetsAtMs: R })
+  }
+  // claude weekly: dry five hours early.
+  const R2 = T0 + 48 * HOUR
+  for (const s of [{ off: 600, pct: 60 }, { off: 420, pct: 80 }, { off: 300, pct: 100 }, { off: 120, pct: 100 }]) {
+    f.insertReading({ at: R2 - s.off * MIN, provider: "claude-agent", window: "weekly", usedPct: s.pct, resetsAtMs: R2 })
+  }
+  // claude 5-hour: the threshold is the provider's cap (80), reached five minutes out → landed.
+  const R3 = T0 + 5 * HOUR
+  f.insertReading({ at: R3 - 60 * MIN, provider: "claude-agent", window: "5-hour", usedPct: 40, resetsAtMs: R3 })
+  f.insertReading({ at: R3 - 5 * MIN, provider: "claude-agent", window: "5-hour", usedPct: 80, resetsAtMs: R3 })
+  const rows = jsonOf<Array<{ provider: string; window: string; firstHitAt: string | null; minutesBeforeReset: number | null; lastUsedPct: number | null; verdict: string }>>(
+    cli(["--path", f.path, "--json", "--landing"]).text,
+  )
+  expect(rows).toHaveLength(3)
+  const oaiW = rows.find((r) => r.provider === "openai" && r.window === "weekly")!
+  expect(oaiW.minutesBeforeReset).toBe(10)
+  expect(oaiW.lastUsedPct).toBe(100)
+  expect(oaiW.verdict).toContain("landed")
+  const clW = rows.find((r) => r.provider === "claude-agent" && r.window === "weekly")!
+  expect(clW.minutesBeforeReset).toBe(300)
+  expect(clW.verdict).toContain("early")
+  const cl5 = rows.find((r) => r.provider === "claude-agent" && r.window === "5-hour")!
+  expect(cl5.minutesBeforeReset).toBe(5)
+  expect(cl5.verdict).toContain("landed")
+})
+
+test("an unknown or incomplete argument is an error", () => {
+  expect(cli(["--bogus"]).code).toBe(1)
+  expect(cli(["--path"]).code).toBe(1)
+  expect(cli(["--busy", "--intervals"]).code).toBe(1)
+  expect(cli(["--at", "soon"]).code).toBe(1)
+})

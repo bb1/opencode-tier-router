@@ -1,0 +1,361 @@
+#!/usr/bin/env bun
+/**
+ * consumption-history: the read-only audit of the tier router's consumption DB (src/history.ts).
+ *
+ *   bun scripts/consumption-history.ts [--path <sqlite>] [--provider <id>] [--since <ISO|ms>]
+ *                                      [--until <ISO|ms>] [--json] [--max-running-minutes <n>]
+ *                                      [readings | --busy | --intervals | --events | --calibration | --landing]
+ *
+ * Read-only: it never creates the file — a missing or empty DB prints "no history yet" and exits 0.
+ * The default path is the plugin's `historyPath` default (~/.local/share/opencode-tier-router/
+ * consumption.sqlite); --path reads another one.
+ *
+ * Views:
+ *   (default)    the readings time table: per provider and window, read time, age, used %, reset,
+ *                state and plan key.
+ *   --busy       subagent and primary hours per provider per day — the aggregate, WITHOUT session
+ *                ids (revision 3: they live in --intervals only). Open intervals count to now,
+ *                capped at maxRunningMs, the same crash bound calibrate uses.
+ *   --intervals  the raw interval rows — id, start, end, provider, role, end reason, instance,
+ *                session id — as a table or --json. The join-ready export for later attribution
+ *                against opencode.db.
+ *   --events     the mark and contradiction story.
+ *   --calibration[--at <ms>]
+ *                the same burn.calibrate the router runs, over the rows as they were at --at
+ *                (default: now): readings up to --at; busy intervals ending after --at excluded,
+ *                open ones truncated at min(--at, start + maxRunningMs). This reproduces exactly
+ *                what the router used.
+ *   --landing    per weekly and 5-hour window instance (provider + window + resets_at): when usage
+ *                first reached ≥ 99% (or the provider's 5-hour cap), minutes before the reset, and
+ *                the % at the reset — "did it land at ±30m?" and "why did the budget run dry?".
+ *
+ * Exit 1 only on bad arguments or a query failure; an unreadable or empty DB is not an error.
+ */
+import { Database } from "bun:sqlite"
+import { homedir } from "node:os"
+import { join } from "node:path"
+import { calibrate, type BusyRow, type Calibration, type ReadingRow } from "../src/burn.ts"
+import { fiveHourCapFor } from "../src/policy.ts"
+import { DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H, DEFAULT_PCT_PER_SLOT_H, FIVE_HOUR_PCT_PER_SLOT_H, WEEKLY_PCT_PER_SLOT_H } from "../src/pacing.ts"
+
+const MIN = 60_000
+const HOUR = 3_600_000
+const DEFAULT_MAX_RUNNING_MINUTES = 120
+const LANDING_TOLERANCE_MIN = 30
+const VIEWS = ["busy", "intervals", "events", "calibration", "landing"] as const
+type View = typeof VIEWS[number] | "readings"
+
+export type Args = {
+  path: string
+  view: View
+  provider?: string
+  sinceMs?: number
+  untilMs?: number
+  json: boolean
+  at: number
+  maxRunningMs: number
+}
+
+/** ISO or milliseconds; NaN when neither parses. */
+const parseTime = (s: string): number => (/^\d+$/.test(s) ? Number(s) : Date.parse(s))
+
+export function parseArgs(argv: string[], now: number): { args?: Args; error?: string } {
+  const args: Args = { path: defaultHistoryPath(), view: "readings", json: false, at: now, maxRunningMs: DEFAULT_MAX_RUNNING_MINUTES * MIN }
+  let views = 0
+  const need = (i: number, flag: string): string | undefined => {
+    if (argv[i + 1] === undefined || argv[i + 1]!.startsWith("--")) return `${flag} needs a value`
+    return undefined
+  }
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!
+    if (a === "--json") args.json = true
+    else if (a === "--path") {
+      const missing = need(i, "--path")
+      if (missing !== undefined) return { error: missing }
+      args.path = argv[++i]!
+    } else if (a === "--provider") {
+      const missing = need(i, "--provider")
+      if (missing !== undefined) return { error: missing }
+      args.provider = argv[++i]!
+    } else if (a === "--since" || a === "--until") {
+      const missing = need(i, a)
+      if (missing !== undefined) return { error: missing }
+      const t = parseTime(argv[++i]!)
+      if (!Number.isFinite(t)) return { error: `${a}: not a timestamp (ISO or ms)` }
+      if (a === "--since") args.sinceMs = t
+      else args.untilMs = t
+    } else if (a === "--at") {
+      const missing = need(i, "--at")
+      if (missing !== undefined) return { error: missing }
+      const t = Number(argv[++i])
+      if (!Number.isFinite(t)) return { error: "--at: not a number of milliseconds" }
+      args.at = t
+    } else if (a === "--max-running-minutes") {
+      const missing = need(i, "--max-running-minutes")
+      if (missing !== undefined) return { error: missing }
+      const n = Number(argv[++i])
+      if (!Number.isFinite(n) || n <= 0) return { error: "--max-running-minutes: not a positive number" }
+      args.maxRunningMs = n * MIN
+    } else if (a.startsWith("--") && (VIEWS as readonly string[]).includes(a.slice(2))) {
+      views++
+      args.view = a.slice(2) as View
+    } else {
+      return { error: `unknown or incomplete argument: ${a}` }
+    }
+  }
+  if (views > 1) return { error: "pick one view: --busy, --intervals, --events, --calibration or --landing" }
+  return { args }
+}
+
+/** The plugin's default DB location — the same path `historyPath` defaults to (src/options.ts). */
+function defaultHistoryPath(): string {
+  return join(homedir(), ".local/share/opencode-tier-router/consumption.sqlite")
+}
+
+type Row = Record<string, unknown>
+
+/** Read-only open; undefined when the file is missing, empty or has no schema — never creates. */
+export function openDb(path: string): Database | undefined {
+  try {
+    const db = new Database(path, { readonly: true })
+    const any = db.query("SELECT name FROM sqlite_master WHERE type='table' LIMIT 1").get()
+    if (any === undefined || any === null) {
+      db.close()
+      return undefined
+    }
+    return db
+  } catch {
+    return undefined
+  }
+}
+
+type Filters = { provider?: string; sinceMs?: number; untilMs?: number }
+
+/** The shared WHERE clause: provider equality plus a time column's since/until window. */
+const where = (col: string, f: Filters): { sql: string; params: Array<string | number> } => {
+  const clauses: string[] = []
+  const params: Array<string | number> = []
+  if (f.provider !== undefined) {
+    clauses.push("provider = ?")
+    params.push(f.provider)
+  }
+  if (f.sinceMs !== undefined) {
+    clauses.push(`${col} >= ?`)
+    params.push(f.sinceMs)
+  }
+  if (f.untilMs !== undefined) {
+    clauses.push(`${col} <= ?`)
+    params.push(f.untilMs)
+  }
+  return { sql: clauses.length === 0 ? "" : "WHERE " + clauses.join(" AND "), params }
+}
+
+type ReadingRec = { read_at_ms: number; provider: string; window: string; used_pct: number | null; resets_at_ms: number | null; state: string; plan_key: string | null }
+type BusyRec = { id: string; provider: string; role: string; start_ms: number; end_ms: number | null; end_reason: string | null; instance: string; session_id: string | null }
+type EventRec = { ts_ms: number; provider: string; kind: string }
+
+const iso = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString())
+const round = (n: number): number => Math.round(n * 1000) / 1000
+
+export function readingsView(db: Database, args: Args, now: number): Row[] {
+  const w = where("read_at_ms", args)
+  const rows = db.query(`SELECT read_at_ms, provider, window, used_pct, resets_at_ms, state, plan_key FROM readings ${w.sql} ORDER BY read_at_ms`).all(...w.params) as ReadingRec[]
+  return rows.map((r) => ({
+    provider: r.provider,
+    window: r.window,
+    readAt: iso(r.read_at_ms),
+    ageMin: round((now - r.read_at_ms) / MIN),
+    usedPct: r.used_pct,
+    resetAt: iso(r.resets_at_ms),
+    state: r.state,
+    planKey: r.plan_key,
+  }))
+}
+
+export function busyView(db: Database, args: Args, now: number): Row[] {
+  const w = where("start_ms", args)
+  const rows = db.query(`SELECT id, provider, role, start_ms, end_ms FROM busy ${w.sql} ORDER BY start_ms`).all(...w.params) as Array<Omit<BusyRec, "end_reason" | "instance" | "session_id">>
+  const agg = new Map<string, { subagentH: number; primaryH: number; intervals: number }>()
+  for (const r of rows) {
+    // An open interval counts to now, capped at maxRunningMs — the same crash bound calibrate uses.
+    const end = r.end_ms ?? Math.min(now, r.start_ms + args.maxRunningMs)
+    const hours = Math.max(0, end - r.start_ms) / HOUR
+    const day = new Date(r.start_ms).toISOString().slice(0, 10)
+    const key = `${r.provider}\u0000${day}`
+    const cell = agg.get(key) ?? { subagentH: 0, primaryH: 0, intervals: 0 }
+    if (r.role === "subagent") cell.subagentH += hours
+    else cell.primaryH += hours
+    cell.intervals++
+    agg.set(key, cell)
+  }
+  return [...agg.entries()]
+    .map(([key, c]) => {
+      const sep = key.indexOf("\u0000")
+      return { provider: key.slice(0, sep), day: key.slice(sep + 1), subagentH: round(c.subagentH), primaryH: round(c.primaryH), intervals: c.intervals }
+    })
+    .sort((a, b) => a.day.localeCompare(b.day) || a.provider.localeCompare(b.provider))
+}
+
+export function intervalsView(db: Database, args: Args): Row[] {
+  const w = where("start_ms", args)
+  const rows = db.query(`SELECT id, start_ms, end_ms, provider, role, end_reason, instance, session_id FROM busy ${w.sql} ORDER BY start_ms`).all(...w.params) as BusyRec[]
+  return rows.map((r) => ({
+    id: r.id,
+    start: iso(r.start_ms),
+    end: iso(r.end_ms),
+    provider: r.provider,
+    role: r.role,
+    endReason: r.end_reason,
+    instance: r.instance,
+    sessionId: r.session_id, // revision 3: the session ids live here and nowhere else
+  }))
+}
+
+export function eventsView(db: Database, args: Args): Row[] {
+  const w = where("ts_ms", args)
+  const rows = db.query(`SELECT ts_ms, provider, kind FROM events ${w.sql} ORDER BY ts_ms`).all(...w.params) as EventRec[]
+  return rows.map((r) => ({ at: iso(r.ts_ms), provider: r.provider, kind: r.kind }))
+}
+
+/**
+ * The same `burn.calibrate` the router runs, over the rows as they were at `at`: readings up to
+ * `at`; busy intervals ending after `at` excluded, open ones left open (calibrate truncates them
+ * at min(now, start + maxRunningMs) itself). Seeds and overrides are the wiring's, so this is
+ * exactly what the plugin would have computed at that moment.
+ */
+export function calibrationAt(
+  db: Database,
+  opts: { provider?: string; sinceMs?: number; untilMs?: number; at: number; maxRunningMs: number },
+): Calibration {
+  const rw = where("read_at_ms", opts)
+  const rClauses = [...(rw.sql === "" ? [] : [rw.sql.replace("WHERE ", "")]), "read_at_ms <= ?"]
+  const rParams = [...rw.params, opts.at]
+  const readings = db
+    .query(`SELECT read_at_ms, provider, window, used_pct, resets_at_ms, state, plan_key FROM readings ${rClauses.length ? "WHERE " + rClauses.join(" AND ") : ""} ORDER BY read_at_ms`)
+    .all(...rParams) as ReadingRec[]
+  const bw = where("start_ms", opts)
+  const bClauses = [...(bw.sql === "" ? [] : [bw.sql.replace("WHERE ", "")]), "start_ms <= ?", "(end_ms IS NULL OR end_ms <= ?)"]
+  const bParams = [...bw.params, opts.at, opts.at]
+  const busy = db
+    .query(`SELECT provider, role, start_ms, end_ms FROM busy ${bClauses.length ? "WHERE " + bClauses.join(" AND ") : ""} ORDER BY start_ms`)
+    .all(...bParams) as Array<{ provider: string; role: string; start_ms: number; end_ms: number | null }>
+  return calibrate({
+    readings: readings.map(
+      (r): ReadingRow => ({
+        readAtMs: r.read_at_ms,
+        provider: r.provider,
+        window: r.window,
+        ...(r.used_pct === null ? {} : { usedPct: r.used_pct }),
+        ...(r.resets_at_ms === null ? {} : { resetsAtMs: r.resets_at_ms }),
+        state: r.state as ReadingRow["state"],
+        ...(r.plan_key === null ? {} : { planKey: r.plan_key }),
+      }),
+    ),
+    busy: busy.map((r): BusyRow => ({ provider: r.provider, role: r.role as BusyRow["role"], startMs: r.start_ms, ...(r.end_ms === null ? {} : { endMs: r.end_ms }) })),
+    now: opts.at,
+    maxRunningMs: opts.maxRunningMs,
+    seeds: { weekly: DEFAULT_PCT_PER_SLOT_H, fiveHour: DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H },
+    overrides: { weekly: WEEKLY_PCT_PER_SLOT_H, fiveHour: FIVE_HOUR_PCT_PER_SLOT_H },
+  })
+}
+
+export function calibrationView(db: Database, args: Args): Row[] {
+  const cal = calibrationAt(db, args)
+  const rows: Row[] = []
+  for (const [provider, windows] of Object.entries(cal)) {
+    for (const [name, est] of [["weekly", windows.weekly], ["5-hour", windows.fiveHour]] as const) {
+      if (est === undefined) continue
+      rows.push({ provider, window: name, pctPerSubagentH: round(est.pctPerSubagentH), basisH: round(est.basisH), backgroundPctH: round(est.backgroundPctH), source: est.source })
+    }
+  }
+  return rows.sort((a, b) => String(a.provider).localeCompare(String(b.provider)) || String(a.window).localeCompare(String(b.window)))
+}
+
+export function landingView(db: Database, args: Args): Row[] {
+  const w = where("read_at_ms", args)
+  const rows = db
+    .query(`SELECT provider, window, used_pct, read_at_ms, resets_at_ms FROM readings ${w.sql} ORDER BY read_at_ms`)
+    .all(...w.params) as Array<{ provider: string; window: string; used_pct: number | null; read_at_ms: number; resets_at_ms: number | null }>
+  const groups = new Map<string, typeof rows>()
+  for (const r of rows) {
+    if ((r.window !== "weekly" && r.window !== "5-hour") || r.used_pct === null || r.resets_at_ms === null) continue
+    const key = `${r.provider}\u0000${r.window}\u0000${r.resets_at_ms}`
+    let list = groups.get(key)
+    if (list === undefined) groups.set(key, (list = []))
+    list.push(r)
+  }
+  const out: Row[] = []
+  for (const [key, series] of groups) {
+    const sep = key.indexOf("\u0000")
+    const sep2 = key.indexOf("\u0000", sep + 1)
+    const provider = key.slice(0, sep)
+    const window = key.slice(sep + 1, sep2)
+    const resetsAt = Number(key.slice(sep2 + 1))
+    // The weekly landing aims at ~100%; the 5-hour window at the provider's cap (claude 80).
+    const threshold = window === "5-hour" ? fiveHourCapFor(provider) : 99
+    const hit = series.find((r) => r.used_pct! >= threshold)
+    const last = series[series.length - 1]!
+    const minutesBeforeReset = hit === undefined ? null : (resetsAt - hit.read_at_ms) / MIN
+    const verdict =
+      hit === undefined
+        ? `not reached (last ${round(last.used_pct!)}%)`
+        : minutesBeforeReset! <= LANDING_TOLERANCE_MIN
+          ? "landed ±30m"
+          : `early by ${Math.round(minutesBeforeReset!)}m`
+    out.push({ provider, window, resetAt: iso(resetsAt), firstHitAt: iso(hit?.read_at_ms ?? null), minutesBeforeReset: minutesBeforeReset === null ? null : round(minutesBeforeReset), lastUsedPct: last.used_pct, verdict })
+  }
+  return out.sort((a, b) => String(a.provider).localeCompare(String(b.provider)) || String(b.resetAt).localeCompare(String(a.resetAt)))
+}
+
+/** An aligned table; `--json` gets the rows verbatim. */
+export function render(view: View, rows: Row[], json: boolean): string {
+  if (json) return JSON.stringify(rows, null, 2)
+  if (rows.length === 0) return `(${view}: no rows)`
+  const cols = Object.keys(rows[0]!)
+  const cell = (r: Row, c: string): string => {
+    const v = r[c]
+    return v === null || v === undefined ? "–" : String(v)
+  }
+  const widths = cols.map((c) => Math.max(c.length, ...rows.map((r) => cell(r, c).length)))
+  const line = (cells: string[]) => cells.map((s, i) => s.padEnd(widths[i]!)).join("  ").trimEnd()
+  return [line(cols), line(cols.map((c) => "-".repeat(widths[cols.indexOf(c)]!))), ...rows.map((r) => line(cols.map((c) => cell(r, c))))].join("\n")
+}
+
+/** The whole script as a function: argv in, output lines out, exit code returned. Testable. */
+export function run(argv: string[], out: (line: string) => void, now: () => number = Date.now): number {
+  const parsed = parseArgs(argv, now())
+  if (parsed.error !== undefined || parsed.args === undefined) {
+    out(`consumption-history: ${parsed.error ?? "bad arguments"}`)
+    out("usage: bun scripts/consumption-history.ts [--path <sqlite>] [--provider <id>] [--since <ISO|ms>] [--until <ISO|ms>] [--json] [--max-running-minutes <n>] [--busy|--intervals|--events|--calibration [--at <ms>]|--landing]")
+    return 1
+  }
+  const args = parsed.args
+  const db = openDb(args.path)
+  if (db === undefined) {
+    out("no history yet")
+    return 0
+  }
+  try {
+    const at = now()
+    let rows: Row[]
+    switch (args.view) {
+      case "busy": rows = busyView(db, args, at); break
+      case "intervals": rows = intervalsView(db, args); break
+      case "events": rows = eventsView(db, args); break
+      case "calibration": rows = calibrationView(db, args); break
+      case "landing": rows = landingView(db, args); break
+      default: rows = readingsView(db, args, at)
+    }
+    out(render(args.view, rows, args.json))
+    return 0
+  } catch (err) {
+    out(`consumption-history: query failed: ${err instanceof Error ? err.message : String(err)}`)
+    return 1
+  } finally {
+    db.close()
+  }
+}
+
+if (import.meta.main) {
+  process.exit(run(process.argv.slice(2), (line) => console.log(line)))
+}
