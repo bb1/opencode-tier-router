@@ -2,6 +2,8 @@
 
 Status: owner-directed build ("Keep 1. Write the design and start implementing.", 2026-12-21). Builds on the budget-pacing design (2026-12-16) and the tier-router design (2026-12-15); where it touches a standing owner rule from those docs, the change is called out.
 
+> **Amended 2026-12-21 (later that day):** the owner revised two points after the initial build — (1) the 5-hour stop is **80% for every provider, Claude included** (the "Claude ≤85%" goal/decision below is superseded — Claude is not special), with **openai exempted upward to 100%** ("we can also spend the 100% for OAI during the 5hr windows") because it is the free workhorse and carries architect calls; (2) **fable left the plan** (`out_of_credits` is a standing account state, not "fable is down"), so it is removed from model selection and architect runs on OAI first. Amended items are marked below; see the SDD ledger.
+
 ## Intent
 
 Cloud capacity is a single global cap that collapses to 1 whenever any provider is in `conserve`, so a tight forecast on one provider (openai's 5-hour window) throttles every cloud lane, including healthy ones. Claude then sits idle not from usage limits but from a **fable-only** credit exhaustion that the reactive layer escalated into a provider-wide `recovery unverified`. Net effect: the orchestrator under-dispatches, free capacity goes unused, and paid weekly budgets go unspent.
@@ -13,7 +15,7 @@ This redesign makes cloud capacity **per-provider, goal-driven, and dynamic**, i
 1. **Per-provider cloud slots.** Each cloud provider gets its own concurrent-dispatch bound computed from its live consumption — not one global cap.
 2. **Spend the budgets.** Drive each provider's weekly usage toward fully spent by reset; no paid weekly budget left on the table.
 3. **Keep Claude's reserve.** Claude weekly 80–100% stays architect-only; non-architect tiers cap at 80%.
-4. **Claude 5-hour headroom.** Keep Claude at least 15% below its 5-hour cap (target ≤85%).
+4. **Per-provider 5-hour caps.** OAI spends its full 5-hour window (cap **100%** — the free workhorse and the architect's model); Claude and every other provider keep the standing **80%** buffer. *(Amended 2026-12-21: supersedes the earlier "Claude ≤85%" — Claude is not special; it holds the 80% buffer like everyone else, and openai is the one exception, exempted upward.)*
 5. **Isolate fable.** Fable's credit exhaustion is a fable-only condition; it must not make opus/sonnet conservative.
 6. **Architect runs dry, not weak.** Architect refuses rather than falling back to local qwen4.
 7. **Protect shared local hosts.** Reserve headroom so an opencode dispatch wave cannot crowd out Hermes / manual clients.
@@ -23,7 +25,7 @@ This redesign makes cloud capacity **per-provider, goal-driven, and dynamic**, i
 
 - **Non-goal:** changing routing authority. `choose()` in policy.ts stays the only thing that picks a model. Slot bounds are advisory guidance to the orchestrator in v1 (enforcement is a listed follow-up).
 - **Non-goal:** any quality-critical tier falling back to local models.
-- **Anti-goal:** overloading a provider's 5-hour window (hence the Claude 15% buffer and burst release only near reset).
+- **Anti-goal:** overloading a provider's 5-hour window (hence the 80% buffer for Claude and others and burst release only near reset; openai is exempted and may spend its full window).
 - **Anti-goal:** permanently locking a provider out on a stale reading (hence fable's daily retry).
 - **Anti-goal:** static concurrency tables. The owner's "$200-tier burst of 15" was a snapshot, not a rule; the bound is calculated and capped, never hardcoded per tier.
 
@@ -44,7 +46,7 @@ Replace the single global `cloudConcurrency()` with a per-provider bound `slots(
 
 For each cloud provider, from the reading the board already holds:
 
-- **Binding goal.** The tighter of (a) its 5-hour cap and (b) its weekly target. Claude: 5-hour cap **85%**, weekly target 80% for non-architect entries (the reserve) / 100% architect. Others: 5-hour cap per the buffer rule, weekly target 100%.
+- **Binding goal.** The tighter of (a) its 5-hour cap and (b) its weekly target. 5-hour caps: **openai 100%** (it spends its full window), **everyone else — Claude included — 80%** (the standing buffer). Weekly target: Claude 80% for non-architect entries (the reserve) / 100% architect; every other provider 100%.
 - **Headroom.** `H(p) = binding_goal − effective_used%(p)`.
 - **Bound.** `slots(p) = clamp( ceil( H(p) / K ), 0, 15 )`, `K` = headroom-per-slot (tuning constant, see Left to the builder). **15 is a hard ceiling.**
 
@@ -56,7 +58,7 @@ More headroom → more slots; the bound falls as a provider approaches its cap. 
 
 - **Fully use weekly.** A provider whose weekly projects under its target gets its bound raised to spend the remainder before reset; one projected over is throttled to land at the target.
 - **Claude reserve (unchanged rule, now explicit in pacing):** Claude weekly 80–100% is architect-only; non-architect Claude entries cap at 80%.
-- **Claude 5-hour ≤85%:** *modifies the standing 80% 5-hour buffer (budget-pacing addendum #10) for Claude only.* The buffer's "last 15 minutes" release stays.
+- **Per-provider 5-hour caps:** *the standing 80% 5-hour buffer (budget-pacing addendum #10) now keys on the provider.* **openai is exempted upward (cap 100% — spends its full window); Claude and all others keep 80%.** The buffer's "last 15 minutes" release stays. *(Amended 2026-12-21: supersedes the earlier "Claude 5-hour ≤85%".)*
 
 ### 3. Final-burst ceiling release (`src/pacing.ts`, `src/policy.ts`)
 
@@ -75,7 +77,7 @@ Fable (`claude-fable-5-2[1m]`) is gated by a **separate usage-credit pool**, exp
 
 ### 5. Architect runs dry (config `~/.config/opencode/opencode.jsonc`)
 
-Remove the local qwen4 entries from architect's `fallback`. Architect's `models` stay `claude-fable / openai-astra#high / claude-opus#xhigh`; with `requireLocal: false` and no local fallback, architect **refuses** when none of its cloud entries is eligible, instead of answering architecture questions on a local model. A weak architecture call is worse than none.
+Remove the local qwen4 entries from architect's `fallback`. With `requireLocal: false` and no local fallback, architect **refuses** when none of its cloud entries is eligible, instead of answering architecture questions on a local model. A weak architecture call is worse than none. *(Amended 2026-12-21: fable left the plan — out of credits — so it is removed from selection; architect's `models` are now `openai-astra#high` (primary) / `claude-opus#xhigh`. OAI is kept for arch calls and may spend its full 5-hour window.)*
 
 ### 6. Corridor + Hermes headroom (config only — already handled, no new code)
 
@@ -103,9 +105,9 @@ Bundled skill, auto-registered by the plugin; **no plugin-code change**. Answers
 1. Per-provider dynamic slots, hard-capped at 15: yes.
 2. Fully use weekly limits: yes.
 3. Claude reserve (weekly 80–100% architect-only): yes.
-4. Claude 5-hour target 85% (15% under): yes — modifies the standing 80% buffer for Claude.
+4. ~~Claude 5-hour target 85% (15% under).~~ **Superseded 2026-12-21 (later):** the 5-hour stop is **80% for every provider, Claude included** (Claude is not special); **openai is the one exception, exempted upward to 100%** — "we can also spend the 100% for OAI during the 5hr windows" — it is the free workhorse and carries architect calls. Implemented as `fiveHourCapFor`: openai → 100, everyone else → 80.
 5. Burst release: 5-hour last 15 min (existing), weekly last 3 hrs (new): yes.
-6. Fable isolated, detected proactively, retried once a day: yes.
+6. Fable isolated, detected proactively, retried once a day: yes. *(Amended 2026-12-21 (later): fable left the owner's plan — `out_of_credits` is a standing account state, not a real-time "fable is down" signal — so it is removed from the model-selection config entirely. The isolation/credit-detection code stays in the router as harmless dead code (a safeguard if fable ever returns); it gates nothing in production.)*
 7. Architect runs dry (no qwen4 fallback): yes.
 8. Corridor stays at 1; the external-client (Hermes) headroom is the existing undercounting of "our" slots (`slots` below host capacity), not a new mechanism: yes.
 

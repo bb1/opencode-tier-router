@@ -130,10 +130,10 @@ test("runway: what comes next when no other entry is eligible: the plain fallbac
 
 test("runway: a tier on its fallback says why and when the blocking window resets", () => {
   const five = win("5-hour", 91, 0.21, H5)
-  const r = buildReport(snap({ openai: cloud([five, win("weekly", 9, 0.3, WEEK)]), basalt: p("local", "ok") }), options({ senior: { models: [{ model: "openai/sol#medium", ceiling: 90 }], fallback: "basalt/q#xhigh" } }))
+  const r = buildReport(snap({ "claude-agent": cloud([five, win("weekly", 9, 0.3, WEEK)]), basalt: p("local", "ok") }), options({ senior: { models: [{ model: "claude-agent/opus#high", ceiling: 90 }], fallback: "basalt/q#xhigh" } }))
   const t = tierOf(r, "senior")
   expect(t).toMatchObject({ status: "fallback", model: "basalt/q#xhigh", backAt: five.resetsAt })
-  expect(t.text).toBe(`on fallback basalt/q#xhigh now: openai 5h buffer 91% used until ${formatReset(five.resetsAt!, NOW)}; back at ${formatReset(five.resetsAt!, NOW)}`)
+  expect(t.text).toBe(`on fallback basalt/q#xhigh now: claude-agent 5h buffer 91% used until ${formatReset(five.resetsAt!, NOW)}; back at ${formatReset(five.resetsAt!, NOW)}`)
 })
 
 test("runway: a tier on local entries has no limit", () => {
@@ -241,11 +241,11 @@ test("the script: cloud off → only local lines and tiers, exit 0; a config wit
 
 test("TS: a tier on a cloud fallback shows `on fallback <model> now` with why, and the entry it falls back from", () => {
   const five = win("5-hour", 95, 0.5, H5)
-  const opts = options({ senior: { models: [{ model: "openai/sol#low", ceiling: 90 }], fallback: [{ model: "claude-agent/sonnet#medium", ceiling: 70 }, "basalt/q"] } })
-  const r = buildReport(snap({ openai: cloud([five]), "claude-agent": cloud([win("weekly", 30, 0.5, WEEK)]), basalt: p("local", "ok") }), opts)
+  const opts = options({ senior: { models: [{ model: "claude-agent/opus#high", ceiling: 90 }], fallback: [{ model: "openai/sol#medium", ceiling: 90 }, "basalt/q"] } })
+  const r = buildReport(snap({ "claude-agent": cloud([five]), openai: cloud([win("weekly", 30, 0.5, WEEK)]), basalt: p("local", "ok") }), opts)
   const t = tierOf(r, "senior")
-  expect(t).toMatchObject({ status: "fallback", model: "claude-agent/sonnet#medium", backAt: five.resetsAt })
-  expect(t.text).toBe(`on fallback claude-agent/sonnet#medium now: openai 5h buffer 95% used until ${formatReset(five.resetsAt!, NOW)}; back at ${formatReset(five.resetsAt!, NOW)}`)
+  expect(t).toMatchObject({ status: "fallback", model: "openai/sol#medium", backAt: five.resetsAt })
+  expect(t.text).toBe(`on fallback openai/sol#medium now: claude-agent 5h buffer 95% used until ${formatReset(five.resetsAt!, NOW)}; back at ${formatReset(five.resetsAt!, NOW)}`)
 })
 
 test("TS: unknown usage makes a cloud fallback entry with a ceiling unusable, and the report says so", () => {
@@ -271,8 +271,8 @@ test("windows carry the pacing target and mode", () => {
 test("runway: a tier blocked only by the 5-hour buffer comes back at the buffer release", () => {
   const five = win("5-hour", 84, 0.9, H5) // resets in 30 minutes
   const r = buildReport(
-    snap({ openai: cloud([five]), basalt: p("local", "ok") }),
-    options({ senior: { models: [{ model: "openai/sol#medium", ceiling: 100 }], fallback: "basalt/q#xhigh" } }),
+    snap({ "claude-agent": cloud([five]), basalt: p("local", "ok") }),
+    options({ senior: { models: [{ model: "claude-agent/opus#high", ceiling: 100 }], fallback: "basalt/q#xhigh" } }),
   )
   const t = tierOf(r, "senior")
   expect(t.status).toBe("fallback")

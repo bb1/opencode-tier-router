@@ -36,9 +36,9 @@ Local
   basalt               3/3 used   host · full
   corridor-inference   0/1 used   quiet hours 22:50-01:00 · not free
 Cloud
-  claude-agent         62% used · 0 running · resets Tue 03:00 · normal
-  openai               80% used · 0 running · resets 03:23 · conserve
-Room now: no free local slots; claude has room, openai is conserved.
+  claude-agent         82% used · 0 running · resets Tue 03:00 · conserve
+  openai               80% used · 0 running · resets 03:23 · normal
+Room now: no free local slots; openai has room, claude is conserved.
 ```
 
 ## Rules
