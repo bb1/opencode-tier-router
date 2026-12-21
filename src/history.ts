@@ -8,7 +8,7 @@
  * the pure `calibrate` (src/burn.ts) after a flush — at most every RECALIBRATE_MS — and cached;
  * `calibration()` returns the cache synchronously. Session ids never reach burn.ts (revision 3).
  */
-import { chmodSync, mkdirSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs"
 import { dirname } from "node:path"
 import { Database } from "bun:sqlite"
 import { BURN, calibrate, type BusyRow, type Calibration, type ReadingRow } from "./burn.ts"
@@ -29,6 +29,13 @@ export type History = HistoryHooks & { flushSync(): void; close(): void }
 /** OpenCode session ids (revision 3): allowed in `busy.session_id` only; a non-match stores NULL. */
 export const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9]{1,64}$/
 export const PLAN_KEY_PATTERN = /^[a-z0-9_.-]{1,40}$/
+
+/** Window names allowed in `readings.window`: the canonical kinds a source may emit ("session" is
+ *  a real claude limits[] kind) plus the scoped "<scope-key> cap" names the claude source derives.
+ *  Everything else is response-provided free text and never persists (DB-layer review, 2026-12-21).
+ *  A new canonical kind is a one-line addition here — nothing else keys on the name. */
+const CANONICAL_WINDOWS = new Set(["weekly", "5-hour", "session", "overall"])
+const SCOPED_WINDOW_PATTERN = /^[a-z0-9][a-z0-9_.-]{0,38} cap$/
 
 const RETENTION_DAYS = 90
 const DAY = 86_400_000
@@ -60,6 +67,9 @@ CREATE TABLE IF NOT EXISTS calibrations(ts_ms INTEGER NOT NULL, provider TEXT NO
 `
 
 const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+/** bun:sqlite reports a held lock as code SQLITE_BUSY with the message "database is locked". */
+const isBusyErr = (err: unknown): boolean =>
+  /SQLITE_BUSY|database is locked/i.test(`${errText(err)} ${(err as { code?: string }).code ?? ""}`)
 
 export function createHistory(deps: {
   path: string
@@ -82,6 +92,7 @@ export function createHistory(deps: {
   let closed = false
   let scheduled = false
   let retryScheduled = false
+  let openRetryScheduled = false
   let cache: Calibration | undefined
   let lastRecompute: number | undefined
 
@@ -101,39 +112,68 @@ export function createHistory(deps: {
     if (pruned > 0) log(`${LOG} consumption history: pruned ${pruned} rows older than ${RETENTION_DAYS} days`)
   }
 
-  const open = (): boolean => {
-    if (db !== null) return true
-    if (openFailed) return false
+  /**
+   * Open (or reuse) the database. "retry" means a transient lock another writer holds: the queue
+   * stays intact and a deferred retry is scheduled — a busy startup must NOT disable the recorder
+   * for the generation (DB-layer review, 2026-12-21). "failed" means permanent (schema newer than
+   * this build, unwritable path): the generation goes no-op and the seeds stay in charge.
+   */
+  const open = (): "opened" | "retry" | "failed" => {
+    if (db !== null) return "opened"
+    if (openFailed) return "failed"
+    let d: Database | null = null
     try {
-      mkdirSync(dirname(path), { recursive: true })
-      const d = new Database(path)
+      const dir = dirname(path)
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      try { chmodSync(dir, 0o700) } catch { /* best effort: a pre-existing dir may resist */ }
+      // Create the file 0600 BEFORE SQLite opens it, so the restrictive mode never depends on the
+      // process umask (DB-layer review, 2026-12-21); the -wal/-shm siblings inherit it.
+      if (!existsSync(path)) {
+        try { closeSync(openSync(path, "wx", 0o600)) } catch { /* a racing peer won: SQLite opens theirs */ }
+      }
+      d = new Database(path)
+      d.exec(`PRAGMA busy_timeout=${LOCK_TIMEOUT_MS}`) // first: every statement below may block
       d.exec("PRAGMA journal_mode=WAL")
-      d.exec(`PRAGMA busy_timeout=${LOCK_TIMEOUT_MS}`)
       const hasMeta = d.query("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get() != null
       const meta = hasMeta ? (d.query("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | null) : null
       if (hasMeta) {
         const v = meta === null || meta === undefined ? NaN : Number(meta.value)
         if (Number.isFinite(v) && v > 1) {
           d.close()
+          d = null
           throw new Error(`schema_version ${meta?.value} is newer than this build`)
         }
       }
       d.exec(SCHEMA)
       d.query("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '1')").run()
       db = d
+      d = null
       try { chmodSync(path, 0o600) } catch { /* best effort */ }
       for (const suffix of ["-wal", "-shm"]) {
         try { chmodSync(path + suffix, 0o600) } catch { /* may not exist yet */ }
       }
-      prune(d)
-      return true
+      try {
+        prune(db) // best effort: a pruning failure must not disable recording
+      } catch (err) {
+        log(`${LOG} consumption history: retention pruning failed: ${errText(err)}`)
+      }
+      return "opened"
     } catch (err) {
+      try { d?.close() } catch { /* closing a half-opened handle is best effort */ }
+      if (isBusyErr(err)) {
+        if (!openRetryScheduled) {
+          openRetryScheduled = true
+          const t = setTimeout(() => { openRetryScheduled = false; flush() }, BUSY_RETRY_MS)
+          ;(t as unknown as { unref?: () => void }).unref?.()
+        }
+        return "retry"
+      }
       openFailed = true // a no-op recorder for this generation: the seeds stay in charge
       if (!openLogged) {
         openLogged = true
         log(`${LOG} consumption history disabled: could not open ${path}: ${errText(err)}`)
       }
-      return false
+      return "failed"
     }
   }
 
@@ -166,9 +206,7 @@ export function createHistory(deps: {
       db.exec("COMMIT")
     } catch (err) {
       try { db.exec("ROLLBACK") } catch { /* a failed BEGIN needs no rollback */ }
-      // bun:sqlite reports the busy state as code SQLITE_BUSY with the message "database is locked".
-      const text = `${errText(err)} ${(err as { code?: string }).code ?? ""}`
-      if (/SQLITE_BUSY|database is locked/i.test(text)) {
+      if (isBusyErr(err)) {
         queue.unshift(...items)
         if (!retryScheduled) {
           retryScheduled = true
@@ -211,7 +249,7 @@ export function createHistory(deps: {
         if (last !== undefined && est.source === last.source
           && (Math.abs(est.pctPerSubagentH - last.pct) / Math.max(Math.abs(last.pct), 0.0001)) * 100 <= CALIBRATION_LOG_DELTA_PCT) continue
         db.query("INSERT INTO calibrations(ts_ms, provider, window, pct_per_subagent_h, basis_h, background_pct_h, source) VALUES(?,?,?,?,?,?,?)")
-          .run(now(), provider, kind, est.pctPerSubagentH, est.basisH, est.backgroundPctH, est.source)
+          .run(now(), provider, kind === "fiveHour" ? "5-hour" : kind, est.pctPerSubagentH, est.basisH, est.backgroundPctH, est.source) // the persisted name is canonical
         lastLogged.set(key, { pct: est.pctPerSubagentH, source: est.source })
       }
     }
@@ -242,28 +280,40 @@ export function createHistory(deps: {
     if (closed) return
     try {
       if (!cloudOn()) {
-        // The one write allowed after the flip (spec §1.7): the cloud_off close-out. Items queued
-        // before the flip stay queued; if cloud returns, the next flush writes them. An interval
-        // whose open was never written closes as a no-op UPDATE — its row arrives later, open, and
-        // calibrate caps it at start + maxRunningMs (a bounded, decaying over-count).
-        const closes: Queued[] = []
-        for (let i = queue.length - 1; i >= 0; i--) {
-          const q = queue[i]!
-          if (q.kind === "busyClose" && q.reason === "cloud_off") {
-            closes.unshift(q)
-            queue.splice(i, 1)
-          }
+        // The one write allowed after the flip (spec §1.7): the cloud_off close-out. Each close is
+        // paired with its queued open so the row exists to be closed — an open replayed AFTER its
+        // close would resurrect as phantom busy time (DB-layer review, 2026-12-21). Everything else
+        // queued before the flip stays queued; if cloud returns, the next flush writes it.
+        const closingIds = new Set<string>()
+        for (const q of queue) if (q.kind === "busyClose" && q.reason === "cloud_off") closingIds.add(q.id)
+        if (closingIds.size === 0) return
+        const batch: Queued[] = []
+        const rest: Queued[] = []
+        for (const q of queue) {
+          if ((q.kind === "busyOpen" && closingIds.has(q.id)) || (q.kind === "busyClose" && q.reason === "cloud_off")) batch.push(q)
+          else rest.push(q)
         }
-        if (closes.length === 0) return
-        if (db === null) return // never opened while cloud was on: there is nothing to close
-        writeAll(closes)
+        if (db === null && !batch.some((q) => q.kind === "busyOpen")) return // nothing to close, nothing to pair: the queue waits for cloud to return
+        if (db === null) {
+          const opened = open() // the close-out exception may open the DB to persist its rows
+          if (opened === "failed") {
+            queue.length = 0 // the no-op recorder: nothing can ever be written this generation
+            return
+          }
+          if (opened === "retry") return // the queue stays intact; the deferred retry re-runs this branch
+        }
+        queue.length = 0
+        queue.push(...rest)
+        writeAll(batch)
         return
       }
       if (queue.length === 0) return
-      if (!open()) {
+      const opened = open()
+      if (opened === "failed") {
         queue.length = 0 // the no-op recorder: nothing can ever be written this generation
         return
       }
+      if (opened === "retry") return // transient lock: the queue stays intact for the deferred retry
       const items = queue.splice(0)
       writeAll(items)
       maybeRecompute()
@@ -307,7 +357,11 @@ export function createHistory(deps: {
     const state = st.state
     const candidates: Array<{ window: string; usedPct: number; resetsAtMs: number | null }> = []
     for (const w of st.windows ?? []) {
-      if (Number.isFinite(w.usedPct)) candidates.push({ window: w.name, usedPct: w.usedPct, resetsAtMs: w.resetsAt ?? null })
+      if (!Number.isFinite(w.usedPct)) continue
+      // Window names are response-provided: only the allowlisted kinds and scoped "<key> cap"
+      // names persist — arbitrary response text (URLs, ids) never reaches the table.
+      if (!CANONICAL_WINDOWS.has(w.name) && !SCOPED_WINDOW_PATTERN.test(w.name)) continue
+      candidates.push({ window: w.name, usedPct: w.usedPct, resetsAtMs: w.resetsAt ?? null })
     }
     if (st.usedPct !== undefined && Number.isFinite(st.usedPct)) candidates.push({ window: "overall", usedPct: st.usedPct, resetsAtMs: st.resetsAt ?? null })
     for (const c of candidates) {
@@ -350,6 +404,7 @@ export function createHistory(deps: {
   const close = (): void => {
     if (closed) return
     flushSync() // drain what is queued (the cloud gate applies), then go inert
+    if (queue.length > 0) log(`${LOG} consumption history closed with ${queue.length} queued observation(s) undelivered; discarded (best-effort telemetry)`)
     closed = true
     try { db?.close() } catch { /* closing a broken handle is best effort */ }
     db = null

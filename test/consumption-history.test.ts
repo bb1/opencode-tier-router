@@ -249,3 +249,46 @@ test("an unknown or incomplete argument is an error", () => {
   expect(cli(["--busy", "--intervals"]).code).toBe(1)
   expect(cli(["--at", "soon"]).code).toBe(1)
 })
+
+test("--calibration includes intervals that straddle --at: they were open at the replay time", () => {
+  const f = fixture()
+  const AT = T0
+  // Steady weekly burn: one reading per hour up to the replay point, four closed 1h subagent
+  // intervals, plus a fifth interval that starts BEFORE the replay point and closes AFTER it. At
+  // --at that fifth interval is open (mid-flight), so calibrate's crash cap — not the reader —
+  // must bound it. The old predicate dropped it entirely.
+  const readingsIn: ReadingRow[] = []
+  for (let i = 0; i <= 8; i++) {
+    const at = AT - (8 - i) * HOUR
+    f.insertReading({ at, provider: "openai", window: "weekly", usedPct: (i + 1) * 2, resetsAtMs: AT + 3 * 24 * HOUR, planKey: "plus" })
+    readingsIn.push({ readAtMs: at, provider: "openai", window: "weekly", usedPct: (i + 1) * 2, resetsAtMs: AT + 3 * 24 * HOUR, state: "ok", planKey: "plus" })
+  }
+  const baseBusy: BusyRow[] = []
+  for (let i = 0; i < 4; i++) {
+    const startMs = AT - (5 - i) * HOUR
+    const endMs = AT - (4 - i) * HOUR
+    f.insertBusy({ id: `s${i}`, provider: "openai", role: "subagent", startMs, endMs, endReason: "idle" })
+    baseBusy.push({ provider: "openai", role: "subagent", startMs, endMs })
+  }
+  f.insertBusy({ id: "straddle", provider: "openai", role: "subagent", startMs: AT - 0.5 * HOUR, endMs: AT + HOUR, endReason: "idle" })
+
+  const rows = jsonOf<Array<{ provider: string; window: string; pctPerSubagentH: number; basisH: number; source: string }>>(
+    cli(["--path", f.path, "--json", "--calibration", "--at", String(AT)]).text,
+  )
+  const weekly = rows.find((r) => r.provider === "openai" && r.window === "weekly")!
+  expect(weekly.source).toBe("measured")
+
+  // Independent replay: with the straddling interval mapped as open-at---at (calibrate caps it),
+  // and with it dropped entirely (the old reader behaviour), the script must match the former and
+  // sit strictly above the latter.
+  const opts = {
+    now: AT,
+    maxRunningMs: 120 * MIN,
+    seeds: { weekly: DEFAULT_PCT_PER_SLOT_H, fiveHour: DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H },
+    overrides: { weekly: WEEKLY_PCT_PER_SLOT_H, fiveHour: FIVE_HOUR_PCT_PER_SLOT_H },
+  }
+  const withStraddle = calibrate({ readings: readingsIn, busy: [...baseBusy, { provider: "openai", role: "subagent", startMs: AT - 0.5 * HOUR }], ...opts })
+  const withoutStraddle = calibrate({ readings: readingsIn, busy: baseBusy, ...opts })
+  expect(weekly.basisH).toBeCloseTo(withStraddle["openai"]!.weekly!.basisH, 2) // the CLI rounds to 3 decimals
+  expect(weekly.basisH).toBeGreaterThan(withoutStraddle["openai"]!.weekly!.basisH + 0.1)
+})

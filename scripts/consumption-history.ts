@@ -234,8 +234,11 @@ export function calibrationAt(
     .query(`SELECT read_at_ms, provider, window, used_pct, resets_at_ms, state, plan_key FROM readings ${rClauses.length ? "WHERE " + rClauses.join(" AND ") : ""} ORDER BY read_at_ms`)
     .all(...rParams) as ReadingRec[]
   const bw = where("start_ms", opts)
-  const bClauses = [...(bw.sql === "" ? [] : [bw.sql.replace("WHERE ", "")]), "start_ms <= ?", "(end_ms IS NULL OR end_ms <= ?)"]
-  const bParams = [...bw.params, opts.at, opts.at]
+  // An interval that started before --at belongs to the replay even when it closed AFTER: it was
+  // open at --at, so its end maps to "open" and calibrate's crash cap bounds it — dropping it
+  // entirely would lose the busy hours it covers (DB-layer review, 2026-12-21).
+  const bClauses = [...(bw.sql === "" ? [] : [bw.sql.replace("WHERE ", "")]), "start_ms <= ?"]
+  const bParams = [...bw.params, opts.at]
   const busy = db
     .query(`SELECT provider, role, start_ms, end_ms FROM busy ${bClauses.length ? "WHERE " + bClauses.join(" AND ") : ""} ORDER BY start_ms`)
     .all(...bParams) as Array<{ provider: string; role: string; start_ms: number; end_ms: number | null }>
@@ -251,7 +254,7 @@ export function calibrationAt(
         ...(r.plan_key === null ? {} : { planKey: r.plan_key }),
       }),
     ),
-    busy: busy.map((r): BusyRow => ({ provider: r.provider, role: r.role as BusyRow["role"], startMs: r.start_ms, ...(r.end_ms === null ? {} : { endMs: r.end_ms }) })),
+    busy: busy.map((r): BusyRow => ({ provider: r.provider, role: r.role as BusyRow["role"], startMs: r.start_ms, ...(r.end_ms === null || r.end_ms > opts.at ? {} : { endMs: r.end_ms }) })),
     now: opts.at,
     maxRunningMs: opts.maxRunningMs,
     seeds: { weekly: DEFAULT_PCT_PER_SLOT_H, fiveHour: DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H },
@@ -297,9 +300,11 @@ export function landingView(db: Database, args: Args): Row[] {
     const verdict =
       hit === undefined
         ? `not reached (last ${round(last.used_pct!)}%)`
-        : minutesBeforeReset! <= LANDING_TOLERANCE_MIN
-          ? "landed ±30m"
-          : `early by ${Math.round(minutesBeforeReset!)}m`
+        : Math.abs(minutesBeforeReset!) <= LANDING_TOLERANCE_MIN
+          ? "landed ±30m" // a hit far AFTER the reset is a stale reset stamp, not a landing
+          : minutesBeforeReset! > 0
+            ? `early by ${Math.round(minutesBeforeReset!)}m`
+            : `late by ${Math.round(-minutesBeforeReset!)}m`
     out.push({ provider, window, resetAt: iso(resetsAt), firstHitAt: iso(hit?.read_at_ms ?? null), minutesBeforeReset: minutesBeforeReset === null ? null : round(minutesBeforeReset), lastUsedPct: last.used_pct, verdict })
   }
   return out.sort((a, b) => String(a.provider).localeCompare(String(b.provider)) || String(b.resetAt).localeCompare(String(a.resetAt)))

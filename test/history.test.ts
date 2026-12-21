@@ -386,3 +386,118 @@ test("busy rows carry the instance id and the provider role; non-cloud intervals
   expect(rows[0]!.provider).toBe("openai")
   h.close()
 })
+// ---- post-deploy hardening (fix/history-hardening: DB-layer review findings) ----
+
+const tableCount = (p: string, table: string): number => {
+  try {
+    return countOf(p, table)
+  } catch {
+    return 0 // no such table yet
+  }
+}
+
+test("a transient lock during open is retried by the next flush, not a permanent no-op", () => {
+  const p = tmpPath()
+  const logs: string[] = []
+  const h = mk(p, { logs })
+  // A peer writer holds the database: BEGIN IMMEDIATE on a fresh file keeps a RESERVED lock, so
+  // the recorder's WAL conversion and schema writes hit SQLITE_BUSY mid-initialization.
+  const blocker = new Database(p)
+  blocker.exec("BEGIN IMMEDIATE")
+  try {
+    h.onReading("openai", cloudState({ usedPct: 10, windows: [weeklyWin(10)] }), nowMs)
+    h.flushSync()
+    expect(tableCount(p, "readings")).toBe(0) // nothing written while locked
+    blocker.exec("ROLLBACK")
+    h.flushSync() // the retry: the queue survived, so the open succeeds now
+    expect(tableCount(p, "readings")).toBe(2) // the weekly window AND the overall reading
+  } finally {
+    try { blocker.exec("ROLLBACK") } catch { /* already rolled back in the try block */ }
+    blocker.close()
+    h.close()
+  }
+  expect(logs.some((l) => l.includes("consumption history disabled"))).toBe(false)
+})
+
+test("readings with window names that fail the allowlist pattern are not persisted", () => {
+  const p = tmpPath()
+  const h = mk(p)
+  const st = cloudState({
+    usedPct: 40,
+    windows: [
+      { name: "https://evil.example/track?id=1", usedPct: 10 }, // a URL in a response-provided scope
+      { name: "ses_abcdefgh12345", usedPct: 20 }, // a session-id-shaped scope
+      { name: "fable cap", usedPct: 6 }, // the legitimate scoped name
+      { name: "weekly", usedPct: 40 },
+    ],
+  })
+  h.onReading("claude-agent", st, nowMs)
+  h.flushSync()
+  const windows = rowsOf(p, "readings").map((r) => String(r.window))
+  expect(windows).toContain("fable cap")
+  expect(windows).toContain("weekly")
+  expect(windows).toContain("overall")
+  expect(windows.some((w) => w.includes("evil"))).toBe(false)
+  expect(windows.some((w) => w.startsWith("ses_"))).toBe(false)
+  h.close()
+})
+
+test("the database directory and file are private from creation, not tightened after the fact", () => {
+  const d = mkdtempSync(join(tmpdir(), "tier-router-history-"))
+  dirs.push(d)
+  const p = join(d, "fresh", "h.sqlite") // "fresh" must be created by the recorder itself
+  const h = mk(p)
+  h.onReading("openai", cloudState({ usedPct: 10, windows: [weeklyWin(10)] }), nowMs)
+  h.flushSync()
+  expect(statSync(join(d, "fresh")).mode & 0o777).toBe(0o700)
+  expect(statSync(p).mode & 0o777).toBe(0o600)
+  h.close()
+})
+
+test("a cloud_off close-out writes its matching queued open, so no phantom interval survives", () => {
+  const p = tmpPath()
+  let cloud = true
+  const h = createHistory({ path: p, cloudOn: () => cloud, now: clock, instanceId: "i", maxRunningMs: 2 * HOUR, seeds: { weekly: 3, fiveHour: 8 }, log: () => {} })
+  h.onBusy({ kind: "open", id: "iv1", sessionID: "ses_pair1", providerID: "openai", role: "subagent", atMs: nowMs })
+  cloud = false // flipped before any flush wrote the open
+  h.onBusy({ kind: "close", id: "iv1", atMs: nowMs + 1000, reason: "cloud_off" })
+  h.flushSync()
+  let rows = rowsOf(p, "busy")
+  expect(rows).toHaveLength(1)
+  expect(rows[0]!.end_reason).toBe("cloud_off")
+  cloud = true
+  h.flushSync() // the queued open must NOT resurrect as a phantom
+  rows = rowsOf(p, "busy")
+  expect(rows).toHaveLength(1)
+  h.close()
+})
+
+test("close() reports the observations its final flush could not write", () => {
+  const p = tmpPath()
+  const logs: string[] = []
+  const h = mk(p, { logs })
+  const blocker = new Database(p)
+  blocker.exec("BEGIN IMMEDIATE")
+  try {
+    h.onReading("openai", cloudState({ usedPct: 10, windows: [weeklyWin(10)] }), nowMs)
+    h.close() // the final flush hits the lock: the queue cannot drain
+    expect(logs.some((l) => l.includes("discarded") && l.includes("2"))).toBe(true) // weekly + overall
+  } finally {
+    blocker.exec("ROLLBACK")
+    blocker.close()
+  }
+})
+
+test("the calibrations log stores the canonical window name (5-hour, not fiveHour)", () => {
+  const p = tmpPath()
+  const h = mk(p)
+  const st = cloudState({ usedPct: 50, windows: [{ name: "5-hour", usedPct: 50, resetsAt: nowMs + 2 * HOUR }] })
+  h.onReading("openai", st, nowMs)
+  h.onBusy({ kind: "open", id: "iv1", sessionID: "ses_c1", providerID: "openai", role: "subagent", atMs: nowMs - HOUR })
+  h.onBusy({ kind: "close", id: "iv1", atMs: nowMs, reason: "idle" })
+  h.flushSync() // the flush recomputes and logs the calibration
+  const windows = rowsOf(p, "calibrations").map((r) => String(r.window))
+  expect(windows).toContain("5-hour")
+  expect(windows).not.toContain("fiveHour")
+  h.close()
+})
