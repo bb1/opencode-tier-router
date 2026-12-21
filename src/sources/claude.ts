@@ -1,6 +1,7 @@
 import type { LimitSource, SourceReading } from "../board.ts"
 import type { UsageWindow } from "../types.ts"
 import { bounded, discard, errorName, TIMEOUT } from "./bounded.ts"
+import { PLAN_KEY_PATTERN } from "../history.ts"
 
 type Fetch = typeof fetch
 
@@ -14,7 +15,7 @@ const LENGTH_MS: Record<string, number> = { "5-hour": 5 * HOUR_MS, weekly: 7 * 2
 const NAME: Record<string, string> = { five_hour: "5-hour", seven_day: "weekly" }
 
 type Window = { pct: number; resetsAt?: number }
-type Credentials = { accessToken: string; expiresAt?: number }
+type Credentials = { accessToken: string; expiresAt?: number; planKey?: string }
 
 const unknown = (detail: string): SourceReading => ({ state: "unknown", detail })
 
@@ -65,7 +66,7 @@ function parse(body: unknown): SourceReading {
   for (const name of ["five_hour", "seven_day"] as const) {
     const w = body[name]
     if (w === null || w === undefined) continue
-    const read = isRecord(w) ? readWindow(w.utilization, w.resets_at) : undefined
+    const read = isRecord(w) ? readWindow(pickPrecise(w, "utilization", "utilization_precise"), w.resets_at) : undefined
     if (read === undefined) return unknown(`claude usage: unreadable ${name}`)
     windows.push(read)
     addNamed(NAME[name]!, read)
@@ -83,7 +84,7 @@ function parse(body: unknown): SourceReading {
       addNamed(`${k} cap`, readWindow(item.percent, item.resets_at)!, k)
       continue
     }
-    const read = readWindow(item.percent, item.resets_at)
+    const read = readWindow(pickPrecise(item, "percent", "percent_precise"), item.resets_at)
     if (read === undefined) return unknown("claude usage: unreadable limits")
     windows.push(read)
     if (typeof item.kind === "string" && item.kind !== "") addNamed(item.kind.replace(/_all$/, ""), read)
@@ -141,7 +142,9 @@ export function claudeSource(deps: { fetch: Fetch; credentialsPath: string; read
       } catch {
         return unknown("claude usage: response is not JSON")
       }
-      return parseClaudeUsage(body)
+      const reading = parseClaudeUsage(body)
+      if (creds.planKey !== undefined) reading.planKey = creds.planKey
+      return reading
     },
   }
 }
@@ -151,19 +154,30 @@ export async function claudeHasLogin(readFile: (p: string) => Promise<string>, c
   return (await readCredentials(readFile, credentialsPath)) !== undefined
 }
 
-/** The token and its expiry, or undefined when the file is missing or malformed. Never throws. */
+/** The token, its expiry and the plan identity, or undefined when the file is missing or malformed. Never throws; the file is never logged. */
 async function readCredentials(readFile: (p: string) => Promise<string>, path: string): Promise<Credentials | undefined> {
   try {
     const oauth: unknown = (JSON.parse(await readFile(path)) as { claudeAiOauth?: unknown })?.claudeAiOauth
     if (!isRecord(oauth)) return undefined
     const { accessToken, expiresAt } = oauth
     if (typeof accessToken !== "string" || accessToken === "") return undefined
-    if (expiresAt === undefined || expiresAt === null) return { accessToken }
+    const planKey = planKeyOf(oauth)
+    const key = planKey === undefined ? {} : { planKey }
+    if (expiresAt === undefined || expiresAt === null) return { accessToken, ...key }
     if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return undefined
-    return { accessToken, expiresAt }
+    return { accessToken, expiresAt, ...key }
   } catch {
     return undefined
   }
+}
+
+/** The plan identity when the credentials file carries one: subscriptionType, else rateLimitTier; pattern-checked, else absent. */
+function planKeyOf(oauth: Record<string, unknown>): string | undefined {
+  for (const field of ["subscriptionType", "rateLimitTier"]) {
+    const v = oauth[field]
+    if (typeof v === "string" && v !== "" && PLAN_KEY_PATTERN.test(v)) return v
+  }
+  return undefined
 }
 
 function readWindow(pct: unknown, resetsAt: unknown): Window | undefined {
@@ -174,6 +188,12 @@ function readWindow(pct: unknown, resetsAt: unknown): Window | undefined {
     if (Number.isFinite(t)) w.resetsAt = t
   }
   return w
+}
+
+/** Prefer the precise percentage field when it holds a usable number; else the integer field (spec §1.8). */
+const pickPrecise = (o: Record<string, unknown>, base: string, precise: string): unknown => {
+  const p = o[precise]
+  return isPct(p) ? p : o[base]
 }
 
 const isPct = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0

@@ -2,6 +2,7 @@ import type { LimitSource, SourceReading } from "../board.ts"
 import type { UsageWindow } from "../types.ts"
 import { bounded, discard, errorName, TIMEOUT } from "./bounded.ts"
 import type { CodexToken } from "./codex-auth.ts"
+import { PLAN_KEY_PATTERN } from "../history.ts"
 
 type Fetch = typeof fetch
 
@@ -33,7 +34,10 @@ const unknown = (detail: string): SourceReading => ({ state: "unknown", detail }
  */
 export function parseWhamUsage(body: unknown): SourceReading {
   try {
-    return parse(body)
+    const reading = parse(body)
+    // The plan identity (calibration decays evidence when it changes): pattern-checked, else absent.
+    if (isRecord(body) && typeof body.plan_type === "string" && PLAN_KEY_PATTERN.test(body.plan_type)) reading.planKey = body.plan_type
+    return reading
   } catch {
     return unknown("openai usage: unreadable response")
   }

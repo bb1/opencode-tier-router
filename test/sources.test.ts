@@ -48,7 +48,7 @@ function expectNoSecret(value: unknown) {
 
 test("claude fixture", () => {
   const r = parseClaudeUsage(fixture("claude-usage.json"))
-  expect(r.state).toBe("ok"); expect(r.usedPct).toBe(9); expect(r.scoped).toEqual({ fable: 6 })
+  expect(r.state).toBe("ok"); expect(r.usedPct).toBe(8.9); expect(r.scoped).toEqual({ fable: 6 }) // 8.9: the fixture's seven_day carries utilization_precise — precise wins (task 4)
   expect(r.resetsAt).toBe(Date.parse("2026-12-22T02:00:00.020679+00:00"))
 })
 
@@ -150,7 +150,7 @@ test("claude source sends exactly the three pinned headers to the usage URL", as
   expect(src.ttlMs).toBe(180_000)
 
   const r = await src.read(NOW)
-  expect(r).toMatchObject({ state: "ok", usedPct: 9, scoped: { fable: 6 } })
+  expect(r).toMatchObject({ state: "ok", usedPct: 8.9, scoped: { fable: 6 } }) // 8.9: precise wins (task 4)
   expect(f.calls).toHaveLength(1)
   expect(f.calls[0]!.url).toBe("https://claude.ai/api/oauth/usage")
   expect(f.calls[0]!.init?.method ?? "GET").toBe("GET")
@@ -399,10 +399,10 @@ const WEEK = 7 * 24 * H
 test("D1: claude fixture windows: weekly (7-day, length known) and the fable cap with its scope; no duplicate weekly_all", () => {
   const r = parseClaudeUsage(fixture("claude-usage.json"))
   expect(r.windows).toEqual([
-    { name: "weekly", usedPct: 9, resetsAt: Date.parse("2026-12-22T02:00:00.020679+00:00"), lengthMs: WEEK },
-    { name: "fable cap", usedPct: 6, resetsAt: Date.parse("2026-12-22T02:00:00.020857+00:00"), lengthMs: WEEK, scope: "fable" },
+    { name: "weekly", usedPct: 8.9, resetsAt: Date.parse("2026-12-22T02:00:00.020679+00:00"), lengthMs: WEEK }, // precise wins (task 4)
+    { name: "fable cap", usedPct: 6, resetsAt: Date.parse("2026-12-22T02:00:00.020857+00:00"), lengthMs: WEEK, scope: "fable" }, // scoped caps stay on the integer field
   ])
-  expect(r).toMatchObject({ state: "ok", usedPct: 9, scoped: { fable: 6 } }) // the existing fields are unchanged
+  expect(r).toMatchObject({ state: "ok", usedPct: 8.9, scoped: { fable: 6 } }) // the existing fields are unchanged
 })
 
 test("D1: claude 5-hour window first when present; another limits[] kind is its own window without a known length", () => {
@@ -427,4 +427,39 @@ test("D1: openrouter fixture: no windows; the key's credit limit and remaining c
   const unlimited = parseOpenRouterKey({ data: { limit: null, limit_remaining: null, usage: 12.5, usage_daily: 1.25 } })
   expect(unlimited.creditLimitUSD).toBeUndefined()
   expect(unlimited.creditRemainingUSD).toBeUndefined()
+})
+
+// ---- task 4: precise percentages and the claude plan key ----
+
+test("claude prefers the precise percentage when present and falls back to the integer field", () => {
+  const r = parseClaudeUsage({
+    five_hour: { utilization: 33, utilization_precise: 32.5, resets_at: "2026-12-15T14:00:00Z" },
+    seven_day: { utilization: 62, resets_at: "2026-12-22T02:00:00Z" }, // no precise field: the integer is used
+    limits: [
+      { kind: "monthly_all", percent: 55, percent_precise: Number.NaN, resets_at: "2027-01-01T00:00:00Z" }, // a non-finite precise falls back too
+      { kind: "weekly_scoped", percent: 9, percent_precise: 8.5, scope_key: "fable", resets_at: "2026-12-22T02:00:00Z" }, // scoped caps stay integer
+    ],
+  })
+  expect(r.windows).toEqual([
+    { name: "5-hour", usedPct: 32.5, resetsAt: Date.parse("2026-12-15T14:00:00Z"), lengthMs: 5 * H },
+    { name: "weekly", usedPct: 62, resetsAt: Date.parse("2026-12-22T02:00:00Z"), lengthMs: WEEK },
+    { name: "monthly", usedPct: 55, resetsAt: Date.parse("2027-01-01T00:00:00Z") },
+    { name: "fable cap", usedPct: 9, resetsAt: Date.parse("2026-12-22T02:00:00Z"), lengthMs: WEEK, scope: "fable" },
+  ])
+  expect(r.scoped).toEqual({ fable: 9 })
+})
+
+test("claude reads the plan key from the credentials file: subscriptionType, else rateLimitTier", async () => {
+  const srcWith = async (oauth: Record<string, unknown>) => {
+    const file = JSON.stringify({ claudeAiOauth: { accessToken: TOKEN, expiresAt: NOW + 3_600_000, ...oauth } })
+    // A fresh Response per call: a Response body is single-use.
+    const src = claudeSource({ fetch: fakeFetch(async () => json(fixture("claude-usage.json"))).fetch, credentialsPath: CREDS_PATH, readFile: readFileOf({ [CREDS_PATH]: file }) })
+    return src.read(NOW)
+  }
+  expect((await srcWith({ subscriptionType: "max", rateLimitTier: "tier_5" })).planKey).toBe("max") // subscriptionType first
+  expect((await srcWith({ rateLimitTier: "tier_5" })).planKey).toBe("tier_5") // fallback
+  expect((await srcWith({ subscriptionType: "BAD VALUE!" })).planKey).toBeUndefined() // pattern-checked, else absent
+  expect((await srcWith({})).planKey).toBeUndefined() // the field is optional: no plan key, everything else unchanged
+  const r = await srcWith({})
+  expect(r).toMatchObject({ state: "ok", scoped: { fable: 6 } })
 })

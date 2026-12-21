@@ -379,3 +379,17 @@ test("D1: a window of another or unstated length is named primary/secondary or b
     { name: "24-hour", usedPct: 20, resetsAt: 1797801032000, lengthMs: 86_400_000 },
   ])
 })
+
+// ---- task 4: the plan key ----
+
+test("plan_type becomes the plan key; a missing or malformed one is dropped", () => {
+  expect(parseWhamUsage(fixture("wham-usage-plus.json")).planKey).toBe("plus")
+  const mk = (plan_type: unknown) =>
+    parseWhamUsage({
+      plan_type,
+      rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 1, reset_at: 1797351189 }, secondary_window: { used_percent: 2, reset_at: 1797801032 } },
+    })
+  expect(mk(undefined).planKey).toBeUndefined()
+  expect(mk("BAD VALUE!").planKey).toBeUndefined()
+  expect(mk("plus").state).toBe("ok")
+})
