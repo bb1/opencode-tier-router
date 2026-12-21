@@ -22,6 +22,8 @@ export type Options = {
   /** A session counted as running this long with no new prompt no longer counts. */
   maxRunningMinutes: number
   codexHome: string
+  /** The consumption-history DB: where the calibration store lives (src/history.ts). Validated like `codexHome`. */
+  historyPath: string
   /** Concurrent-session limit per local provider; a provider not listed is unlimited. */
   slots: Record<string, number>
   /**

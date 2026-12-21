@@ -1,4 +1,9 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
+import { mkdtempSync } from "node:fs"
+import { mkdtemp, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Database } from "bun:sqlite"
 import plugin from "../src/index.ts"
 
 // A fake plugin context with just what setup uses. No OpenCode, no network: `fetch` is stubbed.
@@ -6,9 +11,16 @@ import plugin from "../src/index.ts"
 type Hook = (event: any) => Promise<void> | void
 type Session = { id: string; parentID?: string; model?: { providerID: string; id: string; variant?: string } }
 
+// Test safety: no case may ever create the real consumption DB (~/.local/share/opencode-tier-router).
+// Every setup that does not pass an explicit historyPath gets a unique temp one.
+const TEMP_HISTORY = mkdtempSync(join(tmpdir(), "tier-router-history-index-"))
+let tempHistorySeq = 0
+
 function fakeContext(opts: {
   options: unknown; models: string[]; sessions: Record<string, Session>; baseURLs: Record<string, string | undefined>; loggedIn?: boolean
 }) {
+  const options: Record<string, unknown> = { ...(opts.options as Record<string, unknown>) }
+  if (options.historyPath === undefined) options.historyPath = join(TEMP_HISTORY, `db-${tempHistorySeq++}.sqlite`)
   const hooks: Record<string, Hook> = {}
   const added: { provider?: any; tool?: any; command?: any } = {}
   const storage = new Map<string, unknown>()
@@ -24,7 +36,7 @@ function fakeContext(opts: {
   }
   const reg = { dispose: async () => {} }
   const ctx = {
-    options: opts.options,
+    options,
     provider: {
       transform: async (cb: (e: any) => void) => (cb({ add: (p: any) => (added.provider = p) }), reg),
       get: async ({ providerID }: { providerID: string }) => {
@@ -767,4 +779,97 @@ test("config propagation: the replacement sequence (cleanup, then setup) leaves 
   expect(t.signals[1]!.aborted).toBe(false)
   ;(f2 as unknown as { cleanup: () => void }).cleanup()
   expect(t.signals[1]!.aborted).toBe(true)
+})
+
+// ---- consumption history wiring (capacity-scaling task 6) ----
+
+const DB_ROWS = (path: string, sql: string): Record<string, unknown>[] => {
+  const db = new Database(path, { readonly: true })
+  try {
+    return db.query(sql).all() as Record<string, unknown>[]
+  } finally {
+    db.close()
+  }
+}
+
+/** A decodable JWT with the given expiry: loadCodexToken returns a token with more than 24h of validity as is. */
+const fakeJwt = (expMs: number): string =>
+  `header.${Buffer.from(JSON.stringify({ exp: Math.floor(expMs / 1000) })).toString("base64url")}.sig`
+
+const whamOk = () => ({
+  plan_type: "plus",
+  rate_limit: {
+    allowed: true,
+    limit_reached: false,
+    primary_window: { used_percent: 0, limit_window_seconds: 18000, reset_after_seconds: 18000, reset_at: Math.floor(Date.now() / 1000) + 3600 },
+    secondary_window: { used_percent: 48, limit_window_seconds: 604800, reset_after_seconds: 400000, reset_at: Math.floor(Date.now() / 1000) + 400000 },
+  },
+})
+
+/**
+ * A setup where a session can really route to openai: a codexHome with a fresh login and the wham
+ * usage endpoint answering ok. The fetch mock serves the usage URL; everything else answers {}.
+ */
+async function cloudSetup(sessions: Record<string, Session>) {
+  const dir = await mkdtemp(join(tmpdir(), "tier-router-cloud-"))
+  await writeFile(join(dir, "auth.json"), JSON.stringify({ tokens: { access_token: fakeJwt(Date.now() + 7 * 86400000), account_id: "acct" } }))
+  globalThis.fetch = mock(async (input: RequestInfo | URL) =>
+    String(input).startsWith("https://chatgpt.com/backend-api/wham/usage")
+      ? new Response(JSON.stringify(whamOk()), { status: 200, headers: { "content-type": "application/json" } })
+      : new Response("{}", { status: 200 }),
+  ) as unknown as typeof fetch
+  const f = await load(
+    sessions,
+    {
+      options: {
+        cloud: true,
+        codexHome: dir,
+        historyPath: join(dir, "h.sqlite"),
+        tiers: {
+          mid: { models: ["basalt/q"] },
+          principal: { models: ["openai/sol", { model: "openrouter/x", overflow: true }], fallback: { model: "basalt/q", onlyWhenCloudOff: true } },
+        },
+      },
+      loggedIn: true,
+      models: ["basalt/q", "openai/sol", "openrouter/x"],
+    },
+  )
+  return { f, dir }
+}
+
+test("the history wiring: the board's hooks record a cloud-routed session; dispose closes it as 'unload' and the DB", async () => {
+  const { f, dir } = await cloudSetup({ s1: { id: "s1", model: { providerID: "tier", id: "principal" } } })
+  try {
+    await f.hooks["session.prompt"]!({ sessionID: "s1" })
+    ;(f as unknown as { cleanup?: () => void }).cleanup!()
+    const busy = DB_ROWS(join(dir, "h.sqlite"), "SELECT provider, role, end_reason FROM busy")
+    expect(busy).toContainEqual({ provider: "openai", role: "primary", end_reason: "unload" })
+    // The readings prove the hooks reach the DB: the fresh cloud read during routing is recorded.
+    const readings = DB_ROWS(join(dir, "h.sqlite"), "SELECT DISTINCT provider FROM readings")
+    expect(readings.map((r) => r.provider)).toContain("openai")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("/router cloud off closes the open intervals as 'cloud_off'; the dispose close-out does not overwrite it", async () => {
+  const { f, dir } = await cloudSetup({ s1: { id: "s1", model: { providerID: "tier", id: "principal" } } })
+  try {
+    await f.hooks["session.prompt"]!({ sessionID: "s1" })
+    await new Promise((r) => setTimeout(r, 0)) // the deferred flush writes the open while cloud is on
+    await f.added.command.execute({ sessionID: "s1", prompt: { text: "cloud off" }, delivery: "steer" })
+    ;(f as unknown as { cleanup?: () => void }).cleanup!()
+    const busy = DB_ROWS(join(dir, "h.sqlite"), "SELECT provider, end_reason FROM busy")
+    expect(busy).toContainEqual({ provider: "openai", end_reason: "cloud_off" })
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("a history path that cannot be opened is a no-op recorder: setup, prompts and dispose are unaffected", async () => {
+  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { options: { ...OPTIONS, cloud: true, historyPath: join(tmpdir(), "x".repeat(5000), "h.sqlite") } })
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  expect(f.calls.switchModel).toEqual([{ sessionID: "s1", model: { providerID: "basalt", id: "q", variant: "xhigh" } }])
+  ;(f as unknown as { cleanup?: () => void }).cleanup!()
+  expect(logged.some((l) => l.some((a) => String(a).includes("consumption history disabled")))).toBe(true)
 })

@@ -10,8 +10,9 @@
 #     from ~/.config/opencode/opencode.jsonc (override with TIER_ROUTER_SOURCE_CONFIG);
 #     they are never printed;
 #   - this plugin (or --plugin <path>) with test tiers, cloud: false unless
-#     --cloud-on, no cloud entries unless --cloud-entries, and codexHome=<dir>/codex,
-#     so the real Codex login is never touched;
+#     --cloud-on, no cloud entries unless --cloud-entries, codexHome=<dir>/codex and
+#     historyPath=<dir>/state/history/consumption.sqlite, so neither the real Codex
+#     login nor the real consumption DB is ever touched;
 #   - provider `live-orchestrator`, a copy of `basalt` that --closed-local leaves open,
 #     for the orchestrator (`-m live-orchestrator/qwen4-35b-a3b#low`);
 #   - agents `mid` (tier/mid), `senior` (tier/senior) and `plain` (tier/plain).
@@ -73,7 +74,8 @@ mkdir -p "$dir/xdg/config/opencode" "$dir/xdg/data" "$dir/xdg/state" "$dir/xdg/c
 
 SOURCE_CONFIG=${TIER_ROUTER_SOURCE_CONFIG:-$HOME/.config/opencode/opencode.jsonc} \
 OUT=$dir/xdg/config/opencode/opencode.json \
-PLUGIN=$plugin CLOUD=$cloud CLOSED=$closed CLOUD_ENTRIES=$cloudEntries CODEX_HOME_DIR=$dir/codex SLOTS=$slots \
+PLUGIN=$plugin CLOUD=$cloud CLOSED=$closed CLOUD_ENTRIES=$cloudEntries CODEX_HOME_DIR=$dir/codex \
+HISTORY_DB=$dir/state/history/consumption.sqlite SLOTS=$slots \
 bun -e '
 const { renameSync, chmodSync, writeFileSync } = require("node:fs")
 const env = process.env
@@ -107,6 +109,7 @@ const config = {
     options: {
       cloud: env.CLOUD === "true",
       codexHome: env.CODEX_HOME_DIR,
+      historyPath: env.HISTORY_DB,
       ...(Object.keys(slots).length > 0 ? { slots } : {}),
       tiers: {
         mid: { models: ["basalt/qwen4-35b-a3b#low", "corridor-inference/qwen4-35b-a3b"] },

@@ -27,6 +27,7 @@ const DEFAULTS = {
 } as const
 
 const defaultCodexHome = (home: string): string => join(home, ".local/share/opencode-tier-router/codex")
+const defaultHistoryPath = (home: string): string => join(home, ".local/share/opencode-tier-router/consumption.sqlite")
 
 /** Where the user's home is, and how a path's symlinks are resolved (undefined when it does not exist). */
 export type OptionsEnv = { home: string; realpath: (p: string) => string | undefined }
@@ -73,6 +74,7 @@ export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { op
     cooldownMinutes: DEFAULTS.cooldownMinutes,
     maxRunningMinutes: DEFAULTS.maxRunningMinutes,
     codexHome: defaultCodexHome(env.home),
+    historyPath: defaultHistoryPath(env.home),
     slots: {},
     hostStatus: {},
     quietHours: {},
@@ -101,6 +103,12 @@ export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { op
     else if (isRealLoginDir(raw.codexHome, env)) {
       errors.push("\"codexHome\" must not be ~/.codex or ~/.claude or inside them (the real logins); the default is used")
     } else options.codexHome = raw.codexHome
+  }
+  if (raw.historyPath !== undefined) {
+    if (typeof raw.historyPath !== "string" || raw.historyPath === "") errors.push("\"historyPath\" must be a non-empty path")
+    else if (isRealLoginDir(raw.historyPath, env)) {
+      errors.push("\"historyPath\" must not be ~/.codex or ~/.claude or inside them (the real logins); the default is used")
+    } else options.historyPath = raw.historyPath
   }
   if (raw.overflow !== undefined) parseOverflow(raw.overflow, options, errors)
   if (raw.slots !== undefined) options.slots = parseSlots(raw.slots, errors)

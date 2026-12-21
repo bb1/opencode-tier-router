@@ -446,3 +446,41 @@ test("quietHours: a non-object map is an error and ignored", () => {
   expect(errors[0]).toContain("quietHours")
   expect(options.quietHours).toEqual({})
 })
+
+// ---- historyPath: where the consumption DB lives (capacity-scaling task 6) ----
+
+test("historyPath defaults under ~/.local/share/opencode-tier-router", () => {
+  const { options, errors } = parseOptions({ tiers: {} }, { home: "/h", realpath: (p: string) => p })
+  expect(errors).toEqual([])
+  expect(options.historyPath).toBe("/h/.local/share/opencode-tier-router/consumption.sqlite")
+})
+
+test("historyPath overrides; a non-string or empty one is an error and the default is used", () => {
+  const env = { home: "/h", realpath: (p: string) => p }
+  const ok = parseOptions({ historyPath: "/x/h.sqlite", tiers: {} }, env)
+  expect(ok.errors).toEqual([])
+  expect(ok.options.historyPath).toBe("/x/h.sqlite")
+  for (const bad of [3, "", null]) {
+    const { options, errors } = parseOptions({ historyPath: bad, tiers: {} }, env)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain("\"historyPath\"")
+    expect(options.historyPath).toBe("/h/.local/share/opencode-tier-router/consumption.sqlite")
+  }
+})
+
+test("review focus 5: a historyPath at or inside <home>/.codex or <home>/.claude is an error and the default is used", () => {
+  const env = { home: "/h", realpath: (p: string) => p }
+  for (const bad of ["/h/.codex", "/h/.codex/", "/h/.claude", "/h/.claude/history.sqlite", "/h/.claude/sub/dir/h.sqlite", "/h/x/../.codex/h.sqlite"]) {
+    const { options, errors } = parseOptions({ historyPath: bad, tiers: {} }, env)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain("\"historyPath\"")
+    expect(options.historyPath).toBe("/h/.local/share/opencode-tier-router/consumption.sqlite")
+  }
+})
+
+test("review focus 5: a historyPath that resolves through a symlink into the login dirs is rejected", () => {
+  const env = { home: "/h", realpath: (p: string) => (p === "/data/link" ? "/h/.claude" : p) }
+  const { options, errors } = parseOptions({ historyPath: "/data/link", tiers: {} }, env)
+  expect(errors).toHaveLength(1)
+  expect(options.historyPath).toBe("/h/.local/share/opencode-tier-router/consumption.sqlite")
+})

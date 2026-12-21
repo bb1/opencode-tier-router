@@ -3,6 +3,7 @@
  * plugin API to the plain modules and holds no routing logic of its own.
  */
 import { readFile } from "node:fs/promises"
+import { randomBytes } from "node:crypto"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -17,6 +18,8 @@ import { bounded, TIMEOUT } from "./sources/bounded.ts"
 import { localProbe } from "./sources/local.ts"
 import { hostStatusSource, type HostStatusSource } from "./hoststatus.ts"
 import { eventStream, type EventStream } from "./eventstream.ts"
+import { createHistory } from "./history.ts"
+import { DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H, DEFAULT_PCT_PER_SLOT_H, FIVE_HOUR_PCT_PER_SLOT_H, WEEKLY_PCT_PER_SLOT_H } from "./pacing.ts"
 import { openaiSource } from "./sources/openai.ts"
 import { openRouterSource } from "./sources/openrouter.ts"
 import { nodeSkillFs, scanSkills } from "./skills.ts"
@@ -193,6 +196,22 @@ export default Plugin.define({
       return false
     }
 
+    // Consumption history: built before the board (the board emits to it). The router reference is
+    // assigned right after createRouter — flushes happen on prompts, long after setup, so the
+    // closure never sees a half-built generation; before that it falls back to the parsed option.
+    const instanceId = randomBytes(8).toString("hex")
+    let routerRef: { cloud(): boolean } | undefined
+    const history = createHistory({
+      path: parsed.options.historyPath,
+      cloudOn: () => routerRef?.cloud() ?? parsed.options.cloud,
+      now: Date.now,
+      instanceId,
+      maxRunningMs: parsed.options.maxRunningMinutes * 60_000,
+      seeds: { weekly: DEFAULT_PCT_PER_SLOT_H, fiveHour: DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H },
+      overrides: { weekly: WEEKLY_PCT_PER_SLOT_H, fiveHour: FIVE_HOUR_PCT_PER_SLOT_H },
+      log: (line) => console.error(line),
+    })
+
     const board = new LimitBoard({
       sources,
       probes,
@@ -204,6 +223,7 @@ export default Plugin.define({
       quiet: (providerID, at) => quietWindow(providerID, at, options.quietHours) !== undefined,
       minMarkMs: parsed.options.cooldownMinutes * 60_000,
       maxRunningMs: parsed.options.maxRunningMinutes * 60_000,
+      history,
       log: (line) => console.error(line),
     })
     const store: RouterDeps["store"] = {
@@ -240,6 +260,7 @@ export default Plugin.define({
       now: Date.now,
       log: (line) => console.error(line),
     })
+    routerRef = router // the history cloud gate follows the live switch from here on
     await router.load() // the `/router cloud on|off` switch survives a reload
 
     const statusText = async (): Promise<string> => {
@@ -350,6 +371,9 @@ export default Plugin.define({
           try {
             const on = cloudSwitch(prompt.text)
             if (on !== undefined) await router.setCloud(on)
+            // The cloud_off close-out is the one write history accepts after the flip (spec §1.7):
+            // the counted sessions stay, their intervals close.
+            if (on === false) board.closeOpenIntervals("cloud_off")
             const head = on === undefined ? "" : `cloud switched ${on ? "on" : "off"}\n`
             let status: string
             try {
@@ -392,9 +416,13 @@ export default Plugin.define({
     // Registrations are disposed by OpenCode when the plugin unloads. The event streams are ours:
     // OpenCode awaits the cleanup returned here when this generation is replaced or unloaded, so a
     // config change (which re-runs setup with the new options) never leaks a stream. The module
-    // registry above is the backstop for the same reason.
+    // registry above is the backstop for the same reason. The consumption history closes with the
+    // generation: open intervals end as "unload", the queue drains, then the DB closes.
     return () => {
       for (const s of streams) s.stop()
+      board.closeOpenIntervals("unload")
+      history.flushSync()
+      history.close()
     }
   },
 })
