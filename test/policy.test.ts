@@ -151,6 +151,19 @@ test("architect, claude usedPct 9, scoped { fable: 100 }, openai ok → openai/a
   expect(msg).toContain("fable weekly cap 100%")
 })
 
+test("architect, claude creditsExhausted, openai ok → openai/astra#high (fable is credit-blocked)", () => {
+  const providers = { "claude-agent": p("cloud", "ok", { usedPct: 9, creditsExhausted: true }), openai: p("cloud", "ok", { usedPct: 30 }), basalt: p("local", "ok") }
+  expectRoute(choose(architect, snap(true, providers), opts), "openai/astra#high")
+  // The credit block is named as such when it is a skip reason.
+  const msg = expectRefuse(choose(architect, snap(true, { ...providers, openai: p("cloud", "exhausted") }), opts))
+  expect(msg).toContain("usage credits exhausted")
+})
+
+test("claude creditsExhausted leaves opus eligible — only the credit-gated model is blocked", () => {
+  const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "ok", { usedPct: 9, creditsExhausted: true }) })
+  expectRoute(choose(senior, s, opts), "claude-agent/opus#high")
+})
+
 test("senior, openai exhausted + claude exhausted, basalt down → refuse naming basalt", () => {
   const s = snap(true, { openai: p("cloud", "exhausted"), "claude-agent": p("cloud", "exhausted"), basalt: p("local", "down") })
   expect(expectRefuse(choose(senior, s, opts))).toContain("basalt")

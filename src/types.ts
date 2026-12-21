@@ -53,6 +53,8 @@ export type ProviderState = {
   windows?: UsageWindow[] // every window the source reports; informational, not used for routing
   creditLimitUSD?: number // the OpenRouter key's own credit limit, when it has one
   creditRemainingUSD?: number
+  /** The claude usage-credit pool is out; the credit-gated models (fable) are unavailable. Set by the claude source; opus/sonnet are unaffected. */
+  creditsExhausted?: boolean
   running: number
   /** The host-reported busy count for this snapshot, when the provider has a host status source; merged into `running` by max(). */
   hostBusy?: number

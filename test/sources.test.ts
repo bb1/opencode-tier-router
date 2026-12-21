@@ -52,6 +52,46 @@ test("claude fixture", () => {
   expect(r.resetsAt).toBe(Date.parse("2026-12-22T02:00:00.020679+00:00"))
 })
 
+test("the claude fixture reports credits exhausted (it carries out_of_credits) without touching the scoped cap", () => {
+  const r = parseClaudeUsage(fixture("claude-usage.json"))
+  expect(r.creditsExhausted).toBe(true)
+  expect(r.scoped).toEqual({ fable: 6 }) // the real weekly_scoped cap is untouched — no collision
+  expect(r.state).toBe("ok")
+})
+
+test("credit exhaustion sets creditsExhausted and leaves the provider healthy", () => {
+  const r = parseClaudeUsage({
+    five_hour: { utilization: 33, resets_at: "2026-12-21T05:30:00Z" },
+    seven_day: { utilization: 62, resets_at: "2026-12-22T02:00:00Z" },
+    limits: [],
+    extra_usage: { is_enabled: false, disabled_reason: "out_of_credits" },
+    spend: { enabled: false, disabled_reason: "out_of_credits", percent: 0 },
+  })
+  expect(r.state).toBe("ok") // the provider is NOT exhausted
+  expect(r.usedPct).toBe(62) // the fullest plan window, unchanged
+  expect(r.creditsExhausted).toBe(true)
+  expect(r.scoped?.fable).toBeUndefined()
+})
+
+test("a spend-only out_of_credits also sets creditsExhausted", () => {
+  const r = parseClaudeUsage({
+    seven_day: { utilization: 10, resets_at: "2026-12-22T02:00:00Z" },
+    limits: [],
+    spend: { enabled: false, disabled_reason: "out_of_credits" },
+  })
+  expect(r.creditsExhausted).toBe(true)
+})
+
+test("credits available leaves creditsExhausted unset", () => {
+  const r = parseClaudeUsage({
+    five_hour: { utilization: 33, resets_at: "2026-12-21T05:30:00Z" },
+    seven_day: { utilization: 62, resets_at: "2026-12-22T02:00:00Z" },
+    limits: [],
+    extra_usage: { is_enabled: true, disabled_reason: null },
+  })
+  expect(r.creditsExhausted).toBeUndefined()
+})
+
 test("claude five-hour window dominates when fuller", () =>
   expect(parseClaudeUsage({ five_hour: { utilization: 100, resets_at: "2026-12-15T14:00:00Z" }, seven_day: { utilization: 20, resets_at: "2026-12-22T02:00:00Z" }, limits: [] }))
     .toMatchObject({ state: "exhausted", usedPct: 100, resetsAt: Date.parse("2026-12-15T14:00:00Z") }))

@@ -10,6 +10,8 @@ export type SourceReading = {
   state: "ok" | "exhausted" | "unknown"
   usedPct?: number; scoped?: Record<string, number>; resetsAt?: number; spendTodayUSD?: number
   windows?: UsageWindow[]; creditLimitUSD?: number; creditRemainingUSD?: number
+  /** The claude usage-credit pool is out; the credit-gated models (fable) are unavailable. */
+  creditsExhausted?: boolean
   detail: string
 }
 /** A cloud provider's usage reader. Its reading is cached for `ttlMs`. */
@@ -295,6 +297,7 @@ export class LimitBoard {
     if (reading.windows !== undefined) st.windows = reading.windows
     if (reading.creditLimitUSD !== undefined) st.creditLimitUSD = reading.creditLimitUSD
     if (reading.creditRemainingUSD !== undefined) st.creditRemainingUSD = reading.creditRemainingUSD
+    if (reading.creditsExhausted !== undefined) st.creditsExhausted = reading.creditsExhausted
     // An "ok" reading taken once the mark had lived `minMarkMs` ends it; the same mark, not a later one.
     const current = this.marks.get(source.providerID)
     if (current !== undefined && reading.state === "ok" && cell.readAt > current.setAt && cell.readAt - current.setAt >= this.minMarkMs) {

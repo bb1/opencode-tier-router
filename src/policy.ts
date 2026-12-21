@@ -265,6 +265,13 @@ function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undef
       : `5h buffer ${gate.usedPct}% used until ${formatReset(gate.resetsAt, snap.at)}`)
   }
 
+  // Owner 2026-12-21: the claude usage-credit pool is separate from the plan windows. When it is
+  // out, the credit-gated models (fable) are unavailable; opus/sonnet ride the plan windows and are
+  // unaffected, and the provider itself is not marked exhausted (no contradiction, no recovery flag).
+  if (st.creditsExhausted === true && scopeApplies(entry.model.id, CREDIT_GATED_SCOPE)) {
+    return skip("usage credits exhausted")
+  }
+
   // Every limit check is written as "skip unless <condition holds>", so a NaN fails closed.
   let note: string
   if (st.state === "unknown") {
@@ -314,6 +321,9 @@ export function fiveHourBuffer(st: ProviderState, at: number): { usedPct: number
 
 /** Whether a per-model cap keyed `key` (lower-case) applies to a model id: the key is part of the lower-cased id. */
 export const scopeApplies = (modelId: string, key: string): boolean => key !== "" && modelId.toLowerCase().includes(key)
+
+/** The claude models gated by the separate usage-credit pool (owner 2026-12-21): fable. A credit-out blocks only these. */
+const CREDIT_GATED_SCOPE = "fable"
 
 /** Max of `usedPct` (missing = 0) and the matching scoped caps. A NaN anywhere wins. */
 function effectiveUsage(model: ModelRef, st: ProviderState): Usage {

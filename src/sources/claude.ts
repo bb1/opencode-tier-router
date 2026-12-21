@@ -34,6 +34,17 @@ export function parseClaudeUsage(body: unknown): SourceReading {
   }
 }
 
+/**
+ * The usage-credit pool is out when `extra_usage` or `spend` reports
+ * `disabled_reason: "out_of_credits"`. Fable is the credit-gated model (owner
+ * 2026-12-21); the resulting flag blocks only it, never the plan windows that
+ * opus/sonnet ride, and never marks the provider exhausted.
+ */
+function creditsOutOf(body: Record<string, unknown>): boolean {
+  const out = (o: unknown): boolean => isRecord(o) && o.disabled_reason === "out_of_credits"
+  return out(body.extra_usage) || out(body.spend)
+}
+
 function parse(body: unknown): SourceReading {
   if (!isRecord(body)) return unknown("claude usage: unexpected response")
   const windows: Window[] = []
@@ -89,6 +100,7 @@ function parse(body: unknown): SourceReading {
     detail: `claude ${top.pct}% used`,
   }
   if (top.resetsAt !== undefined) reading.resetsAt = top.resetsAt
+  if (creditsOutOf(body)) reading.creditsExhausted = true
   return reading
 }
 
