@@ -19,6 +19,16 @@ const STALE_MS = 10 * 60_000
 const TARGET_PCT = 80
 const RAMP_DAYS = 6
 
+// Per-provider cloud slots (owner 2026-12-21, approach c — time-aware demand shaping). Headroom to
+// the binding hard cap buys a base number of slots; a provider behind its weekly target as the reset
+// nears gets a catch-up boost toward the ceiling. All constants are initial values to tune live.
+const ROOM_PER_SLOT = 13 // headroom points that buy one slot
+const MAX_SLOTS = 15 // hard ceiling: "more than 15 probably makes no sense" (owner)
+const CATCHUP_WINDOW_H = 24 // the boost only operates inside the weekly window's last day
+const WEEKLY_RELEASE_H = 3 // final-burst release: inside the last 3 hours the weekly target is 100
+const DEFICIT_PER_SLOT = 4 // points of weekly deficit that buy one catch-up slot
+const URGENCY_PER_SLOT_H = 4 // hours of reset proximity that buy one catch-up slot
+
 export type PaceMode = "normal" | "conserve" | "burst"
 
 export type WindowPace = {
@@ -41,7 +51,10 @@ export type TierPace = { tier: string; destination: string; advisory: string }
 
 export type PacingReport = {
   providers: Record<string, ProviderPace>
-  cloudConcurrency: number
+  /** Per-provider cloud slots (0 for a provider that is not paced — blocked, unavailable or unknown). */
+  slots: Record<string, number>
+  /** The orchestrator's total cloud dispatch budget: the sum of the per-provider slots, capped at MAX_SLOTS. */
+  cloudSlotsTotal: number
   tiers: TierPace[]
 }
 
@@ -51,10 +64,13 @@ export function pacingReport(snap: Snapshot, opts: Options): PacingReport {
     if (!isCloud(id)) continue
     providers[id] = providerPace(st, snap, id)
   }
+  const slots: Record<string, number> = {}
+  for (const [id, p] of Object.entries(providers)) slots[id] = slotsFor(p, id, snap.at)
+  const cloudSlotsTotal = Math.min(MAX_SLOTS, Object.values(slots).reduce((sum, n) => sum + n, 0))
   const tiers = Object.keys(opts.tiers)
     .sort()
     .map((name) => tierPace(name, opts.tiers[name]!, snap, opts, providers))
-  return { providers, cloudConcurrency: cloudConcurrency(providers, snap), tiers }
+  return { providers, slots, cloudSlotsTotal, tiers }
 }
 
 function providerPace(st: ProviderState, snap: Snapshot, providerID: string): ProviderPace {
@@ -110,14 +126,33 @@ function fiveHourPace(w: UsageWindow, used: number, at: number, st: ProviderStat
   return { name: w.name, usedPct: used, resetsAt, targetPct: 100, mode }
 }
 
-function cloudConcurrency(providers: Record<string, ProviderPace>, snap: Snapshot): number {
-  const paced = Object.values(providers).filter((p): p is Extract<ProviderPace, { status: "paced" }> => p.status === "paced")
-  if (paced.length === 0) return 1
-  const cap = paced.some((p) => p.mode === "conserve") ? 1 : paced.some((p) => p.mode === "burst") ? 4 : 2
-  const running = Object.entries(snap.providers)
-    .filter(([id]) => isCloud(id))
-    .reduce((sum, [, st]) => sum + (st.running ?? 0), 0)
-  return Math.min(cap, Math.max(1, 2 + running))
+/**
+ * Per-provider cloud slots (owner 2026-12-21, approach c — time-aware demand shaping). Headroom to
+ * the binding hard cap — the tighter of the 5-hour cap and the weekly room — buys a base; a
+ * catch-up boost lifts a provider that is behind its weekly target as the weekly reset nears, toward
+ * the 15 ceiling. A blocked / unavailable / unknown provider gets 0: nothing may be dispatched there.
+ */
+function slotsFor(p: ProviderPace, providerID: string, at: number): number {
+  if (p.status !== "paced") return 0
+  const five = p.windows.find((w) => w.name === "5-hour")
+  const weekly = p.windows.find((w) => w.name === "weekly")
+  const used5h = five?.usedPct ?? 0
+  const usedW = weekly?.usedPct ?? 0
+  const room = Math.min(Math.max(0, fiveHourCapFor(providerID) - used5h), Math.max(0, 100 - usedW))
+  const base = Math.min(MAX_SLOTS, Math.max(1, Math.ceil(room / ROOM_PER_SLOT)))
+  let boost = 0
+  if (weekly?.resetsAt !== undefined) {
+    const hoursLeft = Math.max(0, (weekly.resetsAt - at) / HOUR)
+    if (hoursLeft <= CATCHUP_WINDOW_H) {
+      // Final-burst release: inside the last WEEKLY_RELEASE_H hours the weekly target is 100 — spend it all.
+      const targetW = hoursLeft <= WEEKLY_RELEASE_H ? 100 : weekly.targetPct
+      const deficit = Math.max(0, targetW - usedW)
+      if (deficit > 0) {
+        boost = Math.min(MAX_SLOTS - 1, Math.ceil(deficit / DEFICIT_PER_SLOT) + Math.ceil((CATCHUP_WINDOW_H - hoursLeft) / URGENCY_PER_SLOT_H))
+      }
+    }
+  }
+  return Math.min(MAX_SLOTS, Math.max(1, base + boost))
 }
 
 function tierPace(name: string, tier: Tier, snap: Snapshot, opts: Options, providers: Record<string, ProviderPace>): TierPace {
@@ -149,13 +184,14 @@ export function pacingText(report: PacingReport, snap: Snapshot): string {
       const ws = p.windows
         .map((w) => `${w.name} ${Math.round(w.usedPct)}% used${w.resetsAt === undefined ? "" : ` (resets ${formatReset(w.resetsAt, snap.at)})`}${w.mode === "normal" ? "" : ` — ${w.mode}`}`)
         .join(", ")
-      lines.push(`${id}: ${ws}${p.contradiction === undefined ? "" : "; recovery unverified"}.`)
+      const n = report.slots[id] ?? 0
+      lines.push(`${id}: ${ws}${p.contradiction === undefined ? "" : "; recovery unverified"} — ${n} slot${n === 1 ? "" : "s"}.`)
     } else {
       lines.push(`${id}: ${p.status} — ${p.detail}.`)
     }
   }
-  const n = report.cloudConcurrency
-  lines.push(`Cloud-bound work: ${n} concurrent dispatch${n === 1 ? "" : "es"}; essential work first.`)
+  const total = report.cloudSlotsTotal
+  lines.push(`Cloud-bound work: dispatch up to ${total} cloud subagent${total === 1 ? "" : "s"} in total; essential work first.`)
   if (header === "CONSERVE") lines.push("Defer optional cloud-bound work while the CONSERVE pace holds; local lanes keep running.")
   lines.push("Recheck after this wave or any quota failure.")
   return lines.join("\n")

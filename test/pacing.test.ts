@@ -147,19 +147,47 @@ test("unknown never recommends acceleration", () => {
   expect(text).not.toContain("BURST")
 })
 
-// ---- concurrency and tiers ----
+// ---- per-provider cloud slots and tiers ----
 
-test("cloudConcurrency: conserve 1, normal 2, burst 4, bounded by running sessions", () => {
-  const conserve = report({ openai: cloud({ usedPct: 85, windows: [weekly(85, 6 * DAY)] }) })
-  expect(conserve.cloudConcurrency).toBe(1)
-  const normal = report({ openai: cloud({ usedPct: 10, windows: [weekly(10, 6 * DAY)] }) })
-  expect(normal.cloudConcurrency).toBe(2)
-  const burstRunning = report(
-    { openai: cloud({ usedPct: 95, running: 3, windows: [weekly(95, 12 * HOUR)] }) },
-  )
-  expect(burstRunning.cloudConcurrency).toBe(4) // min(4, 2+3 running)
-  const burstIdle = report({ openai: cloud({ usedPct: 95, windows: [weekly(95, 12 * HOUR)] }) })
-  expect(burstIdle.cloudConcurrency).toBe(2) // min(4, 2+0)
+test("slots: a tight 5-hour provider gets 1 even with an empty weekly", () => {
+  // openai: 5h 80% (cap 80 → room5h 0) → room 0 → base 1; weekly reset far off → no boost
+  const r = report({ openai: cloud({ usedPct: 80, windows: [five(80, 2 * HOUR), weekly(52, 5 * DAY)] }) })
+  expect(r.slots["openai"]).toBe(1)
+})
+
+test("slots: a healthy claude gets 3 (5h 33 cap 85, weekly 62, mid-week)", () => {
+  const r = report({ "claude-agent": cloud({ usedPct: 62, windows: [five(33, 2 * HOUR), weekly(62, 2 * DAY)] }) })
+  expect(r.slots["claude-agent"]).toBe(3) // room = min(52, 38) = 38 → ceil(38/13) = 3; no boost
+})
+
+test("slots: a behind-schedule provider near the weekly reset approaches the cap", () => {
+  // final day: weekly target ≈ 95, used 70 → deficit 25; 6h left; boost drives it to the cap
+  const r = report({ "claude-agent": cloud({ usedPct: 70, windows: [five(40, 2 * HOUR), weekly(70, 6 * HOUR)] }) })
+  expect(r.slots["claude-agent"]!).toBeGreaterThanOrEqual(10)
+  expect(r.slots["claude-agent"]!).toBeLessThanOrEqual(15)
+})
+
+test("slots: base maxes at 7 for an empty provider, 0 for a blocked one", () => {
+  const wide = report({ openai: cloud({ usedPct: 0, windows: [five(0, 5 * HOUR), weekly(0, 7 * DAY)] }) })
+  expect(wide.slots["openai"]).toBe(7) // room = min(80, 100) = 80 → ceil(80/13) = 7
+  const blocked = report({ "claude-agent": cloud({ state: "exhausted", windows: [five(99, HOUR)] }) })
+  expect(blocked.slots["claude-agent"]).toBe(0)
+})
+
+test("slots: the final-burst release (last 3 hrs of the weekly window) drives a behind provider to the cap", () => {
+  // 2h to the weekly reset (inside the 3-hour release): the weekly target is 100, the deficit is
+  // large, and the catch-up boost takes the provider to the 15 ceiling — spend it all before reset.
+  const r = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(40, 2 * HOUR), weekly(60, 2 * HOUR)] }) })
+  expect(r.slots["claude-agent"]).toBe(15)
+})
+
+test("cloudSlotsTotal sums the per-provider slots, capped at 15", () => {
+  const r = report({
+    "claude-agent": cloud({ usedPct: 62, windows: [five(33, 2 * HOUR), weekly(62, 2 * DAY)] }), // 3
+    openai: cloud({ usedPct: 10, windows: [five(10, 2 * HOUR), weekly(10, 5 * DAY)] }), // room min(70,90)=70 → ceil(70/13)=6
+  })
+  expect(r.slots["claude-agent"]).toBe(3)
+  expect(r.cloudSlotsTotal).toBe(9) // 3 + 6, under the cap
 })
 
 test("tiers name choose() destinations; overflow is never recommended", () => {
