@@ -1,13 +1,14 @@
 # Capacity scaling from measured burn, with the consumption DB as the calibration store: design
 
-**Status.** Architect design, 2026-12-21, revision 3. **Revision 2 was owner-signed-off 2026-12-21** ("Go ahead"; N1 yes, O1–O4 and Q2/Q3 at their stated defaults). Revision 3 is a targeted, owner-directed amendment: session ids on busy intervals (see "Revision 3 amendment" below). Build plan: `docs/superpowers/plans/2026-12-21-capacity-scaling.md`.
+**Status.** Architect design, 2026-12-21, revision 4. **Revision 2 was owner-signed-off 2026-12-21** ("Go ahead"; N1 yes, O1–O4 and Q2/Q3 at their stated defaults). Revision 3 is a targeted, owner-directed amendment: session ids on busy intervals (see "Revision 3 amendment" below). Revision 4 is a targeted, owner-directed amendment: the routed model on busy intervals (see "Revision 4 amendment" below). Build plans: `docs/superpowers/plans/2026-12-21-capacity-scaling.md` (revision 3, executed) and `docs/superpowers/plans/2026-12-21-history-model-attribution.md` (revision 4).
 
 - Revision 1 measured burn with an in-process estimator and a `burn-state.json` sidecar.
 - The owner then answered O5: **"B. Redesign the old DB spec to serve our slot calibration needs."**
 - Revision 2 makes the consumption DB the single store for calibration data and the source of Q and Q5. It **folds in and supersedes** `2026-12-17-consumption-db-design.md` and its unexecuted plan.
 - Revision 3 records the OpenCode session id on every busy interval, so intervals can later be joined to OpenCode's own session data.
+- Revision 4 records the model the router routed on every busy interval (`busy.model`), so the audit can see hours per model — the model mix behind Q/Q5 stops being invisible. Owner ruling 2026-12-21: "We should collect the model routed though. That's enough." Collection and audit visibility only; calibration is unchanged.
 
-## Revision 3 amendment: session ids on busy intervals
+## Revision 3 amendment: session ids on busy intervals (its model-exclusion boundary is superseded by revision 4)
 
 **Owner (verbatim):** "Although lets add session ids for better attribution later on." N1 is answered yes, with session ids. Nothing is built yet, so this is a schema-v1 decision, not a migration.
 
@@ -29,6 +30,21 @@
 
 **Not changed:** the runtime path (c), the calibration math, the slot model, the boundaries, and everything else signed off in revision 2.
 
+## Revision 4 amendment: the routed model on busy intervals
+
+**Owner (verbatim):** "We should collect the model routed though. That's enough." — collection and audit visibility only: no per-model or per-tier calibration, no weighting changes, no UPDATE-on-restart. The architect gate (2026-12-21) approved the design within the boundaries below. Revision 4 supersedes revision 3's model exclusion (§1.3's "no model ids" prohibition).
+
+**Changes, each applied inline in the sections named:**
+
+1. **`busy.model`** (§1.3): a new nullable column holding the `formatModel` form (`provider/id[#variant]`) of the model `choose()` routed at interval open. No index, no separate model/variant columns; `busy.provider` stays the aggregation key.
+2. **Capture** (§1.2, §1.4): `board.started` gains `model?: ModelRef` in its opts; the router passes `decision.model` — the decision the route already holds, never the incoming session model. The board forwards it on the open emit and never interprets it. `history.ts` validates and formats it at the hook boundary; the queue retains no reference to the original object.
+3. **Allowlist** (§1.3): provider equality with the interval's provider (the cloud gate carries over); the id pattern with the two-segment form allowed only for `openrouter` and no `tier` segment; the variant pattern; `[1m]` allowed; ≤160 formatted characters; session-id-shaped and credential-shaped components rejected. Invalid or absent → NULL, the row is kept, nothing is logged.
+4. **Attribution** (§1.4): at open time. A same-provider re-start does not re-emit — the interval keeps its opening model. A move opens a fresh interval with the new model. This records the model **selected**, not proof of successful inference: `started` precedes `switchModel`, and a failed switch closes the interval `failed` with the row intact.
+5. **Migration** (§1.7): additive v1 — no `schema_version` bump. On the first writer open of a file whose `busy` lacks the column: `PRAGMA table_info` check, `BEGIN IMMEDIATE`, recheck under the write lock, `ALTER TABLE busy ADD COLUMN model TEXT`, commit. Transient locks ride the existing busy retry; the handle stays unpublished until initialization succeeds. The read-only reader projects `NULL AS model` on un-extended files and never migrates.
+6. **Calibration** (§1.6): `model` is excluded from `calibrate`'s inputs exactly as session ids are — provider, role, start, end only. Q/Q5 stay per-provider aggregates over all models.
+7. **Reader** (§1.9): `--busy --by-model`, an opt-in grouping; NULL is its own bucket. The limitation is stated: hours by the model selected at open — not consumption per model; two tiers sharing a model are indistinguishable.
+8. **Live check** (Next steps 8): column-aware queries replace the blanket dump-grep, which false-positives on `PRIMARY KEY` and `plan_key` schema text.
+
 **Supersedes, once built:**
 - From `2026-12-21-burst-pacing-design.md` Part A (built at `ca52ffe`):
   - §A2–§A3: the weekly landing *demand* used as the slot count;
@@ -47,6 +63,7 @@
 - "Bigger subscription → more parallel cloud slots, adapting from measured burn." (confirmed "Y")
 - "B. Redesign the old DB spec to serve our slot calibration needs." (O5)
 - "Although lets add session ids for better attribution later on." (N1, revision 3)
+- "We should collect the model routed though. That's enough." (revision 4 — `busy.model` attribution; collection and audit visibility only, no per-model calibration.)
 - "Regarding the percent: let's flip it. 100% is the default target.. For claude we reserve some headroom." (the 5-hour cap flip — implemented in `policy.ts` at `53e9ea2` **before this build**: every provider defaults to 100%; claude-agent is the one reserved provider at 80%. Weekly landing unchanged: L is 100 by default, 80 for claude; Q2 stays open at its default — the reserve stands.)
 - "Although even with Claude I'll allow exhausting the consumption to 100% within the last 3 hours. But we should not aim towards this before that frame." (the **reserve release** — Q2 answered; implemented in Part A at `1f04dd2` **before this build**: `landingLimitFor` releases a capped L to 100 once the last 3 hours of the weekly window begin, gated on the hours left NOW, so nothing aims at the released limit before the frame. The 5-hour cap keeps its own 15-minute release; tier ceilings are untouched — the release is a pacing-level signal.)
 - Still standing: "Don't burst more than the window can cover. At least not to an extreme." and "Try to exhaust the limit just on time or +-30m" (both windows).
@@ -155,7 +172,7 @@ pacing.ts ── slotsFor reads st.burn (pure)
   ```
   type HistoryHooks = {
     onReading(providerID: string, st: ProviderState, readAtMs: number): void
-    onBusy(e: { kind: "open"; id: string; sessionID: string; providerID: string; role: "subagent" | "primary"; atMs: number }
+    onBusy(e: { kind: "open"; id: string; sessionID: string; providerID: string; role: "subagent" | "primary"; atMs: number; model?: ModelRef }
              | { kind: "close"; id: string; atMs: number; reason: BusyEndReason }): void
     onEvent(providerID: string, kind: EventKind, atMs: number): void
     calibration(): Calibration | undefined        // cached; never touches disk
@@ -191,7 +208,8 @@ busy(id TEXT PRIMARY KEY,                                                 -- ran
      session_id TEXT,                                                     -- OpenCode session id (ses_…), pattern-checked; NULL if it fails the pattern
      instance TEXT NOT NULL,                                              -- random 16-hex per plugin generation
      provider TEXT NOT NULL, role TEXT NOT NULL,                          -- role ∈ subagent|primary
-     start_ms INTEGER NOT NULL, end_ms INTEGER, end_reason TEXT)          -- end_reason ∈ idle|failed|moved|expired|unload|cloud_off
+     start_ms INTEGER NOT NULL, end_ms INTEGER, end_reason TEXT,          -- end_reason ∈ idle|failed|moved|expired|unload|cloud_off
+     model TEXT)                                                          -- the routed cloud model at open (revision 4): formatModel form, pattern-checked; NULL if absent or invalid
   INDEX busy_ps (provider, start_ms)
   INDEX busy_sid (session_id)                                             -- the later join to opencode.db sessions/messages
 
@@ -210,19 +228,21 @@ calibrations(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NUL
 - **`detail`:** stays removed (Revision 1 there: allowlisted fields only).
 - **`events`:** `success` is replaced by `recovery_verified` (written only when a success clears a contradiction) and `contradiction_set` is added. The `http.response` hook fires on every 2xx, and recording each one would be unbounded. The audit-relevant transition is the recovery.
 
-**Allowlist:** timestamps, provider ids, window names, percentages, state enums, reset times, plan keys matching the pattern, fixed enums, random opaque ids, and **OpenCode session ids, in `busy.session_id` only** (revision 3).
+**Allowlist:** timestamps, provider ids, window names, percentages, state enums, reset times, plan keys matching the pattern, fixed enums, random opaque ids, **OpenCode session ids, in `busy.session_id` only** (revision 3), and **routed cloud model references, in `busy.model` only** (revision 4).
 
 - Session ids must match `^ses_[A-Za-z0-9]{1,64}$`. Verify the alphabet against live ids before fixing it; widen only to the observed id alphabet, never to free text.
-- Nothing else: no model ids, detail text, message content, tokens, URLs or emails.
-- Session ids are opaque and local-only, and already appear in the router's log lines. Their purpose is to make the timeline **joinable** to `opencode.db`, which holds content. This DB itself still holds none.
+- Model refs (revision 4) must satisfy: `model.providerID` equals the interval's provider (the cloud gate carries over); the id matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,95}(?:\[1m\])?$`, or the two-segment form `^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}(?:\[1m\])?$` **only when `providerID === "openrouter"`**; no segment is `tier`; the variant, if present, matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`; no component is session-id-shaped or credential-shaped (`sk-…`); the formatted value is ≤ 160 characters. Anything else stores NULL — the row is kept, nothing is logged.
+- The boundary, revised by revision 4: the local consumption DB may store validated OpenCode session IDs only in `busy.session_id` and validated routed cloud model references, including optional variants, only in `busy.model` at interval open; both are nullable, and no tier names, free-text detail, message content, credentials, URLs or emails are collected. Retention remains 90 days, mode 0600.
+- Session ids are opaque and local-only, and already appear in the router's log lines. Their purpose is to make the timeline **joinable** to `opencode.db`, which holds content. This DB itself still holds none. The model ref's purpose: hours per model become visible (the arch-skew in Q/Q5 stops being invisible); it is audit metadata, never a calibration input.
 
 ### 1.4 Busy-time recording
 
-- **Router:** `deps.board.started(sessionID, providerID, { subagent: session.parentID !== undefined })`.
+- **Router:** `deps.board.started(sessionID, providerID, { subagent: session.parentID !== undefined, model: decision.model })` — the model `choose()` selected, from the decision the route already holds (revision 4).
 - **The board owns the intervals.** It already holds the exact transitions. Each counted session (keyed by session id, as today) carries its open interval id.
   - **`started`, not counted yet** → open an interval (`onBusy open` with the session id; role from the flag).
+  - **The open carries the routed model (revision 4).** Attribution is at open time: the model selected when the interval opens. A same-provider re-start does not re-emit — the interval keeps its opening model. This records the model **selected**, not proof of successful inference: `started` precedes `switchModel`, and a failed switch closes the interval `failed` with the row intact.
   - **`started`, already counted on the same provider** → the same interval stays open (idempotent, as the count is).
-  - **`started` on another provider** → close the old interval as `moved` and open a new one with the same session id.
+  - **`started` on another provider** → close the old interval as `moved` and open a new one with the same session id, carrying the new model (revision 4).
   - **`finished`** → close as `idle`.
   - **The router's catch path** → close as `failed`.
   - **Expiry** → close as `expired` at `markedAt + maxRunningMs` (the board's own notion of when it stopped counting).
@@ -241,7 +261,7 @@ calibrations(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NUL
 
 ### 1.6 Calibration (`src/burn.ts`, pure): estimator math unchanged, now evaluated over rows
 
-`calibrate({ readings, busy, now, maxRunningMs, seeds, overrides }) → Calibration`. The busy input is `{ provider, role, start_ms, end_ms }` only. Session ids never reach `burn.ts` and play no part in the math (revision 3). Per cloud provider and window kind (`5-hour`, `weekly`):
+`calibrate({ readings, busy, now, maxRunningMs, seeds, overrides }) → Calibration`. The busy input is `{ provider, role, start_ms, end_ms }` only. Session ids never reach `burn.ts` and play no part in the math (revision 3); neither does the model (revision 4) — Q/Q5 stay per-provider aggregates over all models. Per cloud provider and window kind (`5-hour`, `weekly`):
 
 1. **Segments.** Recorded readings of that provider and window, ordered by `read_at_ms` across all instances.
    - A consecutive pair forms a segment when both readings belong to the same window instance (`resets_at_ms` within 2 minutes) and Δused ≥ 0. Otherwise the segment is dropped.
@@ -286,6 +306,7 @@ calibrations(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NUL
 - **Path:** a new option `historyPath`, default `~/.local/share/opencode-tier-router/consumption.sqlite`. It is validated like `codexHome` (not inside `~/.claude` or `~/.codex`). `scripts/isolated.sh` sets it inside the isolated directory, so live tests never write to the real calibration data.
 - **Lazy open:** at the first flush or recompute while the runtime cloud switch is on.
   - It creates the directory, creates the file with mode **0600**, sets `PRAGMA journal_mode=WAL`, creates the schema and checks `schema_version`.
+  - **Additive v1 migration (revision 4):** a `busy` table without the `model` column gains it on this open — `PRAGMA table_info` check, then `BEGIN IMMEDIATE`, recheck under the write lock, `ALTER TABLE busy ADD COLUMN model TEXT`, commit. No `schema_version` bump (a bump would disable older recorders); transient locks ride the busy retry; the handle stays unpublished until initialization succeeds. Fresh schemas carry the column from the start.
   - Nothing is read or created while cloud is off. A missing file just means seeds.
 - **Cloud gate** (2026-12-17 Revision 1, unchanged): every enqueue, the lazy open and every recompute check the *runtime* switch. The only writes allowed after switching off are the `cloud_off` close-out described in §1.4.
 - **Retention:** on open, one `DELETE` per table for rows older than **90 days**, for all four observation and log tables. The count is logged only when > 0.
@@ -294,7 +315,7 @@ calibrations(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NUL
   | Table | Rows per day | 90-day total |
   |---|---|---|
   | `readings` | ≤ 3–4 k (throttled) | ~30 MB |
-  | `busy` | hundreds | under 1 MB (including `session_id` and its index, about 30 bytes per row) |
+  | `busy` | hundreds | under 1 MB (including `session_id` and its index, about 30 bytes per row; `model` adds a `formatModel` string, ≤ 160 chars, mostly NULL) |
   | `events` | a handful | negligible |
   | `calibrations` | ≤ 12 per provider-window per hour while active | under 1 MB |
 
@@ -304,7 +325,7 @@ calibrations(ts_ms INTEGER NOT NULL, provider TEXT NOT NULL, window TEXT NOT NUL
   |---|---|
   | Open fails (path, permissions, disk full, corrupt file) | No-op recorder for this generation, seeds, one log line naming the path. The file is never deleted or rewritten. |
   | Newer `schema_version` | Treated as unreadable: no-op, seeds. |
-  | Lock busy | Kept queued; one retry. |
+  | Lock busy | Kept queued; retried — one outstanding timer, re-armed on each failure — until the queue drains (the hardening pass, `487fc54`). |
   | Recompute throws | Keep the last cached calibration. |
   | Clock jump | Negative-Δt segments dropped. |
 
@@ -322,12 +343,14 @@ Built on the 2026-12-17 Task 3, extended. It runs read-only and never creates th
 
 - **Default:** a per-provider and per-window time table: read time, reading age, used %, reset, state, plan key.
 - **`--busy`:** subagent and primary hours per provider per day (aggregate; no session ids).
+- **`--busy --by-model`** (revision 4): the same aggregate grouped by the model the interval opened with. NULL is its own bucket (`–` in the table, `null` in JSON). The flag outside `--busy` is an error. Limitation, stated: hours are by the model **selected at open** — not consumption per model, and two tiers sharing a model are indistinguishable.
 - **`--intervals`** (revision 3): raw interval rows (start, end, provider, role, end reason, instance, session id), as a table or `--json`. This is the join-ready export for later attribution against `opencode.db`. No `--session` filter (YAGNI until the attribution tool exists).
 - **`--events`:** the mark and contradiction story.
 - **`--calibration`:** runs the **same** `burn.calibrate` over the DB at a chosen `--at` time, printing Q, Q5, basis, background and source. This reproduces exactly what the router used.
 - **`--landing`:** per weekly and 5-hour window instance, when usage first reached ≥ 99% (or the cap) against `resets_at`, and the % at the reset. This answers "did it land at ±30m?" and "why did the budget run dry?".
 - **Filters:** `--provider`, `--since/--until`. **Output:** `--json`.
 - An empty or missing DB prints one line ("no history yet") and exits 0.
+- **Legacy files (revision 4):** an un-migrated v1 file (no `busy.model`) renders `NULL AS model` — the reader projects, it never migrates.
 
 ### 1.10 Biases and failure modes of the measurement
 
@@ -427,11 +450,12 @@ Part A gives 1 / 1 / 1.
 - The schema is created with mode 0600 and WAL; `schema_version` is written; a newer version gives a no-op recorder.
 - Allowlisted columns only:
   - a dump contains session ids **only** in `busy.session_id`;
-  - it contains no model ids, detail text, tokens or URLs;
+  - routed model refs appear only in `busy.model` (revision 4); rejected values appear in no table and no log line; detail text, tokens and URLs appear nowhere;
   - a bad `plan_key` is stored as NULL;
   - a session id failing the pattern is stored as NULL, with the interval still recorded.
 - **Readings:** written only via `onReading`. The throttle: same values within 5 minutes → one row; a change in %, reset or plan → written; 5 minutes later → written.
-- **Busy:** open/close rows carrying the session id; a dispose close-out (`unload`); a `cloud_off` close-out.
+- **Busy:** open/close rows carrying the session id; a dispose close-out (`unload`); a `cloud_off` close-out; the routed model stored for valid refs, with open-time attribution (a re-start does not re-emit, a move carries the new model), invalid or absent → NULL with the row kept (revision 4).
+- **Migration (revision 4):** a populated pre-model v1 file gains the column on first open with existing rows kept; repeated opens are idempotent; old-style inserts without the column still work; a transient lock during migration retries, not fails; `schema_version > 1` is still rejected before any migration.
 - **Events:** unthrottled; the fixed kinds only.
 - **Cloud gate:** off → no file, no reads; on → resumes.
 - **Hooks:** never throw and never touch SQLite synchronously (the queue is drained only by the deferred flush).
@@ -449,6 +473,7 @@ Part A gives 1 / 1 / 1.
 - The `subagent` flag comes from `parentID`.
 - Interval transitions: start, idempotent re-start, move, finish, failure (catch path), expiry at `markedAt + maxRunning`.
 - `onBusy open` carries the session id, and a move opens the new interval with the same session id.
+- `started` forwards the routed model on the open emit (revision 4); the router passes the decision's model, never a tier synthetic.
 - `onReading` fires on fresh cloud reads only, never on cached snapshots.
 - `burn` comes from `calibration()`; `windowBaselines` are maintained.
 - A throwing hook never breaks `snapshot` or routing.
@@ -482,6 +507,7 @@ Part A gives 1 / 1 / 1.
 - Table shape and filters, `--json`, empty or missing file.
 - `--calibration` equals `burn.calibrate` on the same rows.
 - `--intervals --json` includes `session_id`; `--busy` does not.
+- `--by-model` (revision 4): variants split; the NULL bucket; totals reconcile with the ordinary `--busy`; outside `--busy` it is an error; a pre-migration file renders all-NULL without migrating.
 - `--landing` on a fixture week.
 
 `wiring.test.ts` stays unchanged (the protocol is untouched).
@@ -522,7 +548,7 @@ Implementing agent (when the code lands):
 O5 is answered: build it, integrated.
 
 **Answered:**
-- **N1 — Activity timeline: yes, with session ids** (revision 3). "Although lets add session ids for better attribution later on." The DB records when each routed cloud turn ran (start and end times, provider, subagent or primary) **and its OpenCode session id**, so the timeline can later be joined to `opencode.db`. There are no models and no content in this DB; it is kept 90 days locally, mode 0600.
+- **N1 — Activity timeline: yes, with session ids** (revision 3). "Although lets add session ids for better attribution later on." The DB records when each routed cloud turn ran (start and end times, provider, subagent or primary) **and its OpenCode session id**, so the timeline can later be joined to `opencode.db`. Revision 4 adds the routed model (`busy.model`, validated, interval-open attribution): there is no message content in this DB; it is kept 90 days locally, mode 0600.
 
 **Open at their defaults, unchanged by this revision:**
 - **O1 — outside use of the same accounts.** *[Default: background correction only.]*
@@ -539,13 +565,13 @@ Write one plan (superpowers:writing-plans) on `feat/capacity-redesign` with one 
 1. **`src/burn.ts`.** The pure `calibrate` over row fixtures: segments, busy integration across instances, decay, background, shrinkage, plan change, clamps, overrides.
 2. **`src/history.ts`.** The recorder (`bun:sqlite`):
    - schema v1, 0600, WAL, lazy open, the runtime cloud gate, the allowlist;
-   - the readings throttle, busy open/close with `session_id` (pattern-checked, indexed), events, the `calibrations` log;
+   - the readings throttle, busy open/close with `session_id` (pattern-checked, indexed), events, the `calibrations` log; `busy.model` with its boundary validation and the additive v1 migration (revision 4);
    - the queue with its deferred coalesced flush, the 50 ms lock wait with one retry, the bounded queue;
    - 90-day retention, the no-op fallback, `calibration()` with recompute ≤ every 5 min.
 
    Includes the real-contention test (the 2026-12-17 Task 1, extended).
 3. **Board and router emission.**
-   - `started(…, { subagent })`;
+   - `started(…, { subagent, model })` — the model forwarded on the open emit (revision 4);
    - busy interval transitions, carrying the session id on `open`, including expiry at `markedAt + maxRunning`;
    - `onReading` on fresh cloud reads;
    - `onEvent` at the real transitions, plus `quota_error` from the router;
@@ -560,13 +586,14 @@ Write one plan (superpowers:writing-plans) on `feat/capacity-redesign` with one 
    - Dispose: close intervals, flush, close the DB. `/router cloud off`: the close-out.
    - `isolated.sh` sets `historyPath` inside the isolated directory.
 6. **`src/pacing.ts`.** The Part 2 formula, B3, and B4 in `fiveHourPace`. Tests: plan scaling, invariants, landing and 5-hour simulations.
-7. **`scripts/consumption-history.ts`.** The reader with `--busy`, `--intervals` (revision 3), `--events`, `--calibration`, `--landing` and `--json`. (The 2026-12-17 Task 3, extended.)
+7. **`scripts/consumption-history.ts`.** The reader with `--busy` (+ `--by-model`, revision 4), `--intervals` (revision 3), `--events`, `--calibration`, `--landing` and `--json`. (The 2026-12-17 Task 3, extended.)
 8. **Docs and live check** (the 2026-12-17 Task 4, extended).
    - README, skill, and comments.
    - After release, confirm the DB at the default path:
      - mode 0600, growing with activity;
-     - an allowlist grep over a dump for `key|token|bearer|http|@` and for model-id fragments (`claude-|gpt-|qwen|opus|sonnet`) finds nothing;
+     - column-aware allowlist queries (revision 4 — the blanket dump-grep false-positives on `PRIMARY KEY`/`plan_key`): model refs appear only in `busy.model` and match the allowlist; `readings`, `events`, `calibrations` and the other `busy` columns hold none;
      - `ses_` appears, and only in `busy.session_id` (revision 3);
+     - `--busy --by-model` shows non-NULL models with plausible hours after a few cloud turns (revision 4);
      - `--calibration` shows plausible Q and Q5 after a few subagent-hours.
    - Record the first measured values in this spec.
 
