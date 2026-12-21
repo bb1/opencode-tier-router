@@ -55,6 +55,8 @@ export type ProviderState = {
   creditRemainingUSD?: number
   /** The claude usage-credit pool is out; the credit-gated models (fable) are unavailable. Set by the claude source; opus/sonnet are unaffected. */
   creditsExhausted?: boolean
+  /** The provider's plan identity when its source reports one (openai `plan_type`, the claude credentials tier): calibration decays evidence when it changes. Set by the sources (task 4). */
+  planKey?: string
   running: number
   /** The host-reported busy count for this snapshot, when the provider has a host status source; merged into `running` by max(). */
   hostBusy?: number
