@@ -44,10 +44,10 @@ const fixture = () => {
     db
       .query("INSERT INTO readings(read_at_ms, ts_ms, provider, window, used_pct, resets_at_ms, state, plan_key) VALUES(?,?,?,?,?,?,?,?)")
       .run(r.at, r.at, r.provider, r.window, r.usedPct ?? null, r.resetsAtMs ?? null, r.state ?? "ok", r.planKey ?? null)
-  const insertBusy = (r: { id: string; provider: string; role: string; startMs: number; endMs?: number; endReason?: string; sessionId?: string }) =>
+  const insertBusy = (r: { id: string; provider: string; role: string; startMs: number; endMs?: number; endReason?: string; sessionId?: string; model?: string | null }) =>
     db
-      .query("INSERT INTO busy(id, session_id, instance, provider, role, start_ms, end_ms, end_reason) VALUES(?,?,?,?,?,?,?,?)")
-      .run(r.id, r.sessionId ?? null, "fixture", r.provider, r.role, r.startMs, r.endMs ?? null, r.endReason ?? null)
+      .query("INSERT INTO busy(id, session_id, instance, provider, role, start_ms, end_ms, end_reason, model) VALUES(?,?,?,?,?,?,?,?,?)")
+      .run(r.id, r.sessionId ?? null, "fixture", r.provider, r.role, r.startMs, r.endMs ?? null, r.endReason ?? null, r.model ?? null)
   const insertEvent = (r: { at: number; provider: string; kind: string }) =>
     db.query("INSERT INTO events(ts_ms, provider, kind) VALUES(?,?,?)").run(r.at, r.provider, r.kind)
   return { dir, path, db, insertReading, insertBusy, insertEvent }
@@ -291,4 +291,112 @@ test("--calibration includes intervals that straddle --at: they were open at the
   const withoutStraddle = calibrate({ readings: readingsIn, busy: baseBusy, ...opts })
   expect(weekly.basisH).toBeCloseTo(withStraddle["openai"]!.weekly!.basisH, 2) // the CLI rounds to 3 decimals
   expect(weekly.basisH).toBeGreaterThan(withoutStraddle["openai"]!.weekly!.basisH + 0.1)
+})
+
+// ---- revision 4: --busy --by-model ----
+
+type BusyModelRow = { provider: string; day: string; model: string | null; subagentH: number; primaryH: number; intervals: number }
+
+const byModelRows = (path: string, extra: string[] = [], now = T0): BusyModelRow[] =>
+  jsonOf<BusyModelRow[]>(cli(["--path", path, "--json", "--busy", "--by-model", ...extra], now).text)
+
+test("--by-model splits intervals by the model selected at open", () => {
+  const f = fixture()
+  const A = "openai/gpt-6.3-astra#medium"
+  const B = "openai/gpt-6.3-astra#high"
+  f.insertBusy({ id: "m1", provider: "openai", role: "subagent", startMs: T0 - 3 * HOUR, endMs: T0 - 2 * HOUR, endReason: "idle", model: A })
+  f.insertBusy({ id: "m2", provider: "openai", role: "subagent", startMs: T0 - 2 * HOUR, endMs: T0 - HOUR, endReason: "idle", model: A })
+  f.insertBusy({ id: "m3", provider: "openai", role: "subagent", startMs: T0 - HOUR, endMs: T0, endReason: "idle", model: B })
+  f.insertBusy({ id: "m4", provider: "openai", role: "subagent", startMs: T0 - 4 * HOUR, endMs: T0 - 3 * HOUR, endReason: "idle" }) // model NULL
+  const rows = byModelRows(f.path)
+  expect(rows).toHaveLength(3)
+  const nullRow = rows.find((r) => r.model === null)!
+  expect(nullRow.subagentH).toBe(1)
+  expect(nullRow.intervals).toBe(1)
+  const a = rows.find((r) => r.model === A)!
+  expect(a.subagentH).toBe(2)
+  expect(a.intervals).toBe(2)
+  const b = rows.find((r) => r.model === B)!
+  expect(b.subagentH).toBe(1)
+  expect(b.intervals).toBe(1)
+  for (const r of rows) expect(r.primaryH).toBe(0)
+})
+
+test("the NULL model is its own bucket, rendered – in the table and null in JSON", () => {
+  const f = fixture()
+  f.insertBusy({ id: "n1", provider: "openai", role: "subagent", startMs: T0 - HOUR, endMs: T0, endReason: "idle" })
+  f.insertBusy({ id: "n2", provider: "openai", role: "subagent", startMs: T0 - 2 * HOUR, endMs: T0 - HOUR, endReason: "idle", model: "openai/gpt-5#low" })
+  const table = cli(["--path", f.path, "--busy", "--by-model"]).text
+  expect(table).toContain("model") // the column header
+  expect(table.split("\n").find((l) => l.includes("openai") && l.includes("–"))).toBeDefined()
+  const json = jsonOf<Array<unknown>>(cli(["--path", f.path, "--json", "--busy", "--by-model"]).text)
+  expect(json).toHaveLength(2)
+  expect(byModelRows(f.path).find((r) => r.model === null)!.subagentH).toBe(1)
+})
+
+test("by-model hours reconcile with the ordinary --busy totals", () => {
+  const f = fixture()
+  f.insertBusy({ id: "r1", provider: "openai", role: "subagent", startMs: T0 - 3 * HOUR, endMs: T0 - 2 * HOUR, endReason: "idle", model: "openai/gpt-a#low" })
+  f.insertBusy({ id: "r2", provider: "openai", role: "subagent", startMs: T0 - 2 * HOUR, endMs: T0 - HOUR, endReason: "idle", model: "openai/gpt-b#low" })
+  f.insertBusy({ id: "r3", provider: "openai", role: "primary", startMs: T0 - HOUR, endMs: T0, endReason: "idle" })
+  const plain = jsonOf<Array<{ subagentH: number; primaryH: number; intervals: number }>>(cli(["--path", f.path, "--json", "--busy"]).text)
+  const byModel = byModelRows(f.path)
+  expect(plain).toHaveLength(1)
+  expect(byModel).toHaveLength(3)
+  expect(byModel.reduce((s, r) => s + r.subagentH, 0)).toBe(plain[0]!.subagentH)
+  expect(byModel.reduce((s, r) => s + r.primaryH, 0)).toBe(plain[0]!.primaryH)
+  expect(byModel.reduce((s, r) => s + r.intervals, 0)).toBe(plain[0]!.intervals)
+})
+
+test("--by-model outside --busy is an error", () => {
+  const f = fixture()
+  for (const view of ["--intervals", "--events", "--calibration", "--landing"]) {
+    const r = cli(["--path", f.path, "--by-model", view])
+    expect(r.code).toBe(1)
+    expect(r.text).toContain("--by-model applies to --busy only")
+  }
+  const noView = cli(["--path", f.path, "--by-model"])
+  expect(noView.code).toBe(1)
+  expect(noView.text).toContain("--by-model applies to --busy only")
+})
+
+test("filters and the open-interval cap apply to by-model rows", () => {
+  const f = fixture()
+  f.insertBusy({ id: "o1", provider: "openai", role: "subagent", startMs: T0 - 2 * HOUR, model: "openai/gpt-a#low" }) // open: capped at start + 120m = now
+  f.insertBusy({ id: "o2", provider: "openai", role: "subagent", startMs: T0 - 3 * HOUR, endMs: T0 - 2 * HOUR, endReason: "idle", model: "openai/gpt-b#low" })
+  f.insertBusy({ id: "o3", provider: "claude-agent", role: "subagent", startMs: T0 - HOUR, endMs: T0, endReason: "idle", model: "claude-agent/claude-fable-5-2[1m]#medium" })
+  f.insertBusy({ id: "s1", provider: "openai", role: "subagent", startMs: T0 - 30 * MIN, endMs: T0 - 15 * MIN, endReason: "idle", model: "openai/gpt-c#low" })
+  const all = byModelRows(f.path)
+  expect(all).toHaveLength(4)
+  expect(all.find((r) => r.model === "openai/gpt-a#low")!.subagentH).toBe(2) // the crash cap, not an open span
+  const only = byModelRows(f.path, ["--provider", "claude-agent"])
+  expect(only).toHaveLength(1)
+  expect(only[0]!.model).toBe("claude-agent/claude-fable-5-2[1m]#medium")
+  // --since is inclusive (start_ms >= X): T0-45m admits s1 (T0-30m) and excludes o3 (T0-60m).
+  const since = byModelRows(f.path, ["--since", String(T0 - 45 * MIN)])
+  expect(since).toHaveLength(1)
+  expect(since[0]!.model).toBe("openai/gpt-c#low")
+})
+
+test("a pre-migration v1 file renders all-NULL models without migrating it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tier-router-reader-"))
+  dirs.push(dir)
+  const path = join(dir, "legacy.sqlite")
+  const db = new Database(path)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS busy(id TEXT PRIMARY KEY, session_id TEXT, instance TEXT NOT NULL, provider TEXT NOT NULL, role TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER, end_reason TEXT);
+    INSERT INTO meta(key, value) VALUES('schema_version', '1');
+    INSERT INTO busy(id, session_id, instance, provider, role, start_ms, end_ms, end_reason) VALUES('l1', NULL, 'legacy', 'openai', 'subagent', ${T0 - HOUR}, ${T0}, 'idle');
+  `)
+  db.close()
+  const rows = byModelRows(path)
+  expect(rows).toHaveLength(1)
+  expect(rows[0]!.model).toBeNull()
+  expect(rows[0]!.subagentH).toBe(1)
+  // read-only in, read-only out: the reader never migrates
+  const check = new Database(path, { readonly: true })
+  const cols = check.query("SELECT name FROM pragma_table_info('busy') WHERE name='model'").all()
+  check.close()
+  expect(cols).toHaveLength(0)
 })

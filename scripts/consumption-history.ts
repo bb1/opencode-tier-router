@@ -16,6 +16,9 @@
  *   --busy       subagent and primary hours per provider per day — the aggregate, WITHOUT session
  *                ids (revision 3: they live in --intervals only). Open intervals count to now,
  *                capped at maxRunningMs, the same crash bound calibrate uses.
+ *   --by-model   (with --busy only) groups the same aggregate by the model the interval opened
+ *                with; NULL is its own bucket. Limitation: hours by the model SELECTED at open —
+ *                not consumption per model, and two tiers sharing a model are indistinguishable.
  *   --intervals  the raw interval rows — id, start, end, provider, role, end reason, instance,
  *                session id — as a table or --json. The join-ready export for later attribution
  *                against opencode.db.
@@ -54,6 +57,7 @@ export type Args = {
   json: boolean
   at: number
   maxRunningMs: number
+  byModel?: boolean
 }
 
 /** ISO or milliseconds; NaN when neither parses. */
@@ -96,6 +100,8 @@ export function parseArgs(argv: string[], now: number): { args?: Args; error?: s
       const n = Number(argv[++i])
       if (!Number.isFinite(n) || n <= 0) return { error: "--max-running-minutes: not a positive number" }
       args.maxRunningMs = n * MIN
+    } else if (a === "--by-model") {
+      args.byModel = true
     } else if (a.startsWith("--") && (VIEWS as readonly string[]).includes(a.slice(2))) {
       views++
       args.view = a.slice(2) as View
@@ -104,6 +110,7 @@ export function parseArgs(argv: string[], now: number): { args?: Args; error?: s
     }
   }
   if (views > 1) return { error: "pick one view: --busy, --intervals, --events, --calibration or --landing" }
+  if (args.byModel && args.view !== "busy") return { error: "--by-model applies to --busy only" }
   return { args }
 }
 
@@ -174,26 +181,33 @@ export function readingsView(db: Database, args: Args, now: number): Row[] {
 
 export function busyView(db: Database, args: Args, now: number): Row[] {
   const w = where("start_ms", args)
-  const rows = db.query(`SELECT id, provider, role, start_ms, end_ms FROM busy ${w.sql} ORDER BY start_ms`).all(...w.params) as Array<Omit<BusyRec, "end_reason" | "instance" | "session_id">>
-  const agg = new Map<string, { subagentH: number; primaryH: number; intervals: number }>()
+  // A pre-migration v1 file has no model column: project NULL, never migrate (the reader is read-only).
+  const hasModel = db.query("SELECT name FROM pragma_table_info('busy') WHERE name='model'").get() != null
+  const modelCol = hasModel ? "model" : "NULL AS model"
+  const rows = db.query(`SELECT id, provider, role, start_ms, end_ms, ${modelCol} FROM busy ${w.sql} ORDER BY start_ms`).all(...w.params) as Array<Omit<BusyRec, "end_reason" | "instance" | "session_id"> & { model: string | null }>
+  const agg = new Map<string, { subagentH: number; primaryH: number; intervals: number; model: string | null }>()
   for (const r of rows) {
     // An open interval counts to now, capped at maxRunningMs — the same crash bound calibrate uses.
     const end = r.end_ms ?? Math.min(now, r.start_ms + args.maxRunningMs)
     const hours = Math.max(0, end - r.start_ms) / HOUR
     const day = new Date(r.start_ms).toISOString().slice(0, 10)
-    const key = `${r.provider}\u0000${day}`
-    const cell = agg.get(key) ?? { subagentH: 0, primaryH: 0, intervals: 0 }
+    // --by-model groups by the model selected at interval open; NULL is its own bucket (sentinel \u0001).
+    const model = args.byModel ? r.model ?? null : null
+    const key = args.byModel ? `${r.provider}\u0000${day}\u0000${model ?? "\u0001"}` : `${r.provider}\u0000${day}`
+    const cell = agg.get(key) ?? { subagentH: 0, primaryH: 0, intervals: 0, model }
     if (r.role === "subagent") cell.subagentH += hours
     else cell.primaryH += hours
     cell.intervals++
     agg.set(key, cell)
   }
-  return [...agg.entries()]
-    .map(([key, c]) => {
-      const sep = key.indexOf("\u0000")
-      return { provider: key.slice(0, sep), day: key.slice(sep + 1), subagentH: round(c.subagentH), primaryH: round(c.primaryH), intervals: c.intervals }
-    })
-    .sort((a, b) => a.day.localeCompare(b.day) || a.provider.localeCompare(b.provider))
+  // Sort on the typed key parts before boxing into Row, so the comparator stays string-typed.
+  const entries = [...agg.entries()].map(([key, c]) => ({ parts: key.split("\u0000"), c }))
+  entries.sort((x, y) => x.parts[1]!.localeCompare(y.parts[1]!) || x.parts[0]!.localeCompare(y.parts[0]!))
+  return entries.map(({ parts, c }) => {
+    const row: Row = { provider: parts[0]!, day: parts[1]!, subagentH: round(c.subagentH), primaryH: round(c.primaryH), intervals: c.intervals }
+    if (args.byModel) row.model = parts[2] === "\u0001" ? null : parts[2]!
+    return row
+  })
 }
 
 export function intervalsView(db: Database, args: Args): Row[] {
@@ -329,7 +343,7 @@ export function run(argv: string[], out: (line: string) => void, now: () => numb
   const parsed = parseArgs(argv, now())
   if (parsed.error !== undefined || parsed.args === undefined) {
     out(`consumption-history: ${parsed.error ?? "bad arguments"}`)
-    out("usage: bun scripts/consumption-history.ts [--path <sqlite>] [--provider <id>] [--since <ISO|ms>] [--until <ISO|ms>] [--json] [--max-running-minutes <n>] [--busy|--intervals|--events|--calibration [--at <ms>]|--landing]")
+    out("usage: bun scripts/consumption-history.ts [--path <sqlite>] [--provider <id>] [--since <ISO|ms>] [--until <ISO|ms>] [--json] [--max-running-minutes <n>] [--by-model (with --busy)] [--busy|--intervals|--events|--calibration [--at <ms>]|--landing]")
     return 1
   }
   const args = parsed.args
