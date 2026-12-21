@@ -328,8 +328,8 @@ term is the absorption **ceiling**: a provider tops out around 7 slots (8 for op
 never race to 15. Claude's general slots pace to its 80% landing limit (the architect reserve), openai
 to 100%. Three rules back it:
 
-- **5-hour buffer:** a cloud provider at or over its 5-hour cap — 100% for `openai` (its full window:
-  the free workhorse and the architect's model), 80% for everyone else including `claude-agent` — is
+- **5-hour buffer:** a cloud provider at or over its 5-hour cap — 100% for every provider by
+  default, `claude-agent` at 80% (its headroom reserve; the 80–100% band stays architect-only) — is
   blocked for every tier until the window's last 15 minutes, when the remainder may be spent (it
   expires at reset).
 - **Landing, not bursting:** the weekly budget is paced to run out right around the weekly reset; on

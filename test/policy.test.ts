@@ -35,12 +35,13 @@ function expectRefuse(d: ReturnType<typeof choose>): string {
   return d.kind === "refuse" ? d.message : ""
 }
 
-test("fiveHourBuffer caps openai at 100 and everyone else (claude included) at 80 (owner 2026-12-21)", () => {
+test("fiveHourBuffer caps claude-agent at 80 (headroom reserve) and everyone else at 100 (owner 2026-12-21, flipped)", () => {
   const with5h = (pct: number) =>
     p("cloud", "ok", { usedPct: pct, windows: [{ name: "5-hour", usedPct: pct, lengthMs: 5 * 3_600_000, resetsAt: AT + 2 * 3_600_000 }] })
   expect(fiveHourBuffer(with5h(79), AT, "claude-agent")).toBeUndefined() // 79 < 80: still eligible
   expect(fiveHourBuffer(with5h(80), AT, "claude-agent")).toBeDefined() // 80 >= 80: blocked
-  expect(fiveHourBuffer(with5h(99), AT, "openai")).toBeUndefined() // 99 < 100: OAI spends its full window
+  expect(fiveHourBuffer(with5h(90), AT, "openrouter")).toBeUndefined() // flipped default: 90 < 100
+  expect(fiveHourBuffer(with5h(99), AT, "openai")).toBeUndefined() // 99 < 100: the default target
   expect(fiveHourBuffer(with5h(100), AT, "openai")).toBeDefined() // 100 >= 100: blocked
 })
 
@@ -678,9 +679,9 @@ test("quiet hours: a refusal names the quiet provider with its window", () => {
   expect(msg).not.toContain("slots busy")
 })
 
-// ---- 5-hour buffer gate (owner rule, design item 10): every provider except openai is blocked at
-// 80% used on its 5-hour window; openai spends its full window (owner 2026-12-21), so it gates at
-// 100%. These tests gate a claude-agent entry, which keeps the standing 80% cap. ----
+// ---- 5-hour buffer gate (owner rule, design item 10, flipped 2026-12-21): 100% is the default
+// 5-hour target for every provider; claude-agent keeps a headroom reserve and gates at 80%. These
+// tests gate a claude-agent entry (the reserve) and openai entries (the default). ----
 
 const w5 = (pct: number, resetsInMin: number | null): { name: string; usedPct: number; resetsAt?: number; lengthMs: number } => ({
   name: "5-hour", usedPct: pct, ...(resetsInMin === null ? {} : { resetsAt: AT + resetsInMin * 60_000 }), lengthMs: 5 * 3_600_000,
@@ -724,7 +725,7 @@ test("5h buffer: missing resetsAt never releases (fail closed)", () => {
   expect(expectRefuse(choose(gateTier, s, opts))).toContain("5h buffer 84% used")
 })
 
-test("5h buffer: openai spends its full window — 99% is not buffer-blocked (owner 2026-12-21)", () => {
+test("5h buffer: 99% is not buffer-blocked — 100% is the default target (owner 2026-12-21, flipped)", () => {
   const oaiTier = tier("oaiTier", [{ model: "openai/sol#medium", ceiling: 100 }], "basalt/q#xhigh")
   const s = snap(true, { openai: p("cloud", "ok", { usedPct: 99, windows: [w5(99, 40)] }), basalt: p("local", "down") })
   expectRoute(choose(oaiTier, s, opts), "openai/sol#medium")
@@ -746,7 +747,7 @@ test("5h buffer: a full weekly window alone does not fire the gate", () => {
   expectRoute(choose(senior, s, opts), "openai/sol#medium")
 })
 
-test("5h buffer: claude-agent windows gate too (at its 80% cap, owner 2026-12-21)", () => {
+test("5h buffer: claude-agent windows gate too (at its 80% headroom reserve, owner 2026-12-21 flipped)", () => {
   const cl = tier("cl", [{ model: "claude-agent/opus#high", ceiling: 90 }], "basalt/q#xhigh")
   const s = snap(true, {
     "claude-agent": p("cloud", "ok", { usedPct: 80, windows: [w5(80, 40)] }),

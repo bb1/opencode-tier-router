@@ -77,14 +77,15 @@ test("5-hour at 80 is conserve; 79 is normal (buffered providers)", () => {
   expect(at79.status === "paced" && at79.windows[0]!.mode).toBe("normal")
 })
 
-test("the 5-hour conserve threshold is 100 for openai and 80 for everyone else (claude included)", () => {
+test("the 5-hour conserve threshold is 100 by default and 80 for claude-agent (headroom reserve)", () => {
   const modeOf = (id: string, pct: number) => {
     const pr = report({ [id]: cloud({ usedPct: pct, windows: [five(pct, 2 * HOUR)] }) }).providers[id]!
     return pr.status === "paced" ? pr.windows[0]!.mode : "none"
   }
-  expect(modeOf("claude-agent", 79)).toBe("normal") // 79 < 80
+  expect(modeOf("claude-agent", 79)).toBe("normal") // 79 < 80: the reserve
   expect(modeOf("claude-agent", 80)).toBe("conserve") // 80 >= 80
-  expect(modeOf("openai", 99)).toBe("normal") // 99 < 100: OAI spends its full window
+  expect(modeOf("openrouter", 90)).toBe("normal") // flipped default: 90 < 100
+  expect(modeOf("openai", 99)).toBe("normal") // 99 < 100: the default target
   expect(modeOf("openai", 100)).toBe("conserve") // 100 >= 100
 })
 
