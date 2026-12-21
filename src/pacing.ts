@@ -4,10 +4,14 @@
  * routing authority) and nothing is fetched. Recommendations name destinations via `choose()`.
  *
  * The weekly window ramps a target from 0% to 80% over its first six days (owner decision: 20
- * points are reserved for the final day), then from 80% to 100% across the last 24 hours. The
- * 5-hour window is conserve at 80% used (the owner's buffer rule, enforced in policy.ts) or when
- * a previous reading projects exhaustion before the reset. Unreliable readings degrade to
- * blocked/unavailable/unknown and never to acceleration.
+ * points are reserved for the final day), then from 80% to 100% across the last 24 hours; on the
+ * final day the conserve band tapers to 0 at the reset. The 5-hour window is conserve at the
+ * provider's 5-hour cap (policy.ts) or when a previous reading projects exhaustion before the
+ * reset. Unreliable readings degrade to blocked/unavailable/unknown and never to acceleration.
+ *
+ * Per-provider cloud slots are min(weekly landing demand, 5-hour absorption) — the burn that puts
+ * the weekly budget back on its landing curve at the reset, bounded by what the 5-hour window can
+ * take. See docs/superpowers/specs/2026-12-21-burst-pacing-design.md.
  */
 import { choose, fiveHourCapFor, formatReset } from "./policy.ts"
 import { formatModel, isCloud, type Options, type ProviderState, type Snapshot, type Tier, type UsageWindow } from "./types.ts"
@@ -19,15 +23,18 @@ const STALE_MS = 10 * 60_000
 const TARGET_PCT = 80
 const RAMP_DAYS = 6
 
-// Per-provider cloud slots (owner 2026-12-21, approach c — time-aware demand shaping). Headroom to
-// the binding hard cap buys a base number of slots; a provider behind its weekly target as the reset
-// nears gets a catch-up boost toward the ceiling. All constants are initial values to tune live.
-const ROOM_PER_SLOT = 13 // headroom points that buy one slot
+// Per-provider cloud slots (owner 2026-12-21): min(weekly landing demand, 5-hour absorption),
+// floored at 1 and capped at 15 — docs/superpowers/specs/2026-12-21-burst-pacing-design.md. Every
+// constant is an initial value to tune live; Q is calibrated from the consumption DB.
+const ROOM_PER_SLOT = 13 // 5-hour headroom points that buy one slot of absorption
 const MAX_SLOTS = 15 // hard ceiling: "more than 15 probably makes no sense" (owner)
-const CATCHUP_WINDOW_H = 24 // the boost only operates inside the weekly window's last day
-const WEEKLY_RELEASE_H = 3 // final-burst release: inside the last 3 hours the weekly target is 100
-const DEFICIT_PER_SLOT = 4 // points of weekly deficit that buy one catch-up slot
-const URGENCY_PER_SLOT_H = 4 // hours of reset proximity that buy one catch-up slot
+const DEFAULT_PCT_PER_SLOT_H = 3 // Q: weekly %-points one busy subagent burns per hour (seed)
+const WEEKLY_PCT_PER_SLOT_H: Record<string, number> = {} // per-provider Q overrides, once measured
+const WEEKLY_HORIZON_H = 5 // how fast a deficit is closed: the landing-rate horizon mid-week
+const LANDING_TOLERANCE_H = 0.5 // horizon floor = the owner's ±30m; caps the end-of-window burst
+const CONSERVE_BAND_PCT = 5 // the weekly conserve band, tapering to 0 at the reset on the final day
+const DEFAULT_LANDING_LIMIT = 100 // where a provider's weekly landing aims
+const WEEKLY_LANDING_PCT: Record<string, number> = { "claude-agent": 80 } // claude's architect reserve; others land at 100
 
 export type PaceMode = "normal" | "conserve" | "burst"
 
@@ -39,6 +46,8 @@ export type WindowPace = {
   mode: PaceMode
   daysLeft?: number
   allowancePerDayPct?: number
+  /** The window's stated length; the weekly landing curve needs it to place the ramp's start. */
+  lengthMs?: number
 }
 
 export type ProviderPace =
@@ -65,7 +74,7 @@ export function pacingReport(snap: Snapshot, opts: Options): PacingReport {
     providers[id] = providerPace(st, snap, id)
   }
   const slots: Record<string, number> = {}
-  for (const [id, p] of Object.entries(providers)) slots[id] = slotsFor(p, id, snap.at)
+  for (const [id, p] of Object.entries(providers)) slots[id] = slotsFor(p, id, snap.at, opts)
   const cloudSlotsTotal = Math.min(MAX_SLOTS, Object.values(slots).reduce((sum, n) => sum + n, 0))
   const tiers = Object.keys(opts.tiers)
     .sort()
@@ -102,17 +111,28 @@ export function windowPace(w: UsageWindow, st: ProviderState, at: number, provid
   return undefined // a scoped cap or an unknown shape: not a pacing window
 }
 
+/** The weekly ramp target at instant τ: 0→80 over days 1–6, 80→100 across the final day, 100 at/past the reset. */
+function weeklyTargetAt(resetsAt: number, lengthMs: number | undefined, tau: number): number {
+  const leftMs = resetsAt - tau
+  if (leftMs <= 0) return 100
+  if (leftMs < DAY) return TARGET_PCT + (100 - TARGET_PCT) * ((DAY - leftMs) / DAY)
+  const elapsedDays = Math.max(0, (tau - (resetsAt - (lengthMs ?? WEEK))) / DAY)
+  return TARGET_PCT * Math.min(1, elapsedDays / RAMP_DAYS)
+}
+
 function weeklyPace(w: UsageWindow, used: number, at: number): WindowPace {
   const resetsAt = w.resetsAt!
   const leftMs = resetsAt - at
   const days = Math.max(1, Math.ceil(leftMs / DAY))
   const finalDay = leftMs < DAY
-  const elapsedDays = Math.max(0, (at - (resetsAt - (w.lengthMs ?? WEEK))) / DAY)
-  const target = finalDay ? TARGET_PCT + (100 - TARGET_PCT) * ((DAY - leftMs) / DAY) : TARGET_PCT * Math.min(1, elapsedDays / RAMP_DAYS)
+  const target = weeklyTargetAt(resetsAt, w.lengthMs, at)
   const allowance = finalDay ? undefined : Math.max(0, TARGET_PCT - used) / days
-  let mode: PaceMode = used > target + 5 ? "conserve" : "normal"
+  // The conserve band tapers to 0 at the reset on the final day, so the conserve line meets 100%
+  // exactly at the reset instead of letting a provider run out ~6 hours early (§A5).
+  const band = CONSERVE_BAND_PCT * Math.min(1, Math.max(0, leftMs / HOUR) / 24)
+  let mode: PaceMode = used > target + band ? "conserve" : "normal"
   if (mode === "normal" && finalDay && used < 100) mode = "burst"
-  return { name: w.name, usedPct: used, resetsAt, targetPct: target, mode, daysLeft: days, ...(allowance === undefined ? {} : { allowancePerDayPct: allowance }) }
+  return { name: w.name, usedPct: used, resetsAt, targetPct: target, mode, daysLeft: days, ...(allowance === undefined ? {} : { allowancePerDayPct: allowance }), ...(w.lengthMs === undefined ? {} : { lengthMs: w.lengthMs }) }
 }
 
 function fiveHourPace(w: UsageWindow, used: number, at: number, st: ProviderState, providerID: string): WindowPace {
@@ -126,33 +146,47 @@ function fiveHourPace(w: UsageWindow, used: number, at: number, st: ProviderStat
   return { name: w.name, usedPct: used, resetsAt, targetPct: 100, mode }
 }
 
+const landingLimitFor = (providerID: string): number => WEEKLY_LANDING_PCT[providerID] ?? DEFAULT_LANDING_LIMIT
+const pctPerSlotH = (providerID: string): number => WEEKLY_PCT_PER_SLOT_H[providerID] ?? DEFAULT_PCT_PER_SLOT_H
+
+/** The weekly landing curve at τ: the ramp capped at the provider's landing limit L (claude 80, others 100). */
+function landingCurve(weekly: WindowPace, providerID: string, tau: number): number {
+  return Math.min(landingLimitFor(providerID), weeklyTargetAt(weekly.resetsAt!, weekly.lengthMs, tau))
+}
+
 /**
- * Per-provider cloud slots (owner 2026-12-21, approach c — time-aware demand shaping). Headroom to
- * the binding hard cap — the tighter of the 5-hour cap and the weekly room — buys a base; a
- * catch-up boost lifts a provider that is behind its weekly target as the weekly reset nears, toward
- * the 15 ceiling. A blocked / unavailable / unknown provider gets 0: nothing may be dispatched there.
+ * The weekly %-points per hour that put the provider back on its landing curve h hours from now (§A2).
+ * h is the time left, clamped to [±30m, 5h]: mid-week it is the ramp slope plus any deficit spread
+ * over 5 hours; inside the last 5 hours it is exactly "what is left ÷ the time left" — exhaust on time.
  */
-function slotsFor(p: ProviderPace, providerID: string, at: number): number {
+function neededRate(weekly: WindowPace, providerID: string, now: number): number {
+  const resetsAt = weekly.resetsAt!
+  const hoursLeft = Math.max(0, (resetsAt - now) / HOUR)
+  const h = Math.min(Math.max(hoursLeft, LANDING_TOLERANCE_H), WEEKLY_HORIZON_H)
+  return Math.max(0, landingCurve(weekly, providerID, now + h * HOUR) - weekly.usedPct) / h
+}
+
+const clampSlots = (n: number): number => Math.min(MAX_SLOTS, Math.max(1, n))
+
+/**
+ * Per-provider cloud slots (owner 2026-12-21): min(weekly landing demand, 5-hour absorption), floored
+ * at 1 and capped at MAX_SLOTS — docs/superpowers/specs/2026-12-21-burst-pacing-design.md §A3. A
+ * blocked / unavailable / unknown provider, or the paid overflow provider, gets 0; a contradicted
+ * (recovery-unverified) provider gets 1 and is never accelerated. The 5-hour room term is the
+ * absorption CEILING (a provider tops out at ~7, openai ~8); the weekly demand can never ask for more
+ * than the remaining budget can fund over the ±30m floor.
+ */
+function slotsFor(p: ProviderPace, providerID: string, at: number, opts: Options): number {
   if (p.status !== "paced") return 0
+  if (providerID === opts.overflow.provider) return 0 // paid overflow is never a consumption target
+  if (p.contradiction !== undefined) return 1 // never accelerate an unverified recovery
   const five = p.windows.find((w) => w.name === "5-hour")
+  const absorb = Math.ceil(Math.max(0, fiveHourCapFor(providerID) - (five?.usedPct ?? 0)) / ROOM_PER_SLOT)
   const weekly = p.windows.find((w) => w.name === "weekly")
-  const used5h = five?.usedPct ?? 0
-  const usedW = weekly?.usedPct ?? 0
-  const room = Math.min(Math.max(0, fiveHourCapFor(providerID) - used5h), Math.max(0, 100 - usedW))
-  const base = Math.min(MAX_SLOTS, Math.max(1, Math.ceil(room / ROOM_PER_SLOT)))
-  let boost = 0
-  if (weekly?.resetsAt !== undefined) {
-    const hoursLeft = Math.max(0, (weekly.resetsAt - at) / HOUR)
-    if (hoursLeft <= CATCHUP_WINDOW_H) {
-      // Final-burst release: inside the last WEEKLY_RELEASE_H hours the weekly target is 100 — spend it all.
-      const targetW = hoursLeft <= WEEKLY_RELEASE_H ? 100 : weekly.targetPct
-      const deficit = Math.max(0, targetW - usedW)
-      if (deficit > 0) {
-        boost = Math.min(MAX_SLOTS - 1, Math.ceil(deficit / DEFICIT_PER_SLOT) + Math.ceil((CATCHUP_WINDOW_H - hoursLeft) / URGENCY_PER_SLOT_H))
-      }
-    }
-  }
-  return Math.min(MAX_SLOTS, Math.max(1, base + boost))
+  if (weekly === undefined) return clampSlots(absorb) // a 5h-only provider: today's absorption behaviour
+  if (weekly.resetsAt === undefined || weekly.resetsAt <= at) return 1 // an expired reading: never accelerate on it
+  const demand = Math.ceil(neededRate(weekly, providerID, at) / pctPerSlotH(providerID))
+  return clampSlots(Math.min(demand, absorb))
 }
 
 function tierPace(name: string, tier: Tier, snap: Snapshot, opts: Options, providers: Record<string, ProviderPace>): TierPace {

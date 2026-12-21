@@ -58,13 +58,16 @@ test("mode flips to conserve more than 5 points ahead of target", () => {
   expect(mode(85.5)).toBe("conserve") // over target+5
 })
 
-test("final day with remaining capacity is burst", () => {
-  const p = report({ openai: cloud({ usedPct: 95, windows: [weekly(95, 12 * HOUR)] }) }).providers["openai"]!
-  expect(p.status === "paced" && p.windows[0]!.mode).toBe("burst") // target 90, used 95 = target+5 → normal → final day → burst
-  const over = report({ openai: cloud({ usedPct: 96, windows: [weekly(96, 12 * HOUR)] }) }).providers["openai"]!
-  expect(over.status === "paced" && over.windows[0]!.mode).toBe("conserve") // over target+5 on the final day stays conserve
-  const spent = report({ openai: cloud({ usedPct: 100, windows: [weekly(100, 12 * HOUR)] }) }).providers["openai"]!
-  expect(spent.status === "paced" && spent.windows[0]!.mode).not.toBe("burst")
+test("final day: the conserve band tapers to the reset, so only the on-curve case is burst", () => {
+  const mode = (usedPct: number) => {
+    const p = report({ openai: cloud({ usedPct, windows: [weekly(usedPct, 12 * HOUR)] }) }).providers["openai"]!
+    return p.status === "paced" ? p.windows[0]!.mode : "none"
+  }
+  // 12h left: target 90, band = 5 × 12/24 = 2.5, so conserve above 92.5 (the old flat +5 said 95 was fine)
+  expect(mode(92)).toBe("burst") // on the curve → normal → final day → burst
+  expect(mode(95)).toBe("conserve") // 95 > 92.5
+  expect(mode(96)).toBe("conserve")
+  expect(mode(100)).not.toBe("burst") // spent: 100 > 92.5 → conserve, and used < 100 never bursts
 })
 
 test("5-hour at 80 is conserve; 79 is normal (buffered providers)", () => {
@@ -149,47 +152,185 @@ test("unknown never recommends acceleration", () => {
 
 // ---- per-provider cloud slots and tiers ----
 
+// Slots = min(weekly landing demand, 5-hour absorption), floored at 1 and capped at 15 — see
+// docs/superpowers/specs/2026-12-21-burst-pacing-design.md. The burn factor Q is seeded at 3.
+
 test("slots: a tight 5-hour provider gets 1 even with an empty weekly", () => {
-  // claude-agent: 5h 80% (cap 80 → room5h 0) → room 0 → base 1; weekly reset far off → no boost
+  // claude-agent: 5h 80% (cap 80 → absorb 0) → floor 1; the weekly is far under its own curve too
   const r = report({ "claude-agent": cloud({ usedPct: 80, windows: [five(80, 2 * HOUR), weekly(52, 5 * DAY)] }) })
   expect(r.slots["claude-agent"]).toBe(1)
 })
 
-test("slots: a healthy claude gets 3 (5h 33 cap 80, weekly 62, mid-week)", () => {
+test("slots: an on-curve claude mid-week gets what the curve needs (1)", () => {
   const r = report({ "claude-agent": cloud({ usedPct: 62, windows: [five(33, 2 * HOUR), weekly(62, 2 * DAY)] }) })
-  expect(r.slots["claude-agent"]).toBe(3) // room = min(47, 38) = 38 → ceil(38/13) = 3; no boost
+  expect(r.slots["claude-agent"]).toBe(1) // need = (69.4 − 62)/5 = 1.49 → ceil(1.49/3) = 1; absorb 4
 })
 
-test("slots: a behind-schedule provider near the weekly reset approaches the cap", () => {
-  // final day: weekly target ≈ 95, used 70 → deficit 25; 6h left; boost drives it to the cap
-  const r = report({ "claude-agent": cloud({ usedPct: 70, windows: [five(40, 2 * HOUR), weekly(70, 6 * HOUR)] }) })
-  expect(r.slots["claude-agent"]!).toBeGreaterThanOrEqual(10)
-  expect(r.slots["claude-agent"]!).toBeLessThanOrEqual(15)
+test("slots: a behind provider near the reset is bounded by absorption, not raced to the cap", () => {
+  // final day, 6h left, weekly 70: openai's landing needs 2 (absorb 5); claude's reserve (L=80) needs 1
+  const oai = report({ openai: cloud({ usedPct: 70, windows: [five(40, 2 * HOUR), weekly(70, 6 * HOUR)] }) })
+  expect(oai.slots["openai"]).toBe(2)
+  const cl = report({ "claude-agent": cloud({ usedPct: 70, windows: [five(40, 2 * HOUR), weekly(70, 6 * HOUR)] }) })
+  expect(cl.slots["claude-agent"]).toBe(1)
 })
 
-test("slots: an empty provider gets a base (7 buffered, 8 for openai), 0 for a blocked one", () => {
+test("slots: an empty provider at week start gets 1 (the curve needs only the slope), 0 for a blocked one", () => {
   const buffered = report({ "claude-agent": cloud({ usedPct: 0, windows: [five(0, 5 * HOUR), weekly(0, 7 * DAY)] }) })
-  expect(buffered.slots["claude-agent"]).toBe(7) // room = min(80, 100) = 80 → ceil(80/13) = 7
+  expect(buffered.slots["claude-agent"]).toBe(1) // need = ramp slope 0.56/h → ceil(0.56/3) = 1
   const oai = report({ openai: cloud({ usedPct: 0, windows: [five(0, 5 * HOUR), weekly(0, 7 * DAY)] }) })
-  expect(oai.slots["openai"]).toBe(8) // room = min(100, 100) = 100 → ceil(100/13) = 8
+  expect(oai.slots["openai"]).toBe(1)
   const blocked = report({ "claude-agent": cloud({ state: "exhausted", windows: [five(99, HOUR)] }) })
   expect(blocked.slots["claude-agent"]).toBe(0)
 })
 
-test("slots: the final-burst release (last 3 hrs of the weekly window) drives a behind provider to the cap", () => {
-  // 2h to the weekly reset (inside the 3-hour release): the weekly target is 100, the deficit is
-  // large, and the catch-up boost takes the provider to the 15 ceiling — spend it all before reset.
-  const r = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(40, 2 * HOUR), weekly(60, 2 * HOUR)] }) })
-  expect(r.slots["claude-agent"]).toBe(15)
-})
-
 test("cloudSlotsTotal sums the per-provider slots, capped at 15", () => {
   const r = report({
-    "claude-agent": cloud({ usedPct: 62, windows: [five(33, 2 * HOUR), weekly(62, 2 * DAY)] }), // 3
-    openai: cloud({ usedPct: 10, windows: [five(10, 2 * HOUR), weekly(10, 5 * DAY)] }), // room min(90,90)=90 → ceil(90/13)=7
+    "claude-agent": cloud({ usedPct: 62, windows: [five(33, 2 * HOUR), weekly(62, 2 * DAY)] }), // 1
+    openai: cloud({ usedPct: 10, windows: [five(10, 2 * HOUR), weekly(10, 5 * DAY)] }), // need 3.88/h → ceil(3.88/3) = 2
   })
-  expect(r.slots["claude-agent"]).toBe(3)
-  expect(r.cloudSlotsTotal).toBe(10) // 3 + 7, under the cap
+  expect(r.slots["claude-agent"]).toBe(1)
+  expect(r.cloudSlotsTotal).toBe(3) // 1 + 2, under the cap
+})
+
+// ---- absorption bounds and guards (burst-pacing design §A3, §A8) ----
+
+test("slots I1 (5-hour absorption): a 2h-out behind provider is capped by its 5-hour room, not its demand", () => {
+  // openai 5h 40 (absorb ceil(60/13)=5), weekly 60 @2h → demand 7, absorb 5 → 5 (the old formula said 15)
+  const oai = report({ openai: cloud({ usedPct: 60, windows: [five(40, 2 * HOUR), weekly(60, 2 * HOUR)] }) })
+  expect(oai.slots["openai"]).toBe(5)
+  // claude 5h 75 (absorb ceil(5/13)=1), weekly 60 @2h → demand 4, absorb 1 → 1
+  const cl = report({ "claude-agent": cloud({ usedPct: 60, windows: [five(75, 2 * HOUR), weekly(60, 2 * HOUR)] }) })
+  expect(cl.slots["claude-agent"]).toBe(1)
+})
+
+test("slots I2 (weekly absorption): demand never exceeds what the remaining weekly budget can fund", () => {
+  // openai 5h 10, weekly 98 @2h → only 2 points left → need 1/h → 1
+  const r = report({ openai: cloud({ usedPct: 98, windows: [five(10, 2 * HOUR), weekly(98, 2 * HOUR)] }) })
+  expect(r.slots["openai"]).toBe(1)
+})
+
+test("slots: the horizon floors at 30 minutes, capping the end-of-window burst", () => {
+  // openai 5h 10, weekly 97 @20min → h floored at 0.5 → need 6/h → 2 (without the floor it would be 3)
+  const r = report({ openai: cloud({ usedPct: 97, windows: [five(10, 20 * 60_000), weekly(97, 20 * 60_000)] }) })
+  expect(r.slots["openai"]).toBe(2)
+})
+
+test("slots I3 (no cliffs): equal slots either side of the old 24h and 3h marks", () => {
+  const at = (weeklyUsed: number, resetsInMs: number) =>
+    report({ openai: cloud({ usedPct: weeklyUsed, windows: [five(10, 2 * HOUR), weekly(weeklyUsed, resetsInMs)] }) }).slots["openai"]
+  // straddle the old 24h boost mark: weekly 70 → 1 at 24h05m and 23h55m (the old formula gave 3 and 7)
+  expect(at(70, 24 * HOUR + 5 * 60_000)).toBe(1)
+  expect(at(70, 24 * HOUR - 5 * 60_000)).toBe(1)
+  // straddle the old 3h release mark: weekly 85 → 2 at 3h05m and 2h55m
+  expect(at(85, 3 * HOUR + 5 * 60_000)).toBe(2)
+  expect(at(85, 3 * HOUR - 5 * 60_000)).toBe(2)
+})
+
+test("slots: Claude's general slots pace to the 80 reserve; openai to 100", () => {
+  // 10h out, weekly 70: claude's landing limit is 80 → need (80−70)/5 = 2 → 1; openai's is 100 → 2
+  const cl = report({ "claude-agent": cloud({ usedPct: 70, windows: [five(10, 2 * HOUR), weekly(70, 10 * HOUR)] }) })
+  expect(cl.slots["claude-agent"]).toBe(1)
+  const oai = report({ openai: cloud({ usedPct: 70, windows: [five(10, 2 * HOUR), weekly(70, 10 * HOUR)] }) })
+  expect(oai.slots["openai"]).toBe(2)
+  // claude already above its 80 landing limit → need 0 → floor 1
+  const over = report({ "claude-agent": cloud({ usedPct: 82, windows: [five(10, 2 * HOUR), weekly(82, 10 * HOUR)] }) })
+  expect(over.slots["claude-agent"]).toBe(1)
+})
+
+test("slots: a contradicted (recovery unverified) provider never accelerates", () => {
+  const r = report({ openai: cloud({ usedPct: 60, contradiction: { sinceMs: AT - HOUR, usedPct: 40 }, windows: [five(10, 2 * HOUR), weekly(60, 2 * HOUR)] }) })
+  expect(r.slots["openai"]).toBe(1) // without the contradiction this state demands 7
+})
+
+test("slots: the paid overflow provider is never a consumption target", () => {
+  // openrouter is the default overflow provider (options.ts): paid, so never paced for consumption
+  const r = report({ openrouter: cloud({ usedPct: 10, windows: [five(10, 2 * HOUR), weekly(10, 2 * DAY)] }) })
+  expect(r.slots["openrouter"]).toBe(0)
+})
+
+test("slots: an expired weekly reading (reset already past) floors at 1, never accelerates", () => {
+  const r = report({ openai: cloud({ usedPct: 60, windows: [five(10, 2 * HOUR), weekly(60, -60_000)] }) })
+  expect(r.slots["openai"]).toBe(1)
+})
+
+test("slots: a 5-hour-only provider keeps today's absorption behaviour", () => {
+  // openai with only a 5-hour window at 10% → absorb ceil(90/13) = 7 (no weekly to pace against)
+  const r = report({ openai: cloud({ usedPct: 10, windows: [five(10, 2 * HOUR)] }) })
+  expect(r.slots["openai"]).toBe(7)
+})
+
+test("cloudSlotsTotal reaches the 15 cap with claude + openai at the reset", () => {
+  // 1h out, both empty: claude absorb 7 + openai absorb 8 = 15
+  const r = report({
+    "claude-agent": cloud({ usedPct: 0, windows: [five(0, 2 * HOUR), weekly(0, 1 * HOUR)] }),
+    openai: cloud({ usedPct: 0, windows: [five(0, 2 * HOUR), weekly(0, 1 * HOUR)] }),
+  })
+  expect(r.slots["claude-agent"]).toBe(7)
+  expect(r.slots["openai"]).toBe(8)
+  expect(r.cloudSlotsTotal).toBe(15)
+})
+
+test("slots invariants I1/I2/I4 hold over a grid of states (burst-pacing design §A3)", () => {
+  const cap = (id: string) => (id === "openai" ? 100 : 80) // fiveHourCapFor
+  const landing = (id: string) => (id === "openai" ? 100 : 80) // L: the architect reserve for claude
+  const Q = 3
+  for (const id of ["claude-agent", "openai"]) {
+    for (const used5h of [0, 40, 79, 80, 100]) {
+      for (const usedW of [0, 40, 70, 85, 98, 100]) {
+        for (const hoursLeft of [0.5, 2, 6, 24, 168]) {
+          const r = report({ [id]: cloud({ usedPct: usedW, windows: [five(used5h, 5 * HOUR), weekly(usedW, hoursLeft * HOUR)] }) })
+          const slots = r.slots[id]!
+          const absorb = Math.ceil(Math.max(0, cap(id) - used5h) / 13)
+          // I4: a paced, non-overflow provider is always within [1, 15]
+          expect(slots).toBeGreaterThanOrEqual(1)
+          expect(slots).toBeLessThanOrEqual(15)
+          // I1: never more than the 5-hour window can absorb (or the floor of 1)
+          expect(slots).toBeLessThanOrEqual(Math.max(1, absorb))
+          // I2: never more than the remaining weekly budget can fund over the ±30m floor
+          expect(slots).toBeLessThanOrEqual(Math.max(1, Math.ceil((landing(id) - usedW) / (Q * 0.5))))
+        }
+      }
+    }
+  }
+})
+
+test("landing simulation: the final day lands at the reset within the owner's tolerance (§A10)", () => {
+  const RESET = AT + 24 * HOUR
+  const STEP_MS = 10 * 60_000
+  const STEP_H = STEP_MS / HOUR
+  // openai over the final 24h, 5-hour window held at 0% (not binding). Each step reads the slots and
+  // weekly mode the model advertises, then burns slots × Q_true × step into `used`. Q (the model's
+  // assumption) is 3; Q_true is the actual burn, so a mismatch stresses the feedback control.
+  const simulate = (startUsed: number, qTrue: number) => {
+    let used = startUsed
+    let exhaustedAt: number | undefined
+    for (let at = RESET - 24 * HOUR; at <= RESET; at += STEP_MS) {
+      const r = pacingReport(snap({ openai: cloud({ usedPct: used, windows: [five(0, 5 * HOUR), weekly(used, 24 * HOUR)] }) }, { at }), baseOpts)
+      const p = r.providers["openai"]!
+      const weeklyMode = p.status === "paced" ? p.windows.find((w) => w.name === "weekly")?.mode : undefined
+      if (weeklyMode !== "conserve") used = Math.min(100, used + r.slots["openai"]! * qTrue * STEP_H)
+      if (used >= 100 && exhaustedAt === undefined) exhaustedAt = at
+    }
+    return { exhaustedAt, finalUsed: used }
+  }
+  const MIN = 60_000
+  // A slow actual burn (Q_true 1.5 < Q 3) from a high start: lands at the reset, exhausted in the last 30m.
+  for (const start of [80, 65]) {
+    const s = simulate(start, 1.5)
+    expect(s.finalUsed).toBeGreaterThanOrEqual(98) // every case: the budget is spent at the reset
+    if (s.exhaustedAt !== undefined) {
+      expect(s.exhaustedAt).toBeGreaterThanOrEqual(RESET - 30 * MIN) // not more than 30m early
+      expect(s.exhaustedAt).toBeLessThanOrEqual(RESET)
+    }
+  }
+  // A matched burn (Q_true = Q = 3): single-slot granularity, exhausted no earlier than reset − 60m.
+  const matched = simulate(80, 3)
+  expect(matched.finalUsed).toBeGreaterThanOrEqual(98)
+  if (matched.exhaustedAt !== undefined) expect(matched.exhaustedAt).toBeGreaterThanOrEqual(RESET - 60 * MIN)
+  // A fast actual burn (Q_true 6 > Q 3) from a low start: no earlier than reset − 2h (§A10 granularity).
+  const fast = simulate(50, 6)
+  expect(fast.finalUsed).toBeGreaterThanOrEqual(98)
+  if (fast.exhaustedAt !== undefined) expect(fast.exhaustedAt).toBeGreaterThanOrEqual(RESET - 2 * HOUR)
 })
 
 test("tiers name choose() destinations; overflow is never recommended", () => {
