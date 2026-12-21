@@ -1,6 +1,6 @@
 # Consumption history: a local SQLite record of provider readings
 
-Status: short design, substance agreed with the owner in conversation 2026-12-17 ("Let's include everything"). Motivation: readings are ephemeral today — nothing records when a weekly window crossed 50%, so "why did the budget run dry?" is unanswerable after the fact; pacing projections work from a single previous reading.
+Status: short design, substance agreed with the owner in conversation 2026-12-17 ("Let's include everything"). **Not built** (checked 2026-12-21): there is no recorder in `src/`, no reader script and no `consumption.sqlite` on disk, and the plan `2026-12-17-consumption-db.md` is unexecuted. Burn measurement for pacing does not depend on it (see `2026-12-21-capacity-scaling-design.md` Part 1). Whether to build it as an audit trail is owner question O5 there. Motivation: readings are ephemeral today — nothing records when a weekly window crossed 50%, so "why did the budget run dry?" is unanswerable after the fact; pacing projections work from a single previous reading.
 
 ## Intent
 
