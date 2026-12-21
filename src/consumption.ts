@@ -117,7 +117,7 @@ function backAtOf(entry: Entry, snap: Snapshot): number | undefined {
   const resets = blocking.map((w) => w.resetsAt).filter((t): t is number => t !== undefined)
   const base = resets.length > 0 ? Math.max(...resets) : st.state === "exhausted" ? st.resetsAt : undefined
   // The 5-hour buffer can block an entry no window exceeds: it comes back at the buffer release.
-  const buf = fiveHourBuffer(st, snap.at)
+  const buf = fiveHourBuffer(st, snap.at, entry.model.providerID)
   const bufBack = buf !== undefined && buf.resetsAt !== undefined ? buf.resetsAt - BUFFER_RELEASE_MS : undefined
   if (bufBack === undefined) return base
   return base === undefined ? bufBack : Math.max(base, bufBack)
@@ -211,7 +211,7 @@ export function buildReport(snap: Snapshot, opts: Options): ConsumptionReport {
   const providers: ProviderView[] = Object.entries(snap.providers).map(([id, st]) => {
     const view: ProviderView = { id, kind: st.kind, state: st.state, detail: st.detail, hasLogin: st.hasLogin, windows: (st.windows ?? []).map((w) => {
       const v = viewWindow(w, snap.at)
-      const pace = windowPace(w, st, snap.at)
+      const pace = windowPace(w, st, snap.at, id)
       return pace === undefined ? v : { ...v, targetPct: pace.targetPct, mode: pace.mode }
     }) }
     if (st.usedPct !== undefined) view.usedPct = st.usedPct

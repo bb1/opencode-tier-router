@@ -74,6 +74,17 @@ test("5-hour at 80 is conserve; 79 is normal", () => {
   expect(at79.status === "paced" && at79.windows[0]!.mode).toBe("normal")
 })
 
+test("the 5-hour conserve threshold is 85 for claude-agent and 80 for others", () => {
+  const modeOf = (id: string, pct: number) => {
+    const pr = report({ [id]: cloud({ usedPct: pct, windows: [five(pct, 2 * HOUR)] }) }).providers[id]!
+    return pr.status === "paced" ? pr.windows[0]!.mode : "none"
+  }
+  expect(modeOf("claude-agent", 84)).toBe("normal") // 84 < 85
+  expect(modeOf("claude-agent", 85)).toBe("conserve") // 85 >= 85
+  expect(modeOf("openai", 80)).toBe("conserve") // 80 >= 80
+  expect(modeOf("openai", 79)).toBe("normal") // 79 < 80
+})
+
 test("projection from a previous reading flags exhaustion before reset", () => {
   // 50% two hours ago, 80% now, reset in 2h → 15%/h → 110% projected: conserve.
   const projected = report({

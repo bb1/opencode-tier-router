@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { parseModel, parseOptions } from "../src/options.ts"
-import { choose, formatReset, headroom } from "../src/policy.ts"
+import { choose, fiveHourBuffer, formatReset, headroom } from "../src/policy.ts"
 import { isCloud, type ProviderState, type Snapshot, type Tier } from "../src/types.ts"
 
 const AT = Date.parse("2026-12-15T12:00:00Z")
@@ -34,6 +34,15 @@ function expectRefuse(d: ReturnType<typeof choose>): string {
   expect(d.kind).toBe("refuse")
   return d.kind === "refuse" ? d.message : ""
 }
+
+test("fiveHourBuffer caps claude at 85 and others at 80 (owner 2026-12-21)", () => {
+  const with5h = (pct: number) =>
+    p("cloud", "ok", { usedPct: pct, windows: [{ name: "5-hour", usedPct: pct, lengthMs: 5 * 3_600_000, resetsAt: AT + 2 * 3_600_000 }] })
+  expect(fiveHourBuffer(with5h(84), AT, "claude-agent")).toBeUndefined() // 84 < 85: still eligible
+  expect(fiveHourBuffer(with5h(85), AT, "claude-agent")).toBeDefined() // 85 >= 85: blocked
+  expect(fiveHourBuffer(with5h(80), AT, "openai")).toBeDefined() // 80 >= 80: blocked
+  expect(fiveHourBuffer(with5h(79), AT, "openai")).toBeUndefined() // 79 < 80: eligible
+})
 
 test("mid, both locals ok, basalt running 2, corridor 0 → corridor-inference/q via models", () => {
   const s = snap(true, { basalt: p("local", "ok", { running: 2 }), "corridor-inference": p("local", "ok"), "claude-agent": p("cloud", "ok", { usedPct: 10 }) })
@@ -726,10 +735,10 @@ test("5h buffer: a full weekly window alone does not fire the gate", () => {
   expectRoute(choose(senior, s, opts), "openai/sol#medium")
 })
 
-test("5h buffer: claude-agent windows gate too", () => {
+test("5h buffer: claude-agent windows gate too (at its 85% cap, owner 2026-12-21)", () => {
   const cl = tier("cl", [{ model: "claude-agent/opus#high", ceiling: 90 }], "basalt/q#xhigh")
   const s = snap(true, {
-    "claude-agent": p("cloud", "ok", { usedPct: 84, windows: [w5(84, 40)] }),
+    "claude-agent": p("cloud", "ok", { usedPct: 86, windows: [w5(86, 40)] }),
     basalt: p("local", "down"),
   })
   expect(expectRefuse(choose(cl, s, opts))).toContain("5h buffer")

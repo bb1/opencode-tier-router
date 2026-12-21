@@ -256,9 +256,10 @@ function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undef
   if (!st) return skip("no data")
   if (!st.hasLogin) return skip("no login")
 
-  // Owner rule (design item 10): a cloud provider above 80% of its 5-hour window is blocked for
-  // every tier until the last 15 minutes before its reset; a missing reset time keeps it blocked.
-  const gate = fiveHourBuffer(st, snap.at)
+  // Owner rule (design item 10, amended 2026-12-21): a cloud provider above its 5-hour cap (85% for
+  // claude-agent, 80% otherwise) is blocked for every tier until the last 15 minutes before its
+  // reset; a missing reset time keeps it blocked.
+  const gate = fiveHourBuffer(st, snap.at, providerID)
   if (gate !== undefined) {
     return skip(gate.resetsAt === undefined
       ? `5h buffer ${gate.usedPct}% used (reset unknown)`
@@ -298,8 +299,13 @@ function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undef
 type Usage = { pct: number; scope?: string }
 
 const BUFFER_PCT = 80
+/** Claude runs 15% under its 5-hour limit (owner 2026-12-21); every other provider keeps the standing 80%. */
+const CLAUDE_FIVE_HOUR_CAP = 85
 export const BUFFER_RELEASE_MS = 15 * 60_000
 const FIVE_HOURS_MS = 5 * 3_600_000
+
+/** The 5-hour ceiling a cloud provider is buffer-blocked and paced against: Claude 85%, others 80%. */
+export const fiveHourCapFor = (providerID: string): number => (providerID === "claude-agent" ? CLAUDE_FIVE_HOUR_CAP : BUFFER_PCT)
 
 /** The provider's 5-hour window: by stated length first, then by name. */
 function fiveHourWindow(st: ProviderState): UsageWindow | undefined {
@@ -307,13 +313,14 @@ function fiveHourWindow(st: ProviderState): UsageWindow | undefined {
 }
 
 /**
- * The 5-hour buffer rule as a gate: defined when a cloud provider is at or over 80% of its 5-hour
- * window and not in the last 15 minutes before the reset; a missing reset time keeps it blocked.
- * Also used by the consumption report to say when a buffer-blocked entry comes back.
+ * The 5-hour buffer rule as a gate: defined when a cloud provider is at or over its 5-hour cap
+ * (`fiveHourCapFor`: 85% for claude-agent, 80% otherwise) and not in the last 15 minutes before the
+ * reset; a missing reset time keeps it blocked. Also used by the consumption report to say when a
+ * buffer-blocked entry comes back.
  */
-export function fiveHourBuffer(st: ProviderState, at: number): { usedPct: number; resetsAt?: number } | undefined {
+export function fiveHourBuffer(st: ProviderState, at: number, providerID: string): { usedPct: number; resetsAt?: number } | undefined {
   const w = fiveHourWindow(st)
-  if (w === undefined || !(w.usedPct >= BUFFER_PCT)) return undefined
+  if (w === undefined || !(w.usedPct >= fiveHourCapFor(providerID))) return undefined
   if (w.resetsAt === undefined) return { usedPct: w.usedPct }
   if (at >= w.resetsAt - BUFFER_RELEASE_MS) return undefined
   return { usedPct: w.usedPct, resetsAt: w.resetsAt }

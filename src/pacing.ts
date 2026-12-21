@@ -9,7 +9,7 @@
  * a previous reading projects exhaustion before the reset. Unreliable readings degrade to
  * blocked/unavailable/unknown and never to acceleration.
  */
-import { choose, formatReset } from "./policy.ts"
+import { choose, fiveHourCapFor, formatReset } from "./policy.ts"
 import { formatModel, isCloud, type Options, type ProviderState, type Snapshot, type Tier, type UsageWindow } from "./types.ts"
 
 const DAY = 86_400_000
@@ -18,7 +18,6 @@ const WEEK = 7 * DAY
 const STALE_MS = 10 * 60_000
 const TARGET_PCT = 80
 const RAMP_DAYS = 6
-const BUFFER_PCT = 80
 
 export type PaceMode = "normal" | "conserve" | "burst"
 
@@ -50,7 +49,7 @@ export function pacingReport(snap: Snapshot, opts: Options): PacingReport {
   const providers: Record<string, ProviderPace> = {}
   for (const [id, st] of Object.entries(snap.providers)) {
     if (!isCloud(id)) continue
-    providers[id] = providerPace(st, snap)
+    providers[id] = providerPace(st, snap, id)
   }
   const tiers = Object.keys(opts.tiers)
     .sort()
@@ -58,14 +57,14 @@ export function pacingReport(snap: Snapshot, opts: Options): PacingReport {
   return { providers, cloudConcurrency: cloudConcurrency(providers, snap), tiers }
 }
 
-function providerPace(st: ProviderState, snap: Snapshot): ProviderPace {
+function providerPace(st: ProviderState, snap: Snapshot, providerID: string): ProviderPace {
   if (st.state === "exhausted" || st.markedAtMs !== undefined) return { status: "blocked", detail: st.detail === "" ? "exhausted" : st.detail }
   if (!snap.cloud) return { status: "unavailable", detail: "cloud off" }
   if (!st.hasLogin) return { status: "unavailable", detail: "no login" }
   const windows = st.windows ?? []
   if (windows.length === 0) return { status: "unknown", detail: "no usage windows" }
   if (st.readAtMs !== undefined && snap.at - st.readAtMs > STALE_MS) return { status: "unknown", detail: "reading is stale" }
-  const paced = (st.windows ?? []).map((w) => windowPace(w, st, snap.at)).filter((w): w is WindowPace => w !== undefined)
+  const paced = (st.windows ?? []).map((w) => windowPace(w, st, snap.at, providerID)).filter((w): w is WindowPace => w !== undefined)
   if (paced.length === 0) return { status: "unknown", detail: "no usable windows" }
   let mode: PaceMode = paced.some((w) => w.mode === "conserve") ? "conserve" : paced.some((w) => w.mode === "burst") ? "burst" : "normal"
   if (st.contradiction !== undefined && mode === "burst") mode = "conserve"
@@ -77,13 +76,13 @@ function providerPace(st: ProviderState, snap: Snapshot): ProviderPace {
   return out
 }
 
-export function windowPace(w: UsageWindow, st: ProviderState, at: number): WindowPace | undefined {
+export function windowPace(w: UsageWindow, st: ProviderState, at: number, providerID: string): WindowPace | undefined {
   const used = w.usedPct
   if (!Number.isFinite(used)) return undefined
   const weekly = w.name === "weekly" || w.lengthMs === WEEK
   const fiveHour = w.lengthMs === 5 * HOUR || w.name === "5-hour"
   if (weekly && w.resetsAt !== undefined) return weeklyPace(w, used, at)
-  if (fiveHour && w.resetsAt !== undefined) return fiveHourPace(w, used, at, st)
+  if (fiveHour && w.resetsAt !== undefined) return fiveHourPace(w, used, at, st, providerID)
   return undefined // a scoped cap or an unknown shape: not a pacing window
 }
 
@@ -100,9 +99,9 @@ function weeklyPace(w: UsageWindow, used: number, at: number): WindowPace {
   return { name: w.name, usedPct: used, resetsAt, targetPct: target, mode, daysLeft: days, ...(allowance === undefined ? {} : { allowancePerDayPct: allowance }) }
 }
 
-function fiveHourPace(w: UsageWindow, used: number, at: number, st: ProviderState): WindowPace {
+function fiveHourPace(w: UsageWindow, used: number, at: number, st: ProviderState, providerID: string): WindowPace {
   const resetsAt = w.resetsAt!
-  let mode: PaceMode = used >= BUFFER_PCT ? "conserve" : "normal"
+  let mode: PaceMode = used >= fiveHourCapFor(providerID) ? "conserve" : "normal"
   const prev = st.prev
   if (mode === "normal" && prev !== undefined && prev.usedPct !== undefined && resetsAt > at && at > prev.readAtMs) {
     const perMs = (used - prev.usedPct) / (at - prev.readAtMs)
