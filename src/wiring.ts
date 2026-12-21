@@ -96,7 +96,7 @@ const ORCHESTRATOR_PROTOCOL =
   "Every unit of work goes to a subagent on a tier/* agent, matched to its complexity; touch files only as far as planning a dispatch, writing one, or reviewing a result requires. " +
   "Pacing protocol: before a substantial dispatch wave, after any quota failure, or whenever you need to know whether capacity is free, call `router_status` and follow its PACE block. " +
   "When a child reports back, immediately dispatch its follow-up, or the next task in your plan when none is obvious, and keep dispatching while capacity is free: " +
-  "a local slot with room (its running count below its M) or cloud-bound work within the concurrency the PACE block states. " +
+  "a local slot with room (its running count below its M), or cloud-bound work up to the total cloud slots the PACE block states — that total is your whole cloud signal; you do not choose or reason about providers, the router places each cloud subagent for you. " +
   "When capacity is exhausted, wait for the next completion before dispatching more; when the plan has nothing left to delegate, stop and report. " +
   "CONSERVE never means stop: local lanes keep running — dispatch local subagents while their slots have room — and only optional cloud-bound work is deferred. Never drop a required gate or downgrade required expertise. " +
   "You make no budget calculations yourself."

@@ -198,6 +198,9 @@ test("contextEntry: an orchestrator session carries the delegation and pacing pr
   expect(text).toContain("router_status")
   expect(text).toContain("PACE")
   expect(text).toContain("You make no budget calculations yourself.")
+  // The orchestrator's cloud signal is the total slot count; it never reasons about providers.
+  expect(text).toContain("total cloud slots the PACE block states")
+  expect(text).toContain("you do not choose or reason about providers")
 })
 
 test("contextEntry: other sessions carry no delegation or pacing protocol", () => {
