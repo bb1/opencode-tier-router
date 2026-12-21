@@ -318,6 +318,15 @@ test("slots: a 5-hour-only provider is paced by its 5-hour capacity", () => {
   expect(r.slots["openai"]).toBe(5)
 })
 
+test("slots: a non-finite 5-hour usage is treated as window-absent, never as NaN", () => {
+  // windowPace drops a window with a non-finite usedPct; capacity5 must guard it too, or a NaN
+  // would propagate into slots and the PACE block. The broken window counts as absent: used5 = 0,
+  // 5-hour horizon → C5 = floor(100/(8 × 5)) = 2; A_W = floor((27.22 + 5 − 10)/3) = 7 → 2.
+  const r = report({ openai: cloud({ usedPct: 10, windows: [five(NaN, 2 * HOUR), weekly(10, 5 * DAY)] }) })
+  expect(Number.isFinite(r.slots["openai"]!)).toBe(true)
+  expect(r.slots["openai"]).toBe(2)
+})
+
 test("cloudSlotsTotal reaches the 15 cap when both providers are at the reset", () => {
   // 30min out, both empty: claude C5 = floor(80/(8 × 0.5)) = 20, openai C5 = floor(100/4) = 25;
   // A_W = floor(100/(3 × 0.5)) = 66 for both → each clamps to 15, the total caps at 15.
@@ -395,6 +404,10 @@ test("landing simulation: the final day lands at the reset within the owner's to
   // step reads the slots and weekly mode the model advertises, then burns slots × qTrue × step
   // into `used`. qSet is the model's assumption (via `burn`), qTrue the actual burn, so a mismatch
   // stresses the feedback control.
+  // Modelling choice (review finding, kept deliberately — the plan's harness specifies it):
+  // conserve is modelled as "cloud burn stops". In production a conserve provider still gets 1
+  // slot, so real burn during conserve is slightly higher and these landing bounds are the
+  // optimistic ones; the A_W feedback and the 1-slot gate bound the real effect.
   const simulate = (startUsed: number, qTrue: number, qSet: number) => {
     const burn = burnOf(qSet, 0.2)
     let used = startUsed

@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test"
-import { mkdtempSync } from "node:fs"
+import { afterEach, afterAll, beforeEach, expect, mock, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
 import { mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -14,6 +14,10 @@ type Session = { id: string; parentID?: string; model?: { providerID: string; id
 // Test safety: no case may ever create the real consumption DB (~/.local/share/opencode-tier-router).
 // Every setup that does not pass an explicit historyPath gets a unique temp one.
 const TEMP_HISTORY = mkdtempSync(join(tmpdir(), "tier-router-history-index-"))
+const CLEANUP_DIRS: string[] = [TEMP_HISTORY]
+afterAll(() => {
+  for (const d of CLEANUP_DIRS.splice(0)) rmSync(d, { recursive: true, force: true })
+})
 let tempHistorySeq = 0
 
 function fakeContext(opts: {
@@ -812,6 +816,7 @@ const whamOk = () => ({
  */
 async function cloudSetup(sessions: Record<string, Session>) {
   const dir = await mkdtemp(join(tmpdir(), "tier-router-cloud-"))
+  CLEANUP_DIRS.push(dir)
   await writeFile(join(dir, "auth.json"), JSON.stringify({ tokens: { access_token: fakeJwt(Date.now() + 7 * 86400000), account_id: "acct" } }))
   globalThis.fetch = mock(async (input: RequestInfo | URL) =>
     String(input).startsWith("https://chatgpt.com/backend-api/wham/usage")

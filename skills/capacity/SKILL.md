@@ -24,8 +24,10 @@ the transcript.
      the source (`host` or `sessions`), and the state. **A quiet or down host is
      not free even at `0/M`** — say so plainly.
    - **Cloud** (`claude-agent`, `openai`, `openrouter`): `X% used`, `running R`,
-     the reset time, and the pacing mode from the PACE block. **Cloud has no slot
-     count — never invent one.**
+     the reset time, and the pacing mode from the PACE block — plus the
+     per-provider slot count and the `Cloud-bound work` total the PACE block
+     reports. **Quote the PACE block's numbers; never invent or recompute a
+     slot count.**
 3. Close with one verdict line: which lanes have room, and which are full, quiet,
    or down.
 
@@ -59,7 +61,7 @@ Room now: no free local slots; openai has room, claude is conserved.
 | Mistake | Reality |
 |---|---|
 | Probing a host or calling a provider usage endpoint by hand | `router_status` already reads them with the right logins and prints no identifiers. |
-| Giving a cloud provider a slot count | Cloud is bounded by usage and pacing, not slots. Report `X% used · running R`. |
+| Inventing or recomputing a cloud slot count by hand | The PACE block reports each provider's slot count and the `Cloud-bound work` total; quote them as they are. |
 | Calling a quiet/down host "free" because it shows `0/M` | Nothing may touch it in that window; it is not free. |
 | Forecasting runway or "runs dry" times here | That is `provider-consumption`; this skill reports the present only. |
 | Turning this into a dispatch decision | Report capacity; the orchestrator's pacing protocol decides dispatch. |

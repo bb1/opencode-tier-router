@@ -34,7 +34,7 @@
 import { Database } from "bun:sqlite"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { calibrate, type BusyRow, type Calibration, type ReadingRow } from "../src/burn.ts"
+import { calibrate, sameWindowInstance, type BusyRow, type Calibration, type ReadingRow } from "../src/burn.ts"
 import { fiveHourCapFor } from "../src/policy.ts"
 import { DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H, DEFAULT_PCT_PER_SLOT_H, FIVE_HOUR_PCT_PER_SLOT_H, WEEKLY_PCT_PER_SLOT_H } from "../src/pacing.ts"
 
@@ -276,21 +276,19 @@ export function landingView(db: Database, args: Args): Row[] {
   const rows = db
     .query(`SELECT provider, window, used_pct, read_at_ms, resets_at_ms FROM readings ${w.sql} ORDER BY read_at_ms`)
     .all(...w.params) as Array<{ provider: string; window: string; used_pct: number | null; read_at_ms: number; resets_at_ms: number | null }>
-  const groups = new Map<string, typeof rows>()
+  // Instances group by reset proximity, not exact equality: source timestamps jitter (Claude's by
+  // microseconds), and a one-millisecond spread must not split one instance into several verdicts.
+  // The group key is the first reading's reset; `sameWindowInstance` is the codebase's 2-minute rule.
+  const groups: Array<{ provider: string; window: string; resetsAt: number; series: typeof rows }> = []
   for (const r of rows) {
-    if ((r.window !== "weekly" && r.window !== "5-hour") || r.used_pct === null || r.resets_at_ms === null) continue
-    const key = `${r.provider}\u0000${r.window}\u0000${r.resets_at_ms}`
-    let list = groups.get(key)
-    if (list === undefined) groups.set(key, (list = []))
-    list.push(r)
+    const resetsAtMs = r.resets_at_ms
+    if ((r.window !== "weekly" && r.window !== "5-hour") || r.used_pct === null || resetsAtMs === null) continue
+    let g = groups.find((x) => x.provider === r.provider && x.window === r.window && sameWindowInstance(x.resetsAt, resetsAtMs))
+    if (g === undefined) groups.push((g = { provider: r.provider, window: r.window, resetsAt: resetsAtMs, series: [] }))
+    g.series.push(r)
   }
   const out: Row[] = []
-  for (const [key, series] of groups) {
-    const sep = key.indexOf("\u0000")
-    const sep2 = key.indexOf("\u0000", sep + 1)
-    const provider = key.slice(0, sep)
-    const window = key.slice(sep + 1, sep2)
-    const resetsAt = Number(key.slice(sep2 + 1))
+  for (const { provider, window, resetsAt, series } of groups) {
     // The weekly landing aims at ~100%; the 5-hour window at the provider's cap (claude 80).
     const threshold = window === "5-hour" ? fiveHourCapFor(provider) : 99
     const hit = series.find((r) => r.used_pct! >= threshold)

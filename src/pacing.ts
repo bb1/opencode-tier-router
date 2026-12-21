@@ -186,8 +186,11 @@ const fiveHourWindowOf = (st: ProviderState): UsageWindow | undefined =>
  */
 function capacity5(st: ProviderState, providerID: string, at: number): number {
   const w = fiveHourWindowOf(st)
-  const used5 = w?.usedPct ?? 0
-  const hours = w === undefined || w.resetsAt === undefined ? 5 : (w.resetsAt - at) / HOUR
+  // A window whose usage is not a finite number is treated as absent — windowPace drops it too —
+  // so used5 = 0 and the 5-hour horizon stands; a missing or non-finite reset leaves the horizon.
+  const usable = w !== undefined && Number.isFinite(w.usedPct)
+  const used5 = usable ? w!.usedPct : 0
+  const hours = usable && w!.resetsAt !== undefined && Number.isFinite(w!.resetsAt) ? (w!.resetsAt! - at) / HOUR : 5
   const t5 = Math.min(Math.max(hours, LANDING_TOLERANCE_H), 5)
   return Math.floor(Math.max(0, fiveHourCapFor(providerID) - used5) / (fiveHourQ(providerID, st) * t5))
 }

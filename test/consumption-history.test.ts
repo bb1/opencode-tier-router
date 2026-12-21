@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test"
+import { afterAll, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { calibrationAt, run } from "../scripts/consumption-history.ts"
@@ -14,12 +14,18 @@ const T0 = Date.parse("2026-12-15T12:00:00Z")
 const MIN = 60_000
 const HOUR = 3_600_000
 
+const dirs: string[] = []
+afterAll(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
+})
+
 /**
  * A fixture DB: createHistory materialises the schema (one flush of a schema-seed event no query
  * asks for), then direct inserts shape the rows the tests need.
  */
 const fixture = () => {
   const dir = mkdtempSync(join(tmpdir(), "tier-router-reader-"))
+  dirs.push(dir)
   const path = join(dir, "consumption.sqlite")
   const h = createHistory({
     path,
@@ -60,6 +66,7 @@ const jsonOf = <T>(text: string): T => JSON.parse(text) as T
 
 test("a missing or empty file prints 'no history yet' and exits 0, creating nothing", () => {
   const dir = mkdtempSync(join(tmpdir(), "tier-router-reader-"))
+  dirs.push(dir)
   const missing = join(dir, "nope.sqlite")
   const m = cli(["--path", missing])
   expect(m.code).toBe(0)
@@ -214,6 +221,26 @@ test("--landing: a window that lands at the reset, one that runs dry early, and 
   const cl5 = rows.find((r) => r.provider === "claude-agent" && r.window === "5-hour")!
   expect(cl5.minutesBeforeReset).toBe(5)
   expect(cl5.verdict).toContain("landed")
+})
+
+test("--landing treats reset timestamps within 2 minutes as one window instance (jitter)", () => {
+  const f = fixture()
+  const R = T0 + 24 * HOUR
+  // One weekly instance whose reset timestamp jitters by milliseconds across readings — the same
+  // 2-minute rule the calibration uses (source timestamps jitter; Claude's by microseconds).
+  f.insertReading({ at: R - 120 * MIN, provider: "openai", window: "weekly", usedPct: 50, resetsAtMs: R })
+  f.insertReading({ at: R - 60 * MIN, provider: "openai", window: "weekly", usedPct: 80, resetsAtMs: R + 900 })
+  f.insertReading({ at: R - 10 * MIN, provider: "openai", window: "weekly", usedPct: 99.5, resetsAtMs: R + 300 })
+  // A genuinely different instance a week later.
+  f.insertReading({ at: R + 24 * HOUR, provider: "openai", window: "weekly", usedPct: 5, resetsAtMs: R + 7 * 24 * HOUR })
+  const rows = jsonOf<Array<{ resetAt: string; minutesBeforeReset: number | null; verdict: string }>>(cli(["--path", f.path, "--json", "--landing"]).text)
+  expect(rows).toHaveLength(2) // jitter does not split the first instance; the week-later reset is one
+  const first = rows.find((r) => r.resetAt === new Date(R).toISOString())!
+  expect(first.minutesBeforeReset).toBe(10)
+  expect(first.verdict).toContain("landed")
+  const second = rows.find((r) => r.resetAt === new Date(R + 7 * 24 * HOUR).toISOString())!
+  expect(second.minutesBeforeReset).toBeNull()
+  expect(second.verdict).toContain("not reached")
 })
 
 test("an unknown or incomplete argument is an error", () => {
