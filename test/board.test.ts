@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test"
 import { describeError, LimitBoard, type LimitSource, type LocalProbe, type SourceReading } from "../src/board.ts"
 import type { HostStatusSource } from "../src/hoststatus.ts"
+import type { HistoryHooks } from "../src/history.ts"
+import type { Calibration } from "../src/burn.ts"
+import type { ProviderState } from "../src/types.ts"
 
 const T0 = Date.parse("2026-12-15T12:00:00Z")
 const SEC = 1_000
@@ -46,7 +49,7 @@ class FakeHostStatus implements HostStatusSource {
   }
 }
 
-function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number; quiet?: (providerID: string, at: number) => boolean; hostStatus?: HostStatusSource[]; streams?: { providerID: string; counts: () => { ours: number; total: number } | undefined }[] } = {}) {
+function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number; quiet?: (providerID: string, at: number) => boolean; hostStatus?: HostStatusSource[]; streams?: { providerID: string; counts: () => { ours: number; total: number } | undefined }[]; history?: HistoryHooks; maxRunningMs?: number } = {}) {
   const clock = opts.clock ?? new Clock()
   const loginCalls: string[] = []
   const b = new LimitBoard({
@@ -58,6 +61,8 @@ function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (
     ...(opts.quiet === undefined ? {} : { quiet: opts.quiet }),
     ...(opts.hostStatus === undefined ? {} : { hostStatus: opts.hostStatus }),
     ...(opts.streams === undefined ? {} : { streams: opts.streams }),
+    ...(opts.history === undefined ? {} : { history: opts.history }),
+    ...(opts.maxRunningMs === undefined ? {} : { maxRunningMs: opts.maxRunningMs }),
   })
   return { b, clock, loginCalls }
 }
@@ -766,4 +771,198 @@ test("streams: a stream for one provider invents no counts for another", async (
   expect(st.ours).toBeUndefined()
   expect(st.hostBusy).toBeUndefined()
   expect(st.running).toBe(0)
+})
+
+// ---- history emission: busy intervals, readings, events, baselines, burn (capacity-scaling task 3) ----
+
+type BusyEvent = Parameters<HistoryHooks["onBusy"]>[0]
+
+class FakeHistory implements HistoryHooks {
+  readings: Array<{ providerID: string; readAtMs: number; st: ProviderState }> = []
+  busy: Array<{ kind: string; atMs: number; id: string; sessionID?: string; providerID?: string; role?: string; reason?: string }> = []
+  events: Array<{ providerID: string; kind: string; atMs: number }> = []
+  calib: Calibration | undefined
+  throws = false
+  onReading(providerID: string, st: ProviderState, readAtMs: number) {
+    if (this.throws) throw new Error("hook down")
+    this.readings.push({ providerID, readAtMs, st })
+  }
+  onBusy(e: BusyEvent) {
+    if (this.throws) throw new Error("hook down")
+    this.busy.push(e.kind === "open"
+      ? { kind: e.kind, atMs: e.atMs, id: e.id, sessionID: e.sessionID, providerID: e.providerID, role: e.role }
+      : { kind: e.kind, atMs: e.atMs, id: e.id, reason: e.reason })
+  }
+  onEvent(providerID: string, kind: string, atMs: number) {
+    if (this.throws) throw new Error("hook down")
+    this.events.push({ providerID, kind, atMs })
+  }
+  calibration() { return this.calib }
+}
+
+test("started opens a busy interval carrying the session id, provider and role", () => {
+  const h = new FakeHistory()
+  const { b } = board({ history: h })
+  b.started("s1", "openai", { subagent: true })
+  expect(h.busy.length).toBe(1)
+  expect(h.busy[0]!.kind).toBe("open")
+  expect(h.busy[0]!.sessionID).toBe("s1")
+  expect(h.busy[0]!.providerID).toBe("openai")
+  expect(h.busy[0]!.role).toBe("subagent")
+  expect(h.busy[0]!.id).toMatch(/^[0-9a-f]{16}$/)
+  b.started("s2", "openai") // no opts: a primary session
+  expect(h.busy[1]!.role).toBe("primary")
+})
+
+test("a re-start on the same provider is idempotent: one interval, no close", () => {
+  const h = new FakeHistory()
+  const { b, clock } = board({ history: h })
+  b.started("s1", "openai", { subagent: true })
+  clock.advance(60_000)
+  b.started("s1", "openai")
+  expect(h.busy.length).toBe(1)
+  expect(b.counted("s1")).toBe("openai")
+})
+
+test("a move closes 'moved' and opens the new interval with the same session id", () => {
+  const h = new FakeHistory()
+  const { b } = board({ history: h })
+  b.started("s1", "openai", { subagent: true })
+  b.started("s1", "claude-agent")
+  expect(h.busy.length).toBe(3)
+  expect(h.busy[1]!).toMatchObject({ kind: "close", reason: "moved", id: h.busy[0]!.id })
+  expect(h.busy[2]!).toMatchObject({ kind: "open", sessionID: "s1", providerID: "claude-agent" })
+  expect(h.busy[2]!.id).not.toBe(h.busy[0]!.id)
+  expect(b.counted("s1")).toBe("claude-agent")
+})
+
+test("finished closes idle by default and an explicit reason when given; unknown sessions are ignored", () => {
+  const h = new FakeHistory()
+  const { b } = board({ history: h })
+  b.started("s1", "openai")
+  b.finished("s1")
+  expect(h.busy.at(-1)).toMatchObject({ kind: "close", reason: "idle", id: h.busy[0]!.id })
+  b.started("s2", "openai")
+  b.finished("s2", "failed")
+  expect(h.busy.at(-1)).toMatchObject({ kind: "close", reason: "failed" })
+  b.finished("nobody")
+  expect(h.busy.length).toBe(4)
+})
+
+test("expiry closes 'expired' at markedAt + maxRunningMs, not at the sweep time", () => {
+  const h = new FakeHistory()
+  const { b, clock } = board({ history: h, maxRunningMs: 120 * 60_000 })
+  b.started("s1", "openai", { subagent: true })
+  clock.advance(121 * 60_000)
+  expect(b.counted("s1")).toBeUndefined() // counted() sweeps the expiry
+  expect(h.busy.at(-1)).toMatchObject({ kind: "close", reason: "expired" })
+  expect(h.busy.at(-1)!.atMs).toBe(T0 + 120 * 60_000)
+})
+
+test("closeOpenIntervals closes every open interval with the reason", () => {
+  const h = new FakeHistory()
+  const { b } = board({ history: h })
+  b.started("s1", "openai")
+  b.started("s2", "claude-agent")
+  b.closeOpenIntervals("unload")
+  expect(h.busy.filter((e) => e.kind === "close").length).toBe(2)
+  expect(h.busy.at(-1)).toMatchObject({ reason: "unload" })
+})
+
+test("onReading fires on fresh cloud reads only, never on cached snapshots", async () => {
+  const h = new FakeHistory()
+  const src = new FakeSource("openai", 180 * SEC)
+  const { b, clock } = board({ sources: [src], history: h })
+  await b.snapshot(true)
+  expect(h.readings.length).toBe(1)
+  expect(h.readings[0]!.readAtMs).toBe(T0)
+  expect(h.readings[0]!.st.usedPct).toBe(10)
+  await b.snapshot(true) // cached within the ttl
+  expect(h.readings.length).toBe(1)
+  clock.advance(181 * SEC)
+  await b.snapshot(true)
+  expect(h.readings.length).toBe(2)
+  expect(h.readings[1]!.readAtMs).toBe(T0 + 181 * SEC)
+})
+
+test("burn is attached from calibration() on every snapshot", async () => {
+  const h = new FakeHistory()
+  h.calib = { openai: { weekly: { pctPerSubagentH: 2.5, basisH: 10, backgroundPctH: 0, source: "measured" } } }
+  const src = new FakeSource("openai", 180 * SEC)
+  const { b } = board({ sources: [src], history: h })
+  const s1 = await b.snapshot(true)
+  expect(s1.providers["openai"]!.burn?.weekly?.pctPerSubagentH).toBe(2.5)
+  const s2 = await b.snapshot(true) // a cached reading: burn is still attached
+  expect(s2.providers["openai"]!.burn?.weekly?.basisH).toBe(10)
+})
+
+test("windowBaselines appear only at >=15 min and only for a same-instance reading", async () => {
+  const R = T0 + 24 * 3_600_000
+  const win = (usedPct: number, resetsAt: number) => [{ name: "5-hour", usedPct, resetsAt, lengthMs: 5 * 3_600_000 }]
+  const src = new FakeSource("openai", 60 * SEC, { state: "ok", usedPct: 10, windows: win(10, R), detail: "" })
+  const { b, clock } = board({ sources: [src], history: new FakeHistory() })
+  await b.snapshot(true) // read #1 @T0: no previous reading → no baseline
+  clock.advance(16 * 60_000)
+  src.answer({ state: "ok", usedPct: 20, windows: win(20, R), detail: "" })
+  const s2 = await b.snapshot(true) // read #2: the previous reading is 16 min old, same instance → baseline
+  expect(s2.providers["openai"]!.windowBaselines?.["5-hour"]).toEqual({ usedPct: 10, readAtMs: T0, resetsAt: R })
+  clock.advance(16 * 60_000)
+  src.answer({ state: "ok", usedPct: 20, windows: win(20, R + 5 * 3_600_000), detail: "" }) // the window reset
+  const s3 = await b.snapshot(true) // read #3: the previous reading is old but from another instance → no baseline
+  expect(s3.providers["openai"]!.windowBaselines).toBeUndefined()
+})
+
+test("events fire at the real transitions only", async () => {
+  const h = new FakeHistory()
+  const src = new FakeSource("openai", 180 * SEC)
+  const { b, clock } = board({ sources: [src], history: h, minMarkMs: 15 * 60_000 })
+  b.markExhausted("openai", T0 + 3_600_000, "quota")
+  expect(h.events.map((e) => e.kind)).toEqual(["mark_set"])
+  // An "ok" reading taken once the mark has lived minMarkMs clears it.
+  clock.advance(16 * 60_000)
+  await b.snapshot(true)
+  expect(h.events.map((e) => e.kind)).toContain("mark_cleared")
+  // A mark already past its reset is swept on the next snapshot.
+  b.markExhausted("openai", clock.now() - 16_000, "short")
+  clock.advance(2000)
+  await b.snapshot(true)
+  expect(h.events.map((e) => e.kind)).toContain("mark_expired")
+})
+
+test("a quota error on a fresh healthy reading contradicts; success verifies the recovery once", async () => {
+  const h = new FakeHistory()
+  const src = new FakeSource("openai", 180 * SEC) // ok @10%
+  const { b, clock } = board({ sources: [src], history: h })
+  await b.snapshot(true) // a fresh healthy reading
+  clock.advance(60_000)
+  b.noteQuotaError("openai", clock.now())
+  expect(h.events.map((e) => e.kind)).toEqual(["quota_error", "contradiction_set"])
+  b.noteSuccess("openai")
+  expect(h.events.map((e) => e.kind)).toEqual(["quota_error", "contradiction_set", "recovery_verified"])
+  b.noteSuccess("openai") // nothing left to verify
+  expect(h.events.filter((e) => e.kind === "recovery_verified").length).toBe(1)
+})
+
+test("a quota error with no reading still logs quota_error (the entry event, no contradiction)", () => {
+  const h = new FakeHistory()
+  const { b } = board({ history: h })
+  b.noteQuotaError("openai", T0)
+  expect(h.events.map((e) => e.kind)).toEqual(["quota_error"])
+})
+
+test("a throwing history never breaks the board", async () => {
+  const h = new FakeHistory()
+  h.throws = true
+  const src = new FakeSource("openai", 180 * SEC)
+  const { b } = board({ sources: [src], history: h })
+  b.started("s1", "openai", { subagent: true })
+  b.finished("s1")
+  b.markExhausted("openai", T0 + 3_600_000, "quota")
+  b.noteQuotaError("openai", T0)
+  b.noteSuccess("openai")
+  b.closeOpenIntervals("cloud_off")
+  const s = await b.snapshot(true)
+  expect(s.providers["openai"]).toBeDefined()
+  b.started("s2", "openai")
+  expect(b.counted("s2")).toBe("openai")
 })

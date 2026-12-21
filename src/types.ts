@@ -1,3 +1,5 @@
+import type { BurnEstimate } from "./burn.ts"
+
 export type ModelRef = { providerID: string; id: string; variant?: string }
 /** An equal in a tier's `models`. `weight` (> 0, default 1) scales a cloud entry's headroom. */
 export type Entry = { model: ModelRef; ceiling: number; overflow: boolean; weight: number }
@@ -57,6 +59,10 @@ export type ProviderState = {
   creditsExhausted?: boolean
   /** The provider's plan identity when its source reports one (openai `plan_type`, the claude credentials tier): calibration decays evidence when it changes. Set by the sources (task 4). */
   planKey?: string
+  /** Measured burn rates (Q weekly, Q5 5-hour), attached from the history calibration cache; absent until the first recompute. */
+  burn?: { weekly?: BurnEstimate; fiveHour?: BurnEstimate }
+  /** Per-window baseline readings at least 15 minutes old in the same window instance — the 5-hour projection input (B4). In-memory only, never persisted. */
+  windowBaselines?: Record<string, { usedPct: number; readAtMs: number; resetsAt?: number }>
   running: number
   /** The host-reported busy count for this snapshot, when the provider has a host status source; merged into `running` by max(). */
   hostBusy?: number

@@ -18,7 +18,7 @@ export type BusyEndReason = "idle" | "failed" | "moved" | "expired" | "unload" |
 export type EventKind = "mark_set" | "mark_expired" | "mark_cleared" | "quota_error" | "contradiction_set" | "recovery_verified"
 
 export type HistoryHooks = {
-  onReading(providerID: string, st: ProviderState, readAtMs: number): void
+  onReading(providerID: string, st: Omit<ProviderState, "running">, readAtMs: number): void
   onBusy(e: { kind: "open"; id: string; sessionID: string; providerID: string; role: "subagent" | "primary"; atMs: number }
     | { kind: "close"; id: string; atMs: number; reason: BusyEndReason }): void
   onEvent(providerID: string, kind: EventKind, atMs: number): void
@@ -300,7 +300,7 @@ export function createHistory(deps: {
 
   // ---- the hooks: O(1), never throw, never touch SQLite ----
 
-  const onReading = (providerID: string, st: ProviderState, readAtMs: number): void => {
+  const onReading = (providerID: string, st: Omit<ProviderState, "running">, readAtMs: number): void => {
     if (closed || !cloudOn() || !isCloud(providerID)) return
     const at = now()
     const planKey = st.planKey !== undefined && PLAN_KEY_PATTERN.test(st.planKey) ? st.planKey : null

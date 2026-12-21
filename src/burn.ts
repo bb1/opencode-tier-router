@@ -102,7 +102,7 @@ function formSegments(rows: ReadingRow[], spans: Span[], changeAt: number | unde
     const dT = b.readAtMs - a.readAtMs
     // A glitch or a clock jump drops the pair; the next pair still forms from b (the anchor restarts, §1.3).
     if (dT < 0 || dUsed < 0) continue
-    if (!sameInstance(a.resetsAtMs, b.resetsAtMs)) continue
+    if (!sameWindowInstance(a.resetsAtMs, b.resetsAtMs)) continue
     const t0 = a.readAtMs
     const t1 = b.readAtMs
     segs.push({ t0, t1, dUsed, dTH: dT / HOUR, B: busyHours(spans, t0, t1), planStale: changeAt !== undefined && t1 < changeAt })
@@ -111,7 +111,7 @@ function formSegments(rows: ReadingRow[], spans: Span[], changeAt: number | unde
 }
 
 /** Two readings belong to the same window instance when their resets agree within 2 minutes; two missing resets are no evidence of a reset. One missing is unverifiable: not the same instance. */
-function sameInstance(a: number | undefined, b: number | undefined): boolean {
+export function sameWindowInstance(a: number | undefined, b: number | undefined): boolean {
   if (a === undefined || b === undefined) return a === undefined && b === undefined
   return Math.abs(a - b) <= SAME_INSTANCE_MS
 }

@@ -1,6 +1,9 @@
+import { randomBytes } from "node:crypto"
 import type { ProviderState, Snapshot, UsageWindow } from "./types.ts"
 import type { HostStatusSource } from "./hoststatus.ts"
 import type { InflightCounts } from "./eventstream.ts"
+import type { BusyEndReason, HistoryHooks } from "./history.ts"
+import { sameWindowInstance } from "./burn.ts"
 
 /** A live in-flight event stream for one local provider (see `src/eventstream.ts`). */
 export interface StreamSource { readonly providerID: string; counts(): InflightCounts | undefined }
@@ -12,6 +15,8 @@ export type SourceReading = {
   windows?: UsageWindow[]; creditLimitUSD?: number; creditRemainingUSD?: number
   /** The claude usage-credit pool is out; the credit-gated models (fable) are unavailable. */
   creditsExhausted?: boolean
+  /** The provider's plan identity when the source reports one: recorded for calibration's plan-change decay. */
+  planKey?: string
   detail: string
 }
 /** A cloud provider's usage reader. Its reading is cached for `ttlMs`. */
@@ -24,13 +29,14 @@ const DEFAULT_MIN_MARK_MS = 15 * 60_000
 const DEFAULT_MAX_RUNNING_MS = 120 * 60_000
 const ERROR_RETRY_MS = 30_000
 const MAX_ERROR_TEXT = 120
+const BASELINE_MIN_AGE_MS = 15 * 60_000 // a window baseline must be at least this old (B4)
 
 /** A cached value with its read time, expiry and the read currently running, if any. */
 type Cell<T> = { value?: T; readAt: number; expiresAt: number; inflight?: Promise<T>; previous?: { value: T; readAt: number } }
 type Probed = { alive: boolean; detail: string }
 type Mark = { untilMs: number; detail: string; setAt: number }
-/** A session counted as running: where, and when it was last marked (`started`). */
-type Counted = { providerID: string; markedAt: number }
+/** A session counted as running: where, when it was last marked (`started`), its busy role and its open history interval. */
+type Counted = { providerID: string; markedAt: number; role: "subagent" | "primary"; intervalId: string }
 
 /**
  * Assembles snapshots of every provider: cloud providers from their limit
@@ -54,6 +60,9 @@ export class LimitBoard {
   private readonly marks = new Map<string, Mark>()
   private readonly contradictions = new Map<string, { sinceMs: number; usedPct: number }>()
   private readonly sessions = new Map<string, Counted>() // sessionID → where it runs
+  private readonly history: HistoryHooks | undefined
+  /** provider → window name → the last fresh reading: the window-baseline bookkeeping (B4). In memory only. */
+  private readonly windowPrev = new Map<string, Map<string, { usedPct: number; readAtMs: number; resetsAt?: number }>>()
 
   /**
    * `active` (default: every provider) is asked on each snapshot; a provider it
@@ -73,6 +82,8 @@ export class LimitBoard {
     quiet?: (providerID: string, at: number) => boolean
     minMarkMs?: number
     maxRunningMs?: number
+    /** Consumption-history hooks: every emission is wrapped — a missing or throwing hook never breaks the board. */
+    history?: HistoryHooks
     log?: (line: string) => void
   }) {
     this.sources = deps.sources
@@ -85,7 +96,15 @@ export class LimitBoard {
     this.quiet = deps.quiet ?? (() => false)
     this.minMarkMs = deps.minMarkMs ?? DEFAULT_MIN_MARK_MS
     this.maxRunningMs = deps.maxRunningMs ?? DEFAULT_MAX_RUNNING_MS
+    this.history = deps.history
     this.log = deps.log ?? (() => {})
+  }
+
+  /** Every history emission goes through here: a missing or throwing hook never breaks the board. */
+  private emit(fn: (h: HistoryHooks) => void): void {
+    const h = this.history
+    if (h === undefined) return
+    try { fn(h) } catch { /* the recorder is best effort */ }
   }
 
   /**
@@ -94,7 +113,9 @@ export class LimitBoard {
    */
   async snapshot(cloud: boolean, only?: ReadonlySet<string>): Promise<Snapshot> {
     const at = this.now()
-    for (const [id, mark] of this.marks) if (at >= mark.untilMs) this.marks.delete(id)
+    const expiredMarks: string[] = []
+    for (const [id, mark] of this.marks) if (at >= mark.untilMs) { this.marks.delete(id); expiredMarks.push(id) }
+    for (const id of expiredMarks) this.emit((h) => h.onEvent(id, "mark_expired", at))
 
     const ids: string[] = []
     const kinds: boolean[] = [] // local?
@@ -160,15 +181,31 @@ export class LimitBoard {
    * mark replaces an earlier one.
    */
   markExhausted(providerID: string, untilMs: number, detail: string): void {
-    this.marks.set(providerID, { untilMs, detail, setAt: this.now() })
+    const at = this.now()
+    this.marks.set(providerID, { untilMs, detail, setAt: at })
+    this.emit((h) => h.onEvent(providerID, "mark_set", at))
   }
 
   /**
    * Counts the session as running on the provider, marked now. Idempotent apart from the mark;
-   * a session started on another provider moves there.
+   * a session started on another provider moves there: its busy interval closes as "moved" and a
+   * new one opens carrying the same session id. `subagent` marks the busy role for calibration.
    */
-  started(sessionID: string, providerID: string): void {
-    this.sessions.set(sessionID, { providerID, markedAt: this.now() })
+  started(sessionID: string, providerID: string, opts?: { subagent?: boolean }): void {
+    const at = this.now()
+    const existing = this.sessions.get(sessionID)
+    if (existing !== undefined) {
+      if (existing.providerID === providerID) {
+        existing.markedAt = at // an idempotent re-start: the interval stays open, as the count is
+        return
+      }
+      const moved = existing
+      this.emit((h) => h.onBusy({ kind: "close", id: moved.intervalId, atMs: at, reason: "moved" }))
+    }
+    const intervalId = randomBytes(8).toString("hex")
+    const role: "subagent" | "primary" = opts?.subagent === true ? "subagent" : "primary"
+    this.sessions.set(sessionID, { providerID, markedAt: at, role, intervalId })
+    this.emit((h) => h.onBusy({ kind: "open", id: intervalId, sessionID, providerID, role, atMs: at }))
   }
 
   /**
@@ -177,6 +214,7 @@ export class LimitBoard {
    * clears it. A provider with no reading yet, a stale one, or one over 80% records nothing.
    */
   noteQuotaError(providerID: string, at: number): void {
+    this.emit((h) => h.onEvent(providerID, "quota_error", at)) // the entry event: every quota error is logged
     if (this.contradictions.has(providerID)) return
     const cell = this.readings.get(providerID)
     if (cell === undefined || cell.value === undefined) return
@@ -184,11 +222,12 @@ export class LimitBoard {
     const pct = cell.value.usedPct
     if (pct === undefined || !(pct < 80)) return
     this.contradictions.set(providerID, { sinceMs: at, usedPct: pct })
+    this.emit((h) => h.onEvent(providerID, "contradiction_set", at))
   }
 
   /** Real work succeeded on the provider: any unverified recovery is confirmed. */
   noteSuccess(providerID: string): void {
-    this.contradictions.delete(providerID)
+    if (this.contradictions.delete(providerID)) this.emit((h) => h.onEvent(providerID, "recovery_verified", this.now()))
   }
 
   /** The provider the session counts as running on, or undefined when it is not counted (or expired). */
@@ -207,13 +246,29 @@ export class LimitBoard {
       const age = at - c.markedAt
       if (!(age > this.maxRunningMs)) continue
       this.sessions.delete(sessionID)
+      const { intervalId, markedAt } = c
+      // The interval ends when the board stopped counting the session, not when the sweep ran.
+      this.emit((h) => h.onBusy({ kind: "close", id: intervalId, atMs: markedAt + this.maxRunningMs, reason: "expired" }))
       this.log(`[tier-router] running count expired: session ${sessionID} on ${c.providerID} after ${Math.floor(age / 60_000)} min`)
     }
   }
 
   /** The session no longer counts as running. Unknown sessions are ignored. */
-  finished(sessionID: string): void {
+  finished(sessionID: string, reason: BusyEndReason = "idle"): void {
+    const c = this.sessions.get(sessionID)
     this.sessions.delete(sessionID)
+    if (c === undefined) return
+    const { intervalId } = c
+    this.emit((h) => h.onBusy({ kind: "close", id: intervalId, atMs: this.now(), reason }))
+  }
+
+  /** Closes every open busy interval with `reason` (plugin unload, `/router cloud off`); the counted sessions stay. */
+  closeOpenIntervals(reason: BusyEndReason): void {
+    const at = this.now()
+    for (const c of this.sessions.values()) {
+      const { intervalId } = c
+      this.emit((h) => h.onBusy({ kind: "close", id: intervalId, atMs: at, reason }))
+    }
   }
 
   private async localState(probe: LocalProbe, at: number): Promise<Omit<ProviderState, "running">> {
@@ -276,6 +331,7 @@ export class LimitBoard {
     const cell = this.cell(this.readings, source.providerID)
     const mark = this.marks.get(source.providerID)
     const fresh = isFresh(cell, at) && !(mark !== undefined && cell.readAt <= mark.setAt && at >= mark.setAt + ERROR_RETRY_MS)
+    const wasFresh = fresh // only a real read is an observation for the history (spec §1.5)
     const reading = fresh ? cell.value! : await this.refresh<SourceReading>(cell, at, async () => {
       try {
         const reading = await source.read(at)
@@ -298,12 +354,48 @@ export class LimitBoard {
     if (reading.creditLimitUSD !== undefined) st.creditLimitUSD = reading.creditLimitUSD
     if (reading.creditRemainingUSD !== undefined) st.creditRemainingUSD = reading.creditRemainingUSD
     if (reading.creditsExhausted !== undefined) st.creditsExhausted = reading.creditsExhausted
+    if (reading.planKey !== undefined) st.planKey = reading.planKey
     // An "ok" reading taken once the mark had lived `minMarkMs` ends it; the same mark, not a later one.
     const current = this.marks.get(source.providerID)
     if (current !== undefined && reading.state === "ok" && cell.readAt > current.setAt && cell.readAt - current.setAt >= this.minMarkMs) {
       this.marks.delete(source.providerID)
+      this.emit((h) => h.onEvent(source.providerID, "mark_cleared", at))
     }
-    return this.withMark(source.providerID, at, st)
+    const out = this.withMark(source.providerID, at, st)
+    if (this.history !== undefined) {
+      try {
+        const burn = this.history.calibration()?.[source.providerID]
+        if (burn !== undefined) out.burn = burn
+      } catch { /* the calibration read never breaks the snapshot */ }
+    }
+    if (!wasFresh) {
+      this.rollBaselines(source.providerID, reading.windows, cell.readAt, out)
+      const recorded = out
+      this.emit((h) => h.onReading(source.providerID, recorded, cell.readAt))
+    }
+    return out
+  }
+
+  /**
+   * Keeps, per provider+window, the last fresh reading, and exposes as `windowBaselines` the
+   * previous one when it is at least 15 minutes old and from the same window instance — the
+   * same-window projection input of the 5-hour pace (B4). In memory only, never persisted.
+   */
+  private rollBaselines(providerID: string, windows: UsageWindow[] | undefined, readAtMs: number, st: Omit<ProviderState, "running">): void {
+    if (windows === undefined || windows.length === 0) return
+    let per = this.windowPrev.get(providerID)
+    if (per === undefined) this.windowPrev.set(providerID, (per = new Map()))
+    const baselines: Record<string, { usedPct: number; readAtMs: number; resetsAt?: number }> = {}
+    let any = false
+    for (const w of windows) {
+      const prev = per.get(w.name)
+      if (prev !== undefined && readAtMs - prev.readAtMs >= BASELINE_MIN_AGE_MS && sameWindowInstance(prev.resetsAt, w.resetsAt)) {
+        baselines[w.name] = prev
+        any = true
+      }
+      per.set(w.name, { usedPct: w.usedPct, readAtMs, ...(w.resetsAt === undefined ? {} : { resetsAt: w.resetsAt }) })
+    }
+    if (any) st.windowBaselines = baselines
   }
 
   /** A mark active at `at` (`at < untilMs`) overrides state, reset time and detail; usage figures stay. */

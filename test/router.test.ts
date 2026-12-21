@@ -45,7 +45,9 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
     remove: [] as string[],
     snapshot: [] as boolean[],
     started: [] as [string, string][],
+    startedOpts: [] as (boolean | undefined)[],
     finished: [] as string[],
+    finishedReasons: [] as (string | undefined)[],
     marked: [] as [string, number, string][],
     contradicted: [] as string[],
     removed: [] as string[],
@@ -88,8 +90,8 @@ function setup(model: string, init: { record?: unknown; options?: Options } = {}
       },
       markExhausted(providerID, untilMs, detail) { calls.marked.push([providerID, untilMs, detail]) },
       noteQuotaError(providerID) { calls.contradicted.push(providerID) },
-      started(sessionID, providerID) { calls.started.push([sessionID, providerID]); counted.set(sessionID, providerID) },
-      finished(sessionID) { calls.finished.push(sessionID); counted.delete(sessionID) },
+      started(sessionID, providerID, opts) { calls.started.push([sessionID, providerID]); calls.startedOpts.push(opts?.subagent); counted.set(sessionID, providerID) },
+      finished(sessionID, reason) { calls.finished.push(sessionID); calls.finishedReasons.push(reason); counted.delete(sessionID) },
       recount: (snap) => snap, // running counts come from `providers` in these tests
       counted: (sessionID) => counted.get(sessionID),
     },
@@ -244,6 +246,32 @@ test("onIdle → board.finished(session)", () => {
   const { router, calls } = setup("tier/mid")
   router.onIdle(S)
   expect(calls.finished).toEqual([S])
+  expect(calls.finishedReasons).toEqual([undefined]) // no reason: the board defaults to "idle"
+})
+
+test("started carries the subagent flag from parentID", async () => {
+  const primary = setup("tier/mid")
+  await primary.router.onPrompt(S)
+  expect(primary.calls.startedOpts).toEqual([false]) // a primary session (no parentID)
+
+  const child = setup("tier/mid")
+  const realGet = child.deps.getSession
+  child.deps.getSession = async (id) => ({ ...(await realGet(id)), parentID: "parent" })
+  await child.router.onPrompt(S)
+  expect(child.calls.startedOpts).toEqual([true]) // a subagent session
+})
+
+test("a prompt that fails after started releases the session as 'failed'", async () => {
+  const { router, deps, calls } = setup("tier/mid")
+  const real = deps.switchModel
+  let failNext = true
+  deps.switchModel = async (id, model) => {
+    if (failNext) { failNext = false; throw new Error("switch failed") }
+    return real(id, model)
+  }
+  await router.onPrompt(S).then(() => undefined, () => undefined)
+  expect(calls.finished).toEqual([S])
+  expect(calls.finishedReasons).toEqual(["failed"])
 })
 
 test("isQuotaError: { status: 429, message: \"subscription_sharing_usage_limit_exceeded: …\" } → true", () => {
