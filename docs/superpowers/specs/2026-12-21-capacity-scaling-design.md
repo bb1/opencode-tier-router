@@ -47,6 +47,7 @@
 - "Bigger subscription → more parallel cloud slots, adapting from measured burn." (confirmed "Y")
 - "B. Redesign the old DB spec to serve our slot calibration needs." (O5)
 - "Although lets add session ids for better attribution later on." (N1, revision 3)
+- "Regarding the percent: let's flip it. 100% is the default target.. For claude we reserve some headroom." (the 5-hour cap flip — implemented in `policy.ts` at `53e9ea2` **before this build**: every provider defaults to 100%; claude-agent is the one reserved provider at 80%. Weekly landing unchanged: L is 100 by default, 80 for claude; Q2 stays open at its default — the reserve stands.)
 - Still standing: "Don't burst more than the window can cover. At least not to an extreme." and "Try to exhaust the limit just on time or +-30m" (both windows).
 - From 2026-12-17: "Let's include everything."
 
@@ -349,7 +350,7 @@ T5     = clamp(hours to the 5-hour reset, or 5 when absent, LANDING_TOLERANCE_H,
 C5     = floor( max(0, fiveHourCapFor(id) − used5) / (Q5 × T5) )
 ```
 
-C5 spends the 5-hour room evenly up to its reset, which is the 5-hour landing. It replaces `ROOM_PER_SLOT`. The caps (openai 100, others 80), `fiveHourBuffer` and the last-15-minute release are unchanged.
+C5 spends the 5-hour room evenly up to its reset, which is the 5-hour landing. It replaces `ROOM_PER_SLOT`. The caps — 100% for every provider by default; claude-agent 80% (its headroom reserve; owner flip 2026-12-21, landed at `53e9ea2` before this build) — `fiveHourBuffer` and the last-15-minute release are as designed.
 
 ### 2.2 Weekly allowance A_W
 

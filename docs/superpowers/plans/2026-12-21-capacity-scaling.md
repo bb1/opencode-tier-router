@@ -14,7 +14,7 @@
 
 ## Global Constraints
 
-- `choose()`, the `policy.ts` caps and buffer gate, the PACE text format (`pacingText`) and `wiring.ts` stay untouched.
+- `choose()`, the `policy.ts` caps and buffer gate, the PACE text format (`pacingText`) and `wiring.ts` stay untouched. (The owner's 5-hour cap flip — 100% default for every provider, claude-agent 80% headroom reserve — landed at `53e9ea2` **before this build**; the build still does not touch `policy.ts`. Task 5's hand-derived values use claude 80 / openai 100, which the flip leaves unchanged.)
 - `burn.ts` and `pacing.ts` stay pure: no I/O, no clock reads — time is passed in.
 - Only `history.ts` imports `bun:sqlite`. Nothing on the routing path awaits the DB. A throwing hook never breaks `snapshot` or routing.
 - Allowlisted fields only: no model ids, detail text, message content, tokens, URLs or emails. Session ids are allowed in `busy.session_id` only, validated against `^ses_[A-Za-z0-9]{1,64}$` (verified 2026-12-21 against 132 live ids: all alphanumeric, ≤26 chars after the prefix); a non-matching value is stored as NULL and the interval is still recorded. `plan_key` against `^[a-z0-9_.-]{1,40}$`, else NULL.
