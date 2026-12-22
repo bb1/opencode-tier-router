@@ -22,6 +22,7 @@ let tempHistorySeq = 0
 
 function fakeContext(opts: {
   options: unknown; models: string[]; sessions: Record<string, Session>; baseURLs: Record<string, string | undefined>; loggedIn?: boolean
+  subagent?: false | { execute?: (input: any, context: any) => any }
 }) {
   const options: Record<string, unknown> = { ...(opts.options as Record<string, unknown>) }
   if (options.historyPath === undefined) options.historyPath = join(TEMP_HISTORY, `db-${tempHistorySeq++}.sqlite`)
@@ -37,6 +38,22 @@ function fakeContext(opts: {
     add: (s: any) => void skills.set(s.id, s),
     update: () => {},
     remove: (id: string) => void skills.delete(id),
+  }
+  // The host's tool registry. Seeded with a `subagent` tool unless a test opts out, so the
+  // plugin's subagent wrapper finds it; `subagent: { execute }` controls what the original does.
+  const tools = new Map<string, any>()
+  if (opts.subagent !== false) {
+    tools.set("subagent", {
+      name: "subagent",
+      execute: (opts.subagent as { execute?: (i: any, c: any) => any } | undefined)?.execute ?? (async () => ({ output: { sessionID: "seed" }, content: [] })),
+    })
+  }
+  const toolEditor = {
+    list: () => [...tools.values()],
+    get: (id: string) => tools.get(id),
+    add: (t: any) => { tools.set(t.name, t); added.tool = t },
+    update: (id: string, fn: (t: any) => void) => { const t = tools.get(id); if (t) fn(t) },
+    remove: (id: string) => void tools.delete(id),
   }
   const reg = { dispose: async () => {} }
   const ctx = {
@@ -88,12 +105,12 @@ function fakeContext(opts: {
     },
     tool: {
       hook: async (name: string, cb: Hook) => ((hooks[`tool.${name}`] = cb), reg),
-      transform: async (cb: (e: any) => void) => (cb({ add: (t: any) => (added.tool = t) }), reg),
+      transform: async (cb: (e: any) => void) => (cb(toolEditor), reg),
     },
     command: { transform: async (cb: (e: any) => void) => (cb({ add: (c: any) => (added.command = c) }), reg) },
     skill: { transform: async (cb: (e: any) => void) => (cb(skillEditor), reg) },
   }
-  return { ctx, hooks, added, storage, calls, contexts, skills, skillEditor }
+  return { ctx, hooks, added, storage, calls, contexts, skills, skillEditor, tools }
 }
 
 const OPTIONS = {
@@ -123,7 +140,7 @@ afterEach(() => {
 
 async function load(
   sessions: Record<string, Session>,
-  extra: { options?: unknown; baseURLs?: Record<string, string | undefined>; loggedIn?: boolean; models?: string[] } = {},
+  extra: { options?: unknown; baseURLs?: Record<string, string | undefined>; loggedIn?: boolean; models?: string[]; subagent?: false | { execute?: (input: any, context: any) => any } } = {},
 ) {
   const f = fakeContext({
     options: extra.options ?? OPTIONS,
@@ -131,6 +148,7 @@ async function load(
     sessions,
     baseURLs: extra.baseURLs ?? { basalt: "http://basalt.test/v1" },
     loggedIn: extra.loggedIn,
+    subagent: extra.subagent,
   })
   const cleanup = await plugin.setup(f.ctx as any)
   if (typeof cleanup === "function") (f as unknown as { cleanup?: () => void }).cleanup = cleanup
@@ -216,6 +234,46 @@ test("the routing line is prepended to the completed subagent result of that chi
     { type: "text", text: "done" },
   ])
   expect(event.result.metadata).toEqual({})
+})
+
+// ---- The subagent execute wrapper: a refused launch is a tool error, not a turn-ender ----
+
+test("the subagent tool's execute is replaced by a different function that forwards input and context and returns the original's result", async () => {
+  const seen: unknown[][] = []
+  const original = async (input: unknown, context: unknown) => {
+    seen.push([input, context])
+    return { output: { sessionID: "c1" }, content: "ok" }
+  }
+  const { tools } = await load({}, { subagent: { execute: original } })
+  const wrapped = tools.get("subagent").execute
+  // A different function reference is the whole point: it is what routes the call through
+  // OpenCode's promise adapter, which converts a rejection into a Tool.Error for that call alone.
+  expect(wrapped).not.toBe(original)
+  const input = { agent: "mid" }
+  const context = { signal: undefined }
+  expect(await wrapped(input, context)).toEqual({ output: { sessionID: "c1" }, content: "ok" })
+  expect(seen).toEqual([[input, context]]) // forwarded unchanged
+})
+
+test("a rejection of the original subagent execute comes out with the same message", async () => {
+  const msg = "mid unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1"
+  const rejecting = () => Promise.reject(new Error(msg))
+  const { tools } = await load({}, { subagent: { execute: rejecting } })
+  const wrapped = tools.get("subagent").execute
+  expect(wrapped).not.toBe(rejecting)
+  await expect(wrapped({}, {})).rejects.toThrow(msg)
+})
+
+test("with no subagent tool: setup completes, router_status registers, and the warning is logged once across rebuilds", async () => {
+  const mkNoSubagent = () =>
+    fakeContext({ options: OPTIONS, models: ["basalt/q", "openai/sol"], sessions: {}, baseURLs: { basalt: "http://basalt.test/v1" }, subagent: false })
+  const f1 = mkNoSubagent()
+  await plugin.setup(f1.ctx as any) // first load
+  const f2 = mkNoSubagent()
+  await plugin.setup(f2.ctx as any) // a rebuild
+  expect(f1.added.tool.name).toBe("router_status") // setup completed and still registered the status tool
+  const warnings = logged.filter((l) => String(l[1] ?? "").includes("no subagent tool"))
+  expect(warnings).toHaveLength(1) // once, not once per rebuild
 })
 
 test("router_status lists providers, tiers and the dropped entry as a warning", async () => {

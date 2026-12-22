@@ -44,6 +44,9 @@ const PLUGIN_DIR = dirname(dirname(fileURLToPath(import.meta.url)))
 const activeStreams = new Map<string, EventStream>()
 const streamKey = (providerID: string, url: string): string => `${providerID}\u0000${url}`
 
+/** Set once the "no subagent tool" warning has been logged, so a reload does not repeat it. */
+let warnedNoSubagentTool = false
+
 export default Plugin.define({
   id: "tier-router",
   async setup(ctx) {
@@ -357,6 +360,34 @@ export default Plugin.define({
         if (content !== undefined) event.result = { ...event.result, content }
       } catch (err) {
         console.error(LOG, "routing line failed:", describeError(err))
+      }
+    })
+
+    // 7b. Wrap the built-in `subagent` tool's execute. When a launch is refused — or fails for
+    // any other reason — the router's error is thrown from the `prompt` hook, where OpenCode runs
+    // session hooks as a bare promise and treats a throw as a defect; a defect ends the
+    // orchestrator's whole turn whenever another tool call of the same step is still running.
+    // Replacing `execute` with a NEW function routes the call through OpenCode's promise adapter,
+    // which converts any rejection into a `Tool.Error` for that call alone, so a refused launch
+    // returns the router's exact text as a tool error and the turn goes on. The replacement MUST
+    // be a new function: left as it is, the adapter keeps the original and the refusal stays a
+    // turn-ending defect. It looks like a no-op and is not. Installing it must never throw (a
+    // throw would disable the whole plugin), and a missing tool is warned about once, not per reload.
+    await ctx.tool.transform((editor) => {
+      try {
+        if (editor.get("subagent") === undefined) {
+          if (!warnedNoSubagentTool) {
+            warnedNoSubagentTool = true
+            console.error(LOG, "no subagent tool to wrap; a refused launch may end the turn")
+          }
+          return
+        }
+        editor.update("subagent", (tool) => {
+          const inner = tool.execute
+          tool.execute = ((input: any, context: any) => inner(input, context)) as typeof inner
+        })
+      } catch (err) {
+        console.error(LOG, "subagent wrapper not installed:", describeError(err))
       }
     })
 
