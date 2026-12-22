@@ -422,3 +422,21 @@ On the real instance, after a few subagent-hours:
    instance. Record the first measured Q/Q5 and the landing verdicts in
    `docs/superpowers/specs/2026-12-21-capacity-scaling-design.md` — the owner's acceptance test for
    the capacity model is the post-facto landing, not the seeds.
+
+## Mid-turn fallback, 2026-12-22
+
+OpenCode **2.6.7**, isolated instance (own XDG directories, `--standalone`), `cloud: false`. Two fake
+providers on one local server: `capped` (works, then answers with a quota error) and `backup`. No
+cloud and no GPU host was contacted. Tier `orchestrator`: `models: ["capped/a"]`,
+`fallback: ["backup/b"]`. Command: `opencode run --standalone --auto -m tier/orchestrator --agent orchestrator …`.
+
+| # | Case | Observed | Result |
+|---|---|---|---|
+| 0 | Before the change: a tool call, then a 429 `insufficient_quota` | exit 1, `Failed to drain Session`; `backup` never asked | the bug, reproduced |
+| 1 | The same, after | `backup` got the same step, tool result included; exit 0 | PASS |
+| 2 | The cap as `subscription_sharing_usage_limit_exceeded` inside a 200 stream | as 1 | PASS |
+| 3 | `backup` capped too | one move, then exit 1; log: `no fallback after a cap on backup/b#default: orchestrator unavailable: capped exhausted, fallback backup/b hit its limit` | PASS |
+| 4 | The parent goes idle, a subagent's result wakes it, and its model is capped | stored order: `idle`, `synthetic` (`<background-result>`), `model-switched` to `backup`, `assistant` on `backup`, `idle: succeeded`; no user message | PASS |
+
+Not checked live: a real cap on Claude or ChatGPT, a cap after output has started, and the re-check
+at idle (unit tests only).

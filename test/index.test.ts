@@ -878,3 +878,66 @@ test("a history path that cannot be opened is a no-op recorder: setup, prompts a
   ;(f as unknown as { cleanup?: () => void }).cleanup!()
   expect(logged.some((l) => l.some((a) => String(a).includes("consumption history disabled")))).toBe(true)
 })
+
+// ---- mid-turn fallback (spec 2026-12-22) ----
+
+const CAP_OPTIONS = { cloud: false, codexHome: OPTIONS.codexHome, tiers: { t: { models: ["basalt/q"], fallback: "backup/b" } } }
+const loadCap = (session: Session) => load({ s1: session }, {
+  options: CAP_OPTIONS, models: ["basalt/q", "backup/b"], baseURLs: { basalt: "http://basalt.test/v1", backup: "http://backup.test/v1" },
+})
+const capEvent = (model: string) => ({
+  sessionID: "s1", model: { providerID: model.split("/")[0], id: model.split("/")[1], variant: "default" },
+  error: { type: "provider.quota", message: "limit" }, decision: { retry: false } as { retry: boolean; delay?: number },
+})
+
+test("retry hook: a cap on a routed session switches it, asks for an immediate retry and announces the route", async () => {
+  const { hooks, calls } = await loadCap({ id: "s1", model: { providerID: "tier", id: "t" } })
+  await hooks["session.prompt"]!({ sessionID: "s1" })
+  const e = capEvent("basalt/q")
+  await hooks["session.retry"]!(e)
+  expect(e.decision).toEqual({ retry: true, delay: 0 })
+  expect(calls.switchModel.at(-1)).toEqual({ sessionID: "s1", model: { providerID: "backup", id: "b" } })
+  expect(calls.entries.at(-1).value).toContain("fallback backup/b because basalt")
+  expect(String(logged.at(-1))).toContain("session s1: [router] t → backup/b")
+})
+
+test("retry hook: every model capped → no retry", async () => {
+  const { hooks } = await loadCap({ id: "s1", model: { providerID: "tier", id: "t" } })
+  await hooks["session.prompt"]!({ sessionID: "s1" })
+  await hooks["session.retry"]!(capEvent("basalt/q"))
+  const e = capEvent("backup/b")
+  await hooks["session.retry"]!(e)
+  expect(e.decision).toEqual({ retry: false })
+})
+
+test("retry hook: a cap on an unmanaged session → no retry, no switch", async () => {
+  const { hooks, calls } = await loadCap({ id: "s1", model: { providerID: "basalt", id: "q" } })
+  const e = capEvent("basalt/q")
+  await hooks["session.retry"]!(e)
+  expect(e.decision).toEqual({ retry: false })
+  expect(calls.switchModel).toEqual([])
+})
+
+test("idle hook: a capped provider is left before the next wake-up, with the route announced", async () => {
+  const f = await loadCap({ id: "s1", model: { providerID: "tier", id: "t" } })
+  await f.hooks["session.prompt"]!({ sessionID: "s1" })
+  await f.hooks["session.retry"]!({ ...capEvent("basalt/q"), sessionID: "other" }) // another session hit the cap
+  await f.hooks["session.experimental.idle"]!({ sessionID: "s1" })
+  expect(f.calls.switchModel.at(-1)).toEqual({ sessionID: "s1", model: { providerID: "backup", id: "b" } })
+  expect(f.calls.entries.at(-1).value).toContain("fallback backup/b")
+})
+
+test("idle hook never throws, also for an unknown session", async () => {
+  const { hooks } = await loadCap({ id: "s1", model: { providerID: "tier", id: "t" } })
+  await hooks["session.experimental.idle"]!({ sessionID: "missing" })
+})
+
+test("retry hook: a subagent's move is logged too, and leaves no line behind for its next tool result", async () => {
+  const { hooks } = await loadCap({ id: "s1", parentID: "p", model: { providerID: "tier", id: "t" } })
+  await hooks["session.prompt"]!({ sessionID: "s1" })
+  await hooks["session.retry"]!(capEvent("basalt/q"))
+  expect(String(logged.at(-1))).toContain("session s1: [router] t → backup/b")
+  const event: any = { tool: "subagent", status: "completed", result: { output: { sessionID: "s1" }, content: "x" } }
+  await hooks["tool.execute.after"]!(event)
+  expect(event.result.content).toBe("x")
+})

@@ -32,6 +32,8 @@ const CLOSED_BASE_URL = "http://127.0.0.1:9/v1"
 const LOG = "[tier-router]"
 const REGISTRY_TIMEOUT_MS = 5_000
 const ENTRY_TIMEOUT_MS = 2_000
+/** Going idle waits at most this long for the re-check of the session's model. */
+const IDLE_ROUTE_TIMEOUT_MS = 5_000
 const STATUS_ASK = "Show me this tier router status exactly as it is, in a code block, with no commentary and no tool calls:\n\n"
 
 const readText = (p: string) => readFile(p, "utf8")
@@ -306,12 +308,30 @@ export default Plugin.define({
         if (fault) throw new Error(`tier router failed: ${short}`)
       }
     })
-    await ctx.session.hook("experimental.idle", (event) => router.onIdle(event.sessionID))
-    await ctx.session.hook("retry", (event) => {
+    await ctx.session.hook("experimental.idle", async (event) => {
+      router.onIdle(event.sessionID)
+      // A subagent's result wakes the session without the prompt hook, so its model is checked now.
+      try {
+        await bounded(IDLE_ROUTE_TIMEOUT_MS, async () => announce(event.sessionID, await router.onIdleRoute(event.sessionID)))
+      } catch (err) {
+        console.error(LOG, "idle hook failed:", describeError(err))
+      }
+    })
+    await ctx.session.hook("retry", async (event) => {
       try {
         const e: RetryEvent = { model: event.model, error: event.error, decision: { ...event.decision } }
-        router.onRetry(e)
+        const capped = router.onRetry(e)
         if (event.decision.retry && !e.decision.retry) event.decision = { retry: false }
+        if (!capped) return
+        // OpenCode selects the session's model again for each attempt, so a switch made here serves the
+        // retry, on any provider, and the turn goes on. (Live on 2.6.7; see test/live/README.md.)
+        const outcome = await router.onCapped(event.sessionID, event.model)
+        if (outcome === undefined) return
+        event.decision = { retry: true, delay: 0 }
+        if (outcome.kind !== "routed") return
+        if (outcome.primary) return await announce(event.sessionID, outcome)
+        router.takeRoutingLine(event.sessionID) // the launch receipt has gone out; a later result must not carry this line
+        console.error(`${LOG} session ${event.sessionID}: ${outcome.line}`)
       } catch (err) {
         console.error(LOG, "retry hook failed:", describeError(err))
       }

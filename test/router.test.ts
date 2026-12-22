@@ -1152,3 +1152,133 @@ test("a failed model switch persists the interval with the opening model", async
   expect(rows).toHaveLength(1)
   expect(rows[0]).toEqual({ provider: "openai", role: "primary", model: "openai/sol#medium", end_reason: "failed" })
 })
+
+// ---- mid-turn fallback (spec 2026-12-22) ----
+
+/** Error shapes as recorded in the live database. */
+const CHATGPT_CAP = { type: "provider.chatgpt-limit", status: 200, message: "ChatGPT usage limit reached. Check ChatGPT Settings → Usage for details." }
+const CLAUDE_CAP = { type: "provider.quota", message: "You've hit your 5-hour limit · resets 3:40pm (Europe/Berlin)", retryAfterMs: 10_018_934 }
+const ORCH = {
+  models: [{ model: "claude-agent/opus#high", ceiling: 80 }],
+  fallback: [{ model: "openai/sol#medium", ceiling: 80 }, "basalt/q#xhigh", "corridor-inference/q"],
+}
+const ORCH_OPTIONS = makeOptions({ orchestrator: ORCH })
+const OPUS = m("claude-agent/opus#high")
+const onOpus = { tier: "orchestrator", current: OPUS, via: "models" }
+const exhausted = () => p("cloud", "exhausted", { usedPct: 10 })
+
+test("isQuotaError: the recorded ChatGPT and Claude cap errors count whatever their status", () => {
+  expect(isQuotaError(CHATGPT_CAP)).toBe(true)
+  expect(isQuotaError({ type: "provider.chatgpt-workspace-limit", status: 200 })).toBe(true)
+  expect(isQuotaError({ type: "provider.quota", message: "out of usage" })).toBe(true)
+  expect(isQuotaError({ type: "provider.rate-limit", status: 429, message: "slow down" })).toBe(false)
+  expect(isQuotaError({ type: "provider.internal", status: 200, message: "the engine ended" })).toBe(false)
+})
+
+test("onRetry says whether the error was a cap on a real model", () => {
+  const { router } = setup("claude-agent/opus#high")
+  expect(router.onRetry(retryEvent("claude-agent/opus#high", CLAUDE_CAP))).toBe(true)
+  expect(router.onRetry(retryEvent("claude-agent/claude-fable-5-2#medium", CLAUDE_CAP))).toBe(true)
+  expect(router.onRetry(retryEvent("basalt/q#xhigh", { status: 503, type: "provider.internal" }))).toBe(false)
+  expect(router.onRetry(retryEvent("tier/mid", CLAUDE_CAP))).toBe(false)
+})
+
+test("onCapped: opus capped → the session moves to gpt, recorded and counted there", async () => {
+  const { router, kv, calls, env } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  env.providers["claude-agent"] = exhausted()
+  const outcome = await router.onCapped(S, OPUS)
+  expect(calls.switchModel).toEqual([m("openai/sol#medium")])
+  expect(kv.get(KEY)).toEqual({ tier: "orchestrator", current: m("openai/sol#medium"), via: "fallback" })
+  expect(calls.started).toEqual([[S, "openai"]])
+  expect(outcome).toMatchObject({ kind: "routed", model: m("openai/sol#medium"), via: "fallback", sticky: false })
+})
+
+test("onCapped twice: opus, then gpt capped → basalt", async () => {
+  const { router, calls, env } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  env.providers["claude-agent"] = exhausted()
+  await router.onCapped(S, OPUS)
+  env.providers.openai = exhausted()
+  await router.onCapped(S, m("openai/sol#medium"))
+  expect(calls.switchModel).toEqual([m("openai/sol#medium"), m("basalt/q#xhigh")])
+})
+
+test("onCapped never picks the failed model again, even while its provider still reads healthy", async () => {
+  const { router, calls } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  await router.onCapped(S, OPUS)
+  expect(calls.switchModel).toEqual([m("openai/sol#medium")])
+})
+
+test("onCapped: a hand-picked model is left alone", async () => {
+  const noRecord = setup("claude-agent/opus#medium", { options: ORCH_OPTIONS })
+  expect(await noRecord.router.onCapped(S, m("claude-agent/opus#medium"))).toBeUndefined()
+  const otherModel = setup("claude-agent/opus#medium", { options: ORCH_OPTIONS, record: onOpus })
+  expect(await otherModel.router.onCapped(S, m("claude-agent/opus#medium"))).toBeUndefined()
+  expect([...noRecord.calls.switchModel, ...otherModel.calls.switchModel]).toEqual([])
+})
+
+test("onCapped: a prompt already moved the session → \"moved\", no second switch", async () => {
+  const { router, calls } = setup("basalt/q#xhigh", { options: ORCH_OPTIONS, record: { tier: "orchestrator", current: m("basalt/q#xhigh"), via: "fallback" } })
+  expect(await router.onCapped(S, OPUS)).toEqual({ kind: "moved" })
+  expect(calls.switchModel).toEqual([])
+})
+
+test("onCapped: nothing eligible → undefined, the reasons logged, the session kept", async () => {
+  const { router, kv, calls, env } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  env.providers = { "claude-agent": exhausted(), openai: exhausted(), basalt: p("local", "down"), "corridor-inference": p("local", "down") }
+  expect(await router.onCapped(S, OPUS)).toBeUndefined()
+  expect(calls.switchModel).toEqual([])
+  expect(calls.removed).toEqual([])
+  expect(kv.get(KEY)).toEqual(onOpus)
+  expect(calls.logs.join("\n")).toContain("orchestrator unavailable: ")
+})
+
+test("onCapped: a failing switch → undefined, the old record restored", async () => {
+  const { router, kv, calls } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus, failSwitch: true })
+  expect(await router.onCapped(S, OPUS)).toBeUndefined()
+  expect(kv.get(KEY)).toEqual(onOpus)
+  expect(calls.logs.join("\n")).toContain("switch failed")
+})
+
+test("onIdleRoute: over its ceiling → the session leaves opus before the next wake-up, not counted as running", async () => {
+  const { router, calls, env } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  env.providers["claude-agent"] = p("cloud", "ok", { usedPct: 85 })
+  const outcome = await router.onIdleRoute(S)
+  expect(outcome).toMatchObject({ kind: "routed", model: m("openai/sol#medium") })
+  expect(calls.switchModel).toEqual([m("openai/sol#medium")])
+  expect(calls.started).toEqual([])
+})
+
+test("onIdleRoute: opus eligible again → back from the fallback", async () => {
+  const { router, kv, calls } = setup("basalt/q#xhigh", { options: ORCH_OPTIONS, record: { tier: "orchestrator", current: m("basalt/q#xhigh"), via: "fallback" } })
+  await router.onIdleRoute(S)
+  expect(calls.switchModel).toEqual([OPUS])
+  expect(kv.get(KEY)).toEqual(onOpus)
+})
+
+test("onIdleRoute: no change → nothing written, switched or announced", async () => {
+  const { router, calls, env } = setup("basalt/q#xhigh", { options: ORCH_OPTIONS, record: { tier: "orchestrator", current: m("basalt/q#xhigh"), via: "fallback" } })
+  env.providers["claude-agent"] = exhausted()
+  env.providers.openai = exhausted()
+  expect(await router.onIdleRoute(S)).toBeUndefined()
+  expect([calls.set, calls.switchModel, calls.started]).toEqual([[], [], []])
+})
+
+test("onIdleRoute leaves subagents, unmanaged and hand-picked sessions alone, and keeps the record", async () => {
+  const child = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  child.env.providers["claude-agent"] = exhausted()
+  const get = child.deps.getSession
+  child.deps.getSession = async (id) => ({ ...(await get(id)), parentID: "ses_parent" })
+  expect(await child.router.onIdleRoute(S)).toBeUndefined()
+  const picked = setup("claude-agent/opus#medium", { options: ORCH_OPTIONS, record: onOpus })
+  expect(await picked.router.onIdleRoute(S)).toBeUndefined()
+  expect(await setup("basalt/q", { options: ORCH_OPTIONS }).router.onIdleRoute(S)).toBeUndefined()
+  expect([...child.calls.switchModel, ...picked.calls.switchModel, ...picked.calls.remove]).toEqual([])
+})
+
+test("onIdleRoute: a refusal keeps the session where it is", async () => {
+  const { router, kv, calls, env } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  env.providers = { "claude-agent": exhausted(), openai: exhausted(), basalt: p("local", "down"), "corridor-inference": p("local", "down") }
+  expect(await router.onIdleRoute(S)).toBeUndefined()
+  expect(calls.switchModel).toEqual([])
+  expect(kv.get(KEY)).toEqual(onOpus)
+})

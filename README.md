@@ -15,9 +15,10 @@ Paid OpenRouter overflow keeps the top tiers available, under a daily spend cap.
 - Each prompt passes the plugin's `prompt` hook. This includes the first prompt of a subagent's child session.
   - When the session's model is `tier/<name>`, the plugin chooses a real model and switches the session to it for that same prompt.
   - When no model is eligible, the plugin refuses with the reasons and reset times. For a subagent, that text reaches the orchestrator as the tool error, and the refused child session, which never ran a turn, is removed.
+- When a routed session's model hits a cap in the middle of a turn, the plugin moves the session to the next eligible model, on any provider, and the turn goes on. See "Mid-turn fallback".
 - A routed session is sticky. It keeps its model while that model stays eligible.
   - This holds also when the client sends the `tier/*` model again with each prompt: the session's own record keeps it on its model.
-  - If you pick another model by hand, the plugin stops managing the session. It logs one line, `[tier-router] released session <id>: model changed by hand (recorded <model>, session on <model>)`. The same happens, with its own reason, when the session's tier is removed from the config.
+  - If you pick another model by hand, the plugin stops managing the session: **it then has no fallback**. It logs one line, `[tier-router] released session <id>: model changed by hand (recorded <model>, session on <model>)`. The same happens, with its own reason, when the session's tier is removed from the config.
   - If you pick a `tier/*` model again, the plugin manages it again.
 - Fail-closed: a tier model the plugin did not resolve goes to the closed port and fails at once. Retries for provider `tier` are vetoed.
 
@@ -129,12 +130,21 @@ Routing a session reads only the providers its tier names, in `models` and `fall
 4. If nothing in `models` is eligible, the fallback list is walked in order. The first entry that is eligible (as above, with its own ceiling) and whose `onlyWhenCloudOff` condition holds is used. Its routing line names why, for example `fallback: openai exhausted until 14:10, claude-agent 100% used`. Fallback entries skipped before it are named too, as `fallback <model> <reason>`.
 5. Otherwise the tier refuses, with the reasons and reset times. A tier with no local model (`requireLocal: false`) refuses while cloud is off with `<tier> unavailable: cloud off and the tier has no local model — switch cloud on with /router cloud on`.
 
-Reactive layer: a quota error vetoes the retry, so the session fails at once with a readable message. A quota error is an HTTP 429 naming a usage limit or quota, or any error whose stated wait before retrying is more than 5 minutes. Short rate limits keep OpenCode's normal backoff.
+Reactive layer: a quota error vetoes the normal retry. A session the plugin manages then falls back (see "Mid-turn fallback"); any other session fails at once with a readable message. A quota error is one of OpenCode's cap types (`provider.quota`, `provider.chatgpt-limit`, `provider.chatgpt-workspace-limit`) whatever its status, an HTTP 429 naming a usage limit or quota, or any error whose stated wait before retrying is more than 5 minutes. Short rate limits keep OpenCode's normal backoff.
 
 - A quota error marks that provider exhausted for the stated wait, or for `cooldownMinutes` when none is given, at most 7 days. The status shows the mark with the model that hit the limit, for example `(quota error (429) on openai/sol#medium)`.
 - The provider's usage is read again no later than 30 s after the mark. A reading that says the provider is fine ends the mark only once the mark has lived `cooldownMinutes`. A source that over-reports headroom therefore cannot end the mark at once and send the next session into the same limit. A mark shorter than that simply runs out. A reading that is unknown or exhausted leaves the mark in place.
 - The retry veto and the marks apply to **every session in this OpenCode server that uses the provider**, not only to tier-managed sessions: the `retry` hook sees them all, and a marked provider is skipped by every tier.
 - A usage request that fails or answers unreadably is retried after 30 s, not after the source's normal cache time.
+
+### Mid-turn fallback
+
+OpenCode runs the `prompt` hook only for user prompts. A subagent's `<background-result>` wakes its parent without it, and an orchestrator is woken that way most of the time. Two more checks cover this:
+
+- **On a cap.** When the model of a managed session, primary or subagent, hits a quota error, the plugin marks the provider and applies the policy again without the failed model. It switches the session and OpenCode retries the same step at once, with the tool results so far. If that model is capped too, the next one is tried. When nothing is eligible, the turn fails with the provider's error and the log names the reasons.
+- **On going idle.** A managed primary session is routed again, so its next wake-up starts on the model the policy picks now. This is how ceilings hold between user prompts, and how a session returns from its fallback. Going idle waits at most 5 s for it. A refusal keeps the session where it is.
+
+Each move is logged, and a primary session's model is told through its context entry. A session on a model picked by hand is never moved. To hand it back to the plugin, pick its `tier/*` model again.
 
 ## Slots
 
@@ -427,10 +437,10 @@ bun scripts/consumption-history.ts --landing           # did each window land at
 
 ## Compatibility
 
-- Built and tested against OpenCode **2.5.1** (`@opencode/plugin` 2.5.1, Promise API, server part only).
+- Built and tested against OpenCode **2.5.1** (`@opencode/plugin` 2.5.1, Promise API, server part only). Mid-turn fallback was checked live on **2.6.7**.
 - Two of the hooks it relies on may change between OpenCode releases:
   - `experimental.idle`: counts running sessions per local provider, which `slots` relies on. A turn that never reports idle stops counting after `maxRunningMinutes`.
-  - `retry`: its veto makes unresolved tier models and quota errors fail at once.
+  - `retry`: its veto makes unresolved tier models and quota errors fail at once. Mid-turn fallback also relies on OpenCode selecting the session's model again for each attempt. The docs do not promise that, so check it after an upgrade (`test/live/README.md`, "Mid-turn fallback").
 
 ## Development
 

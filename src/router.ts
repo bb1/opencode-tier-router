@@ -55,12 +55,16 @@ export type Routed = {
 }
 /** The router stopped managing the session on this prompt (model picked by hand, tier removed). */
 export type Released = { kind: "released"; primary: boolean; reason: string }
+/** A capped session that a prompt had already moved to another model: only the retry is left to do. */
+export type Moved = { kind: "moved" }
 /** What a prompt came to; undefined for a session the router leaves alone. */
 export type PromptOutcome = Routed | Released
 
 /** What the router stores per tier-managed session under `session/<id>`. */
 type SessionRecord = { tier: string; current: ModelRef; via: "models" | "fallback" }
 
+/** OpenCode's own types for a spent plan or quota. A ChatGPT cap arrives inside a 200 response, so the status says nothing. */
+const CAP_TYPES = new Set(["provider.quota", "provider.chatgpt-limit", "provider.chatgpt-workspace-limit"])
 /** `rate_limit_exceeded` is a short rate limit, so it is excluded. */
 const QUOTA = /usage[ _]limit|quota|(?<!rate_)limit_exceeded|insufficient_quota/i
 /** Routing lines not taken (primary sessions have no subagent tool result) are dropped oldest first past this. */
@@ -88,12 +92,13 @@ const QUOTA_RETRY_AFTER_MS = 5 * 60_000
 const positiveMs = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined)
 
 /**
- * A quota error: a 429 whose type or message names a usage limit or quota
+ * A quota error: one of OpenCode's cap types (`CAP_TYPES`) whatever its status, a 429 whose type or message names a usage limit or quota
  * (short rate limits are not), or any error stating a wait (`retryAfterMs`)
  * longer than 5 minutes.
  */
 export function isQuotaError(e: RetryEvent["error"]): boolean {
   if (typeof e !== "object" || e === null) return false
+  if (e.type !== undefined && CAP_TYPES.has(e.type)) return true
   if ((positiveMs(e.retryAfterMs) ?? 0) > QUOTA_RETRY_AFTER_MS) return true
   return e.status === 429 && QUOTA.test(`${e.type ?? ""} ${e.message ?? ""}`)
 }
@@ -160,8 +165,32 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     }
   }
 
-  /** Undefined when the session is not (or no longer) routed by the router. */
-  async function routeSession(sessionID: string, session: SessionView): Promise<PromptOutcome | undefined> {
+  /**
+   * The session's record when the router manages it and it is still on the recorded model. Unlike a
+   * prompt, a caller of this never releases a session whose model was picked by hand: the next prompt does.
+   */
+  async function managedRecord(sessionID: string, session: SessionView): Promise<SessionRecord | undefined> {
+    const record = await deps.store.get(keyOf(sessionID))
+    return isSessionRecord(record) && sameSessionModel(session.model, record.current) ? record : undefined
+  }
+
+  /** Runs `work` after everything queued for the session has settled, whether it failed or not. */
+  function enqueue<T>(sessionID: string, work: () => Promise<T>): Promise<T> {
+    const run = (chains.get(sessionID) ?? Promise.resolve()).then(work)
+    const tail = run.then(noop, noop)
+    chains.set(sessionID, tail)
+    void tail.then(() => {
+      if (chains.get(sessionID) === tail) chains.delete(sessionID)
+    })
+    return run
+  }
+
+  /**
+   * Undefined when the session is not (or no longer) routed by the router.
+   * `failed`: its model just hit its cap and is not picked again.
+   * `idle`: no turn is starting, so it is not counted as running, and undefined when nothing changes.
+   */
+  async function routeSession(sessionID: string, session: SessionView, how: { failed?: ModelRef; idle?: boolean } = {}): Promise<PromptOutcome | undefined> {
     const key = keyOf(sessionID)
 
     let tierName: string
@@ -205,9 +234,10 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     // `held`: the provider this session already counts as running on (a slot it holds), read with the counts.
     const snap = deps.board.recount(await deps.board.snapshot(on, providersOf(tier)))
     const held = deps.board.counted(sessionID)
-    const decision = choose(tier, snap, { ...options, cloud: on }, current, held)
+    const decision = choose(tier, snap, { ...options, cloud: on }, current, held, how.failed)
     if (decision.kind === "refuse") throw new RouterRefusal(decision.message)
-    deps.board.started(sessionID, decision.model.providerID, { subagent: session.parentID !== undefined, model: decision.model })
+    if (how.idle === true && previous !== undefined && decision.via === previous.via && sameSessionModel(decision.model, previous.current)) return
+    if (how.idle !== true) deps.board.started(sessionID, decision.model.providerID, { subagent: session.parentID !== undefined, model: decision.model })
 
     try {
       // The record first: if it cannot be written, the session is still on its tier model and is routed again.
@@ -224,7 +254,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
         }
       }
     } catch (err) {
-      deps.board.finished(sessionID, "failed") // this prompt fails, so the session is not running
+      if (how.idle !== true) deps.board.finished(sessionID, "failed") // this prompt fails, so the session is not running
       throw err
     }
     managed.add(sessionID)
@@ -247,13 +277,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
      * Resolves with what was routed, or undefined for a session the router leaves alone.
      */
     onPrompt(sessionID: string, messageID?: string): Promise<PromptOutcome | undefined> {
-      const run = (chains.get(sessionID) ?? Promise.resolve()).then(() => route(sessionID, messageID))
-      const tail = run.then(noop, noop)
-      chains.set(sessionID, tail)
-      void tail.then(() => {
-        if (chains.get(sessionID) === tail) chains.delete(sessionID)
-      })
-      return run
+      return enqueue(sessionID, () => route(sessionID, messageID))
     },
 
     onIdle(sessionID: string): void {
@@ -265,17 +289,59 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     },
 
     /**
+     * The session's model hit its cap in the middle of a turn: moves a managed session to the next
+     * eligible model, as a prompt would. A result means "retry now"; undefined means the turn fails
+     * (not managed, picked by hand, nothing eligible, or the switch failed). Never rejects.
+     */
+    async onCapped(sessionID: string, failed: ModelRef): Promise<Routed | Moved | undefined> {
+      try {
+        return await enqueue(sessionID, async () => {
+          const session = await deps.getSession(sessionID)
+          const record = await managedRecord(sessionID, session)
+          if (record === undefined) return
+          if (!sameSessionModel(record.current, failed)) return { kind: "moved" as const }
+          const outcome = await routeSession(sessionID, session, { failed })
+          return outcome?.kind === "routed" ? outcome : undefined
+        })
+      } catch (err) {
+        deps.log(`${LOG} session ${sessionID}: no fallback after a cap on ${formatModel(failed)}: ${reasonOf(err)}`)
+        return undefined
+      }
+    },
+
+    /**
+     * Routes a primary session again as it goes idle. What wakes it next may be a subagent's result,
+     * which passes no prompt hook. Call it after `onIdle`. Resolves with the new route, or undefined
+     * when nothing changed. Never rejects; a refusal keeps the session where it is.
+     */
+    async onIdleRoute(sessionID: string): Promise<Routed | undefined> {
+      try {
+        return await enqueue(sessionID, async () => {
+          const session = await deps.getSession(sessionID)
+          if (session.parentID !== undefined) return
+          if ((await managedRecord(sessionID, session)) === undefined) return
+          const outcome = await routeSession(sessionID, session, { idle: true })
+          return outcome?.kind === "routed" ? outcome : undefined
+        })
+      } catch (err) {
+        if (!(err instanceof RouterRefusal)) deps.log(`${LOG} session ${sessionID}: re-check at idle failed: ${reasonOf(err)}`)
+        return undefined
+      }
+    },
+
+    /**
      * Vetoes retries of an unresolved tier model and of quota errors. A quota
      * error also marks the provider exhausted for the stated `retryAfterMs`, or
      * else for `cooldownMinutes`, at most 7 days; the mark names the model.
+     * True for a quota error on a real model: `onCapped` may then find another one.
      */
-    onRetry(e: RetryEvent): void {
+    onRetry(e: RetryEvent): boolean {
       try {
         if (e.model.providerID === TIER_PROVIDER) {
           veto(e.decision)
-          return
+          return false
         }
-        if (!isQuotaError(e.error)) return
+        if (!isQuotaError(e.error)) return false
         veto(e.decision) // first, so a failure below cannot leave the retry enabled
         // A credit-gated model's (fable) quota error is a credit-pool signal, not a provider-health
         // signal. The proactive creditsExhausted block already removes it from routing, and the
@@ -283,13 +349,14 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
         // whole provider here would take opus/sonnet down with fable — exactly what fable isolation
         // forbids (owner 2026-12-21). The source's normal re-read re-checks the pool, so a
         // replenishment is picked up without holding a mark for the stated reset.
-        if (isCreditGated(e.model)) return
+        if (isCreditGated(e.model)) return true
         deps.board.noteQuotaError(e.model.providerID, deps.now()) // a healthy reading would contradict this error
         const wait = Math.min(positiveMs(e.error.retryAfterMs) ?? getOptions().cooldownMinutes * 60_000, MAX_MARK_MS)
         const status = e.error.status === undefined ? "" : ` (${e.error.status})`
         deps.board.markExhausted(e.model.providerID, deps.now() + wait, `quota error${status} on ${formatModel(e.model)}`)
+        return true
       } catch {
-        // never throws
+        return false // never throws
       }
     },
 
@@ -333,6 +400,9 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
 }
 
 const noop = () => {}
+
+/** A refusal's own text, which holds no secret; any other error shortened and redacted. */
+const reasonOf = (err: unknown): string => (err instanceof RouterRefusal ? err.message : describeError(err))
 
 /** The providers a tier names, in its entries and its fallback list. */
 function providersOf(tier: Tier): Set<string> {

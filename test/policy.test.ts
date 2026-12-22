@@ -814,3 +814,20 @@ test("slots: balance still ranks by the merged running count, not ours", () => {
   })
   expectRoute(choose(mid, s, o), "basalt/q#xhigh")
 })
+
+// ---- a model that just hit its cap (spec 2026-12-22) ----
+
+test("failed: the model is skipped in every variant, and the tier still counts as cloud-configured", () => {
+  const { options, errors } = parseOptions({ tiers: { t: { models: ["claude-agent/fable#high"], fallback: [{ model: "basalt/q", onlyWhenCloudOff: true }] } } })
+  expect(errors).toEqual([])
+  const snapshot: Snapshot = {
+    at: Date.parse("2026-12-15T12:00:00Z"), cloud: true,
+    providers: {
+      "claude-agent": { kind: "cloud", state: "ok", hasLogin: true, usedPct: 10, running: 0, detail: "" },
+      basalt: { kind: "local", state: "ok", hasLogin: true, running: 0, detail: "" },
+    },
+  }
+  const failed = { providerID: "claude-agent", id: "fable", variant: "medium" }
+  const d = choose(options.tiers.t!, snapshot, options, undefined, undefined, failed)
+  expect(d).toEqual({ kind: "refuse", message: "t unavailable: claude-agent hit its limit, fallback basalt/q only when cloud is off" })
+})
