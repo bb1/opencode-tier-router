@@ -142,7 +142,9 @@ Reactive layer: a quota error vetoes the normal retry. A session the plugin mana
 OpenCode runs the `prompt` hook only for user prompts. A subagent's `<background-result>` wakes its parent without it, and an orchestrator is woken that way most of the time. Two more checks cover this:
 
 - **On a cap.** When the model of a managed session, primary or subagent, hits a quota error, the plugin marks the provider and applies the policy again without the failed model. It switches the session and OpenCode retries the same step at once, with the tool results so far. If that model is capped too, the next one is tried. When nothing is eligible, the turn fails with the provider's error and the log names the reasons.
-- **On going idle.** A managed primary session is routed again, so its next wake-up starts on the model the policy picks now. This is how ceilings hold between user prompts, and how a session returns from its fallback. Going idle waits at most 5 s for it. A refusal keeps the session where it is.
+- **On going idle.** A managed primary session is routed again, so its next wake-up starts on the model the policy picks now. This is how ceilings hold between user prompts, and how a session returns from its fallback. Going idle waits at most 5 s for it. A refusal keeps the session where it is. OpenCode runs no idle hook after a failed or interrupted turn, so the check is skipped then.
+
+A cap during a compaction is the exception: OpenCode keeps the compaction's model, so when that is the session's own model the turn fails. The session has moved by then, and its next turn works. Give the `compaction` agent a local model to avoid this.
 
 Each move is logged, and a primary session's model is told through its context entry. A session on a model picked by hand is never moved. To hand it back to the plugin, pick its `tier/*` model again.
 
@@ -169,7 +171,7 @@ Local hosts serve a limited number of sessions at once. `slots` sets that limit 
 - `slots` on a cloud provider (`claude-agent`, `openai`, `openrouter`), or a value that is not a whole number of at least 1, is a config error, and that key is ignored.
 - The status shows `running N/M` for a provider with slots, and `running N` otherwise. The consumption script does not count running sessions.
 
-**How sessions are counted.** A session counts as running on a provider from each routed prompt until OpenCode reports it idle. An aborted turn may never report idle. So that such a turn cannot hold a slot for ever, a session counted for longer than `maxRunningMinutes` (default 120) with no new prompt is dropped from the count. Each drop logs one line, `[tier-router] running count expired: session <id> on <provider> after <N> min`.
+**How sessions are counted.** A session counts as running on a provider from each routed prompt until OpenCode reports it idle. A turn started by a subagent's result is not a prompt and is not counted; `hostStatus` covers it. An aborted turn may never report idle. So that such a turn cannot hold a slot for ever, a session counted for longer than `maxRunningMinutes` (default 120) with no new prompt is dropped from the count. Each drop logs one line, `[tier-router] running count expired: session <id> on <provider> after <N> min`.
 
 - **A single turn longer than `maxRunningMinutes`** is dropped from the count while it still runs. Its host may then take one session more than its slots. Raise `maxRunningMinutes` if your turns run that long.
 

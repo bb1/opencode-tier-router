@@ -1184,12 +1184,13 @@ test("onRetry says whether the error was a cap on a real model", () => {
 })
 
 test("onCapped: opus capped → the session moves to gpt, recorded and counted there", async () => {
-  const { router, kv, calls, env } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  const { router, deps, kv, calls, env } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  deps.board.started(S, "claude-agent") // the prompt that began the turn
   env.providers["claude-agent"] = exhausted()
   const outcome = await router.onCapped(S, OPUS)
   expect(calls.switchModel).toEqual([m("openai/sol#medium")])
   expect(kv.get(KEY)).toEqual({ tier: "orchestrator", current: m("openai/sol#medium"), via: "fallback" })
-  expect(calls.started).toEqual([[S, "openai"]])
+  expect(calls.started).toEqual([[S, "claude-agent"], [S, "openai"]])
   expect(outcome).toMatchObject({ kind: "routed", model: m("openai/sol#medium"), via: "fallback", sticky: false })
 })
 
@@ -1281,4 +1282,71 @@ test("onIdleRoute: a refusal keeps the session where it is", async () => {
   expect(await router.onIdleRoute(S)).toBeUndefined()
   expect(calls.switchModel).toEqual([])
   expect(kv.get(KEY)).toEqual(onOpus)
+})
+
+// ---- mid-turn fallback: review round ----
+
+test("onCapped: a repeated cap on a model the session has already left is not retried again (compaction keeps its model)", async () => {
+  const own = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  expect(await own.router.onCapped(S, OPUS)).toMatchObject({ kind: "routed" })
+  expect(await own.router.onCapped(S, OPUS)).toBeUndefined()
+  const fixed = setup("basalt/q#xhigh", { options: ORCH_OPTIONS, record: { tier: "orchestrator", current: m("basalt/q#xhigh"), via: "fallback" } })
+  expect(await fixed.router.onCapped(S, OPUS)).toEqual({ kind: "moved" })
+  expect(await fixed.router.onCapped(S, OPUS)).toBeUndefined()
+})
+
+test("onCapped: every model that capped in the turn stays excluded, also when its provider reads healthy; idle clears that", async () => {
+  const options = makeOptions({ orchestrator: { models: ["claude-agent/claude-fable-5-2#medium", "openai/sol#medium"], fallback: "basalt/q" } })
+  const fable = m("claude-agent/claude-fable-5-2#medium")
+  const { router, calls } = setup("claude-agent/claude-fable-5-2#medium", { options, record: { tier: "orchestrator", current: fable, via: "models" } })
+  await router.onCapped(S, fable)
+  await router.onCapped(S, m("openai/sol#medium"))
+  expect(calls.switchModel).toEqual([m("openai/sol#medium"), m("basalt/q")])
+  router.onIdle(S)
+  await router.onIdleRoute(S)
+  expect(calls.switchModel.at(-1)).toEqual(fable)
+})
+
+test("a model picked by hand while the usage is read is not overwritten, on a cap or at idle", async () => {
+  for (const act of ["onCapped", "onIdleRoute"] as const) {
+    const { router, deps, kv, calls, env } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+    env.providers["claude-agent"] = exhausted()
+    const snapshot = deps.board.snapshot
+    const get = deps.getSession
+    let picked = false
+    deps.board.snapshot = async (...args) => { picked = true; return snapshot(...args) }
+    deps.getSession = async (id) => (picked ? { id, model: m("claude-agent/sonnet#medium") } : get(id))
+    expect(await (act === "onCapped" ? router.onCapped(S, OPUS) : router.onIdleRoute(S))).toBeUndefined()
+    expect([calls.switchModel, calls.set, calls.started]).toEqual([[], [], []])
+    expect(kv.get(KEY)).toEqual(onOpus)
+  }
+})
+
+test("onIdleRoute: an aborted re-check changes nothing", async () => {
+  const { router, deps, calls, env } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  env.providers["claude-agent"] = exhausted()
+  const abort = new AbortController()
+  const snapshot = deps.board.snapshot
+  deps.board.snapshot = async (...args) => { abort.abort(); return snapshot(...args) }
+  expect(await router.onIdleRoute(S, abort.signal)).toBeUndefined()
+  expect([calls.switchModel, calls.set]).toEqual([[], []])
+})
+
+test("onCapped moves a running count but never creates one: only a counted turn is released at idle", async () => {
+  const { router, deps, calls } = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  await router.onCapped(S, OPUS)
+  expect(calls.started).toEqual([])
+  const counted = setup("claude-agent/opus#high", { options: ORCH_OPTIONS, record: onOpus })
+  counted.deps.board.started(S, "claude-agent")
+  await counted.router.onCapped(S, OPUS)
+  expect(counted.calls.started.at(-1)).toEqual([S, "openai"])
+  expect(deps.board.counted(S)).toBeUndefined()
+})
+
+test("onIdleRoute: full slots alone do not push a session off its host", async () => {
+  const { options } = parseOptions({ slots: { basalt: 1 }, tiers: { orchestrator: ORCH } })
+  const { router, calls, env } = setup("basalt/q#xhigh", { options, record: { tier: "orchestrator", current: m("basalt/q#xhigh"), via: "fallback" } })
+  env.providers = { "claude-agent": exhausted(), openai: exhausted(), basalt: p("local", "ok", { ours: 1, running: 1 }), "corridor-inference": p("local", "ok") }
+  expect(await router.onIdleRoute(S)).toBeUndefined()
+  expect(calls.switchModel).toEqual([])
 })

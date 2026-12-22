@@ -828,6 +828,6 @@ test("failed: the model is skipped in every variant, and the tier still counts a
     },
   }
   const failed = { providerID: "claude-agent", id: "fable", variant: "medium" }
-  const d = choose(options.tiers.t!, snapshot, options, undefined, undefined, failed)
+  const d = choose(options.tiers.t!, snapshot, options, undefined, undefined, [failed])
   expect(d).toEqual({ kind: "refuse", message: "t unavailable: claude-agent hit its limit, fallback basalt/q only when cloud is off" })
 })

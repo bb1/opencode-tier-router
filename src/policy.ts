@@ -73,13 +73,13 @@ function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
  * Slots: a local provider with `slots` is eligible only while fewer sessions than that run on it.
  * `held` is the provider this session already counts as running on: that slot is its own, so
  * it is left out of the count there (a sticky session on a full host stays).
- * `failed` is a model that just hit its cap: it is skipped in every variant, whatever its provider's
- * reading says. It stays in the tier, so the tier still counts as cloud-configured.
+ * `failed` holds the models that hit their cap in this turn: each is skipped in every variant, whatever
+ * its provider's reading says. They stay in the tier, so the tier still counts as cloud-configured.
  * Entries the registry check dropped (`tier.dropped`) are named in the fallback reason and the
  * refusal as `<model> not in the model registry`; a dropped cloud entry still makes the tier
  * cloud-configured, so an `onlyWhenCloudOff` fallback entry is not used while cloud is on.
  */
-export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: ModelRef, held?: string, failed?: ModelRef): Decision {
+export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: ModelRef, held?: string, failed: readonly ModelRef[] = []): Decision {
   const verdicts = tier.models.map((entry) => judge(entry, snap, opts, held, failed))
   const route = (i: number, sticky = false): Decision => {
     const v = verdicts[i]
@@ -164,7 +164,7 @@ type FallbackSkip = { ok: false; model: ModelRef; cause: string; busy?: string }
  * list, has a login, or a cloud entry was dropped by the registry check). A provider that is down
  * or has no data is named for that first; full slots only when nothing else blocks the entry.
  */
-function judgeFallback(tier: Tier, fb: Fallback, snap: Snapshot, opts: Options, held: string | undefined, failed: ModelRef | undefined): Extract<Verdict, { ok: true }> | FallbackSkip {
+function judgeFallback(tier: Tier, fb: Fallback, snap: Snapshot, opts: Options, held: string | undefined, failed: readonly ModelRef[]): Extract<Verdict, { ok: true }> | FallbackSkip {
   const name = `fallback ${formatModel(fb.model)}`
   const entry: Entry = { model: fb.model, ceiling: fb.ceiling, overflow: fb.model.providerID === opts.overflow.provider, weight: 1 }
   const v = judge(entry, snap, opts, held, failed)
@@ -224,7 +224,7 @@ function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
 
 /**
  * Entry eligibility (rule 1, as amended by the ledger ruling for Task 2):
- * - the `failed` model (it just hit its cap) is skipped first, with `hit its limit`;
+ * - a `failed` model (it hit its cap in this turn) is skipped first, with `hit its limit`;
  * - quiet hours: a provider inside its `quietHours` window is skipped with `quiet hours <window>`,
  *   before anything else — a session sticky on it is re-routed at its next prompt;
  * - 5-hour buffer (owner rule, design item 10): a cloud provider over 80% used on its 5-hour window
@@ -241,9 +241,9 @@ function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
  *   `scoped[key]` whose key is a substring of the lower-cased model id;
  * - overflow: additionally `spendTodayUSD < opts.overflow.dailyCapUSD` (unknown spend fails).
  */
-function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undefined, failed: ModelRef | undefined): Verdict {
+function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undefined, failed: readonly ModelRef[]): Verdict {
   const providerID = entry.model.providerID
-  if (failed !== undefined && failed.providerID === providerID && failed.id === entry.model.id) return skip("hit its limit")
+  if (failed.some((f) => f.providerID === providerID && f.id === entry.model.id)) return skip("hit its limit")
   const quiet = quietWindow(providerID, snap.at, opts.quietHours ?? {})
   if (quiet !== undefined) return skip(`quiet hours ${quiet}`)
   const st = snap.providers[providerID]

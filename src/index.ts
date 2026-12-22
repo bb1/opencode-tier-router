@@ -312,7 +312,7 @@ export default Plugin.define({
       router.onIdle(event.sessionID)
       // A subagent's result wakes the session without the prompt hook, so its model is checked now.
       try {
-        await bounded(IDLE_ROUTE_TIMEOUT_MS, async () => announce(event.sessionID, await router.onIdleRoute(event.sessionID)))
+        await bounded(IDLE_ROUTE_TIMEOUT_MS, async (signal) => announce(event.sessionID, await router.onIdleRoute(event.sessionID, signal)))
       } catch (err) {
         console.error(LOG, "idle hook failed:", describeError(err))
       }

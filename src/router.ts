@@ -111,6 +111,8 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
   const chains = new Map<string, Promise<void>>() // sessionID → tail of its prompt chain
   const lines = new Map<string, string>()
   const managed = new Set<string>() // sessions routed since load that still hold a record
+  /** sessionID → the models that hit their cap since its last prompt or idle. */
+  const capped = new Map<string, ModelRef[]>()
   let cloudOverride: boolean | undefined
 
   const cloud = (): boolean => cloudOverride ?? getOptions().cloud
@@ -134,6 +136,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
    * else (including a failing `getSession`) propagates unchanged.
    */
   async function route(sessionID: string, messageID?: string): Promise<PromptOutcome | undefined> {
+    capped.delete(sessionID)
     lines.delete(sessionID) // a refused or failed attempt must not leave an earlier turn's line behind
     const session = await deps.getSession(sessionID)
     const onTier = session.model.providerID === TIER_PROVIDER
@@ -187,10 +190,13 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
 
   /**
    * Undefined when the session is not (or no longer) routed by the router.
-   * `failed`: its model just hit its cap and is not picked again.
-   * `idle`: no turn is starting, so it is not counted as running, and undefined when nothing changes.
+   * `failed` (a cap in the middle of a turn): these models are not picked. The session's running count
+   * moves with it, but one that is not counted stays so: only a turn begun by a prompt is counted.
+   * `idle`: no turn is starting, so it is not counted as running, full slots alone do not move it off
+   * its host, and the result is undefined when nothing changes.
+   * With either, undefined also when the session's model changed meanwhile or `signal` aborted.
    */
-  async function routeSession(sessionID: string, session: SessionView, how: { failed?: ModelRef; idle?: boolean } = {}): Promise<PromptOutcome | undefined> {
+  async function routeSession(sessionID: string, session: SessionView, how: { failed?: readonly ModelRef[]; idle?: boolean; signal?: AbortSignal } = {}): Promise<PromptOutcome | undefined> {
     const key = keyOf(sessionID)
 
     let tierName: string
@@ -232,12 +238,22 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     // Only the providers this tier names are read. Running counts as of now, and `started` with no
     // await in between: sessions routed at the same time see each other and spread over a local group.
     // `held`: the provider this session already counts as running on (a slot it holds), read with the counts.
-    const snap = deps.board.recount(await deps.board.snapshot(on, providersOf(tier)))
+    const read = await deps.board.snapshot(on, providersOf(tier))
+    const midSession = how.failed !== undefined || how.idle === true
+    if (midSession) {
+      // The reads above can take seconds, and the user may have picked a model by hand meanwhile.
+      const now = await deps.getSession(sessionID)
+      if (how.signal?.aborted || !sameSessionModel(now.model, session.model)) return
+    }
+    const snap = deps.board.recount(read)
     const held = deps.board.counted(sessionID)
-    const decision = choose(tier, snap, { ...options, cloud: on }, current, held, how.failed)
+    const slots = { ...options.slots }
+    if (how.idle === true) delete slots[session.model.providerID]
+    const count = !midSession || (how.idle !== true && held !== undefined)
+    const decision = choose(tier, snap, { ...options, cloud: on, slots }, current, held, how.failed)
     if (decision.kind === "refuse") throw new RouterRefusal(decision.message)
     if (how.idle === true && previous !== undefined && decision.via === previous.via && sameSessionModel(decision.model, previous.current)) return
-    if (how.idle !== true) deps.board.started(sessionID, decision.model.providerID, { subagent: session.parentID !== undefined, model: decision.model })
+    if (count) deps.board.started(sessionID, decision.model.providerID, { subagent: session.parentID !== undefined, model: decision.model })
 
     try {
       // The record first: if it cannot be written, the session is still on its tier model and is routed again.
@@ -254,7 +270,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
         }
       }
     } catch (err) {
-      if (how.idle !== true) deps.board.finished(sessionID, "failed") // this prompt fails, so the session is not running
+      if (count) deps.board.finished(sessionID, "failed") // this prompt fails, so the session is not running
       throw err
     }
     managed.add(sessionID)
@@ -281,6 +297,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     },
 
     onIdle(sessionID: string): void {
+      capped.delete(sessionID)
       try {
         deps.board.finished(sessionID)
       } catch {
@@ -299,8 +316,16 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
           const session = await deps.getSession(sessionID)
           const record = await managedRecord(sessionID, session)
           if (record === undefined) return
-          if (!sameSessionModel(record.current, failed)) return { kind: "moved" as const }
-          const outcome = await routeSession(sessionID, session, { failed })
+          const before = capped.get(sessionID) ?? []
+          const known = before.some((f) => sameSessionModel(f, failed))
+          const all = known ? before : [...before, failed]
+          capped.set(sessionID, all)
+          if (!sameSessionModel(record.current, failed)) {
+            // Asked again about a model the session has left: this request does not follow the session's
+            // model (a compaction keeps the one it began with), so another retry would hit the same cap.
+            return known ? undefined : { kind: "moved" as const }
+          }
+          const outcome = await routeSession(sessionID, session, { failed: all })
           return outcome?.kind === "routed" ? outcome : undefined
         })
       } catch (err) {
@@ -312,15 +337,15 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     /**
      * Routes a primary session again as it goes idle. What wakes it next may be a subagent's result,
      * which passes no prompt hook. Call it after `onIdle`. Resolves with the new route, or undefined
-     * when nothing changed. Never rejects; a refusal keeps the session where it is.
+     * when nothing changed or `signal` aborted first. Never rejects; a refusal keeps the session where it is.
      */
-    async onIdleRoute(sessionID: string): Promise<Routed | undefined> {
+    async onIdleRoute(sessionID: string, signal?: AbortSignal): Promise<Routed | undefined> {
       try {
         return await enqueue(sessionID, async () => {
           const session = await deps.getSession(sessionID)
           if (session.parentID !== undefined) return
           if ((await managedRecord(sessionID, session)) === undefined) return
-          const outcome = await routeSession(sessionID, session, { idle: true })
+          const outcome = await routeSession(sessionID, session, { idle: true, ...(signal === undefined ? {} : { signal }) })
           return outcome?.kind === "routed" ? outcome : undefined
         })
       } catch (err) {
