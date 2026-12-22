@@ -87,7 +87,10 @@ includes the first prompt of a subagent's child session. The hook:
 3. Calls `ctx.session.switchModel` to the chosen real model. The switch
    applies to the prompt being admitted.
 4. If the policy refuses, throws. For a subagent this reaches the
-   orchestrator as the tool error text, verbatim.
+   orchestrator as the tool error text, verbatim. (Amendment 2026-12-22: the throw is a defect, so it
+   only becomes that call's tool error when the launch is alone in its step; the plugin now wraps the
+   `subagent` tool's `execute` so a refusal is a scoped tool error even beside other calls — see
+   `2026-12-22-subagent-refusal-design.md`.)
 
 A tier-managed session is **sticky**: on later prompts it keeps its current
 real model while that model is still eligible, and moves only when it is
@@ -333,7 +336,7 @@ exists), validate JSONC after, then one live dispatch per tier.
 | Primary session started on `tier/mid`; `switchModel` in the `prompt` hook serves that same prompt from the real model | pass |
 | Subagent whose agent model is `tier/mid`: the child's first prompt passes the hook and is switched before its first request | pass |
 | Two parallel dispatches resolve independently (one basalt, one corridor) | pass |
-| Throwing in the child's `prompt` hook reaches the orchestrator as the exact error text | pass |
+| Throwing in the child's `prompt` hook reaches the orchestrator as the exact error text | pass — but only for a launch **alone in its step**; beside another call the defect ended the turn, fixed 2026-12-22 by wrapping the `subagent` tool's `execute` |
 | Text prepended to the subagent result's `content` is read by the orchestrator | pass |
 | Unresolved tier model fails (connection refused), after retries | pass; retries to be vetoed |
 | `experimental.idle` fires per session with `sessionID` | pass |

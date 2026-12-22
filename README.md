@@ -14,7 +14,7 @@ Paid OpenRouter overflow keeps the top tiers available, under a daily spend cap.
 - The plugin registers a provider `tier` whose models are the configured tier names. It has no backend: its base URL is a closed local port.
 - Each prompt passes the plugin's `prompt` hook. This includes the first prompt of a subagent's child session.
   - When the session's model is `tier/<name>`, the plugin chooses a real model and switches the session to it for that same prompt.
-  - When no model is eligible, the plugin refuses with the reasons and reset times. For a subagent, that text reaches the orchestrator as the tool error, and the refused child session, which never ran a turn, is removed.
+  - When no model is eligible, the plugin refuses with the reasons and reset times. For a subagent, that text reaches the orchestrator as the tool error — the plugin wraps the `subagent` tool's `execute`, so a refusal fails that one call even when the launch runs beside other tool calls in the same step — and the refused child session, which never ran a turn, is removed. See "Compatibility".
 - When a routed session's model hits a cap in the middle of a turn, the plugin moves the session to the next eligible model, on any provider, and the turn goes on. See "Mid-turn fallback".
 - A routed session is sticky. It keeps its model while that model stays eligible.
   - This holds also when the client sends the `tier/*` model again with each prompt: the session's own record keeps it on its model.
@@ -439,7 +439,8 @@ bun scripts/consumption-history.ts --landing           # did each window land at
 
 ## Compatibility
 
-- Built and tested against OpenCode **2.5.1** (`@opencode/plugin` 2.5.1, Promise API, server part only). Mid-turn fallback was checked live on **2.6.7**.
+- Built and tested against OpenCode **2.5.1** (`@opencode/plugin` 2.5.1, Promise API, server part only). Mid-turn fallback and the subagent `execute` wrapper were checked live on **2.6.7**.
+- The plugin replaces the built-in `subagent` tool's `execute` (via `ctx.tool.transform` → `editor.update`) so a refused launch is a tool error for that call alone, not a turn-ending defect. This relies on OpenCode running a *replaced* tool `execute` through its promise adapter, which converts any rejection into a `Tool.Error`; an untouched `execute` is left as it is. Verified on **2.6.7** (`test/live/README.md`, "Refused subagent launch stays a tool error"). If a future release stops converting a rejected `execute`, a refused launch beside another call in the same step could end the turn again.
 - Two of the hooks it relies on may change between OpenCode releases:
   - `experimental.idle`: counts running sessions per local provider, which `slots` relies on. A turn that never reports idle stops counting after `maxRunningMinutes`.
   - `retry`: its veto makes unresolved tier models and quota errors fail at once. Mid-turn fallback also relies on OpenCode selecting the session's model again for each attempt. The docs do not promise that, so check it after an upgrade (`test/live/README.md`, "Mid-turn fallback").

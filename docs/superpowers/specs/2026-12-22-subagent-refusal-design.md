@@ -1,7 +1,9 @@
 # Refused subagent launch stays a tool error: design
 
-Status: **proposed, waiting for the owner's yes.** The owner approved a capacity check in
-`execute.before`. This design reaches the same goal with a different mechanism (see "Options").
+Status: **built** — branch `fix/subagent-refusal-tool-error`, 2026-12-22. Reproduced on unchanged code
+(checks 0a/0b) and verified live on 2.6.7 (check 1); see `test/live/README.md`, "Refused subagent launch
+stays a tool error". The owner first approved a capacity check in `execute.before`; this design reaches
+the same goal with a different mechanism (see "Options").
 
 ## Problem
 

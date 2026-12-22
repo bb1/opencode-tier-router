@@ -443,3 +443,33 @@ Rows 1–5 were run again after the review round, with the same results.
 
 Not checked live: a real cap on Claude or ChatGPT, a cap after output has started, and a cap during a
 compaction.
+
+## Refused subagent launch stays a tool error, 2026-12-22
+
+OpenCode **2.6.7**, isolated instance (`scripts/isolated.sh --closed-local`, own XDG dirs, `--standalone`).
+The orchestrator runs on `live-orchestrator` (a copy of basalt, up); the `mid` tier's providers
+(basalt, corridor-inference) point at a closed port, so a `mid` launch is refused with
+`mid unavailable: basalt down, corridor-inference down`. Only the basalt endpoint the orchestrator itself
+runs on was contacted; no cloud host and no GPU host beyond it.
+
+A `RouterRefusal` thrown from the `prompt` hook is a *defect* — OpenCode runs session hooks as a bare
+promise, where only `execute.before` may fail. Whether the defect ends the turn depends on the step's
+composition: a refused launch **alone in its step** already becomes that call's tool error, while a launch
+**beside another tool call in the same step** interrupts that call and fails the step. The fix (branch
+`fix/subagent-refusal-tool-error`) replaces the `subagent` tool's `execute` with a new function, so the
+call runs through OpenCode's promise adapter, which converts any rejection into a `Tool.Error` for that
+call alone.
+
+| # | Case | Code | Result |
+|---|---|---|---|
+| 0a | Refused `mid` launch, alone in its step | unchanged (`4a24da7`) | tool error `mid unavailable: basalt down, corridor-inference down`; turn goes on (exit 0); no `Failed to drain Session` |
+| 0b | Refused `mid` launch + `bash sleep 10`, in ONE step | unchanged (`4a24da7`) | **turn ends**: exit 1, `Failed to drain Session … cause="RouterRefusal: mid unavailable: …"`; `sleep 10` interrupted (`✗ sleep 10 failed`) — the bug |
+| 1 | 0b after the wrapper | fix branch | `mid` launch → scoped tool error with the exact refusal text; `sleep 10` **finishes** (exit 0); turn goes on (exit 0); the orchestrator reports both. No `Failed to drain Session` |
+
+The 0b stack on unchanged code is byte-identical to the production crashes (`routeSession`
+`router.ts:254` → `SessionPrompt.prepare` → `Session.prompt` → `Tool.execute` → `SessionRunner.runStep`).
+
+Not run live this session: checks 2–5 (one free slot with two launches; a follow-up's routing line; a
+declined launch permission; a user stop mid-launch). They need an open provider or a fake server, or an
+interactive prompt. The wrapper's mechanism for them is the same as check 1 — a refusal becomes a scoped
+`Tool.Error` whatever else runs in the step — and is covered by the unit tests in `test/index.test.ts`.
