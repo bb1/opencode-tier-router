@@ -437,6 +437,6 @@ cloud and no GPU host was contacted. Tier `orchestrator`: `models: ["capped/a"]`
 | 2 | The cap as `subscription_sharing_usage_limit_exceeded` inside a 200 stream | as 1 | PASS |
 | 3 | `backup` capped too | one move, then exit 1; log: `no fallback after a cap on backup/b#default: orchestrator unavailable: capped exhausted, fallback backup/b hit its limit` | PASS |
 | 4 | The parent goes idle, a subagent's result wakes it, and its model is capped | stored order: `idle`, `synthetic` (`<background-result>`), `model-switched` to `backup`, `assistant` on `backup`, `idle: succeeded`; no user message | PASS |
+| 5 | `capped` goes down during the parent's turn; the parent goes idle; a subagent's result wakes it | `model-switched` to `backup` stored just before `idle`; the wake-up asked `backup` only | PASS |
 
-Not checked live: a real cap on Claude or ChatGPT, a cap after output has started, and the re-check
-at idle (unit tests only).
+Not checked live: a real cap on Claude or ChatGPT, and a cap after output has started.
