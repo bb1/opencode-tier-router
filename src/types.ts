@@ -19,7 +19,11 @@ export type Options = {
   cloud: boolean
   overflow: { provider: string; dailyCapUSD: number }
   cooldownMinutes: number
-  /** A session counted as running this long with no new prompt no longer counts. */
+  /**
+   * A session OpenCode calls running is ignored after this long without activity (`updated`), not
+   * since its last prompt — each model step counts as activity. Also the age at which a counted
+   * turn with no idle event is dropped from the history count.
+   */
   maxRunningMinutes: number
   codexHome: string
   /** The consumption-history DB: where the calibration store lives (src/history.ts). Validated like `codexHome`. */

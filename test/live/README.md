@@ -359,6 +359,12 @@ host-global, so no cross-location over-commit is possible. Cost is N SSE connect
 replay each — trivial for llama-swap. Reducing to one stream would require a shared feeder
 outside the plugin's per-location lifecycle; not worth it.
 
+> **Correction (2026-12-23):** "no cross-location over-commit is possible" was wrong. QA put five
+> sessions on basalt's three slots with two locations: the slot caps counted per location, so two
+> launches in different locations both passed the gate. Fixed by branch `fix/slot-count` (spec
+> `2026-12-23-slot-count-design.md`): the caps count OpenCode's own session record, which is
+> location-global, plus placements shared process-wide.
+
 ## Capacity-scaling live check (after the next deploy)
 
 The `feat/capacity-redesign` branch ships the consumption DB and the capacity slot model. The DB

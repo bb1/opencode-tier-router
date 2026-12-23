@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
 import plugin from "../src/index.ts"
+import { sharedPlacements } from "../src/sessions.ts"
 
 // A fake plugin context with just what setup uses. No OpenCode, no network: `fetch` is stubbed.
 
@@ -86,6 +87,8 @@ function fakeContext(opts: {
         if (!s) throw new Error(`session ${sessionID} not found`)
         return s
       },
+      // OpenCode's own list of sessions, newest first; empty by default, tests set their own
+      list: async (_input: { limit: number; order: "desc"; cursor?: string }): Promise<{ data: readonly unknown[]; cursor: { next?: string | null } }> => ({ data: [], cursor: { next: null } }),
       switchModel: async (input: { sessionID: string; model: Session["model"] }) => {
         calls.switchModel.push(input)
         opts.sessions[input.sessionID]!.model = input.model
@@ -130,6 +133,7 @@ let logged: unknown[][] = []
 beforeEach(() => {
   alive = true
   logged = []
+  sharedPlacements().clear() // the map is process-wide: a placement of one test must not leak into the next
   globalThis.fetch = mock(async () => new Response("{}", { status: alive ? 200 : 503 })) as unknown as typeof fetch
   console.error = (...args: unknown[]) => void logged.push(args)
 })
@@ -841,6 +845,53 @@ test("config propagation: the replacement sequence (cleanup, then setup) leaves 
   expect(t.signals[1]!.aborted).toBe(false)
   ;(f2 as unknown as { cleanup: () => void }).cleanup()
   expect(t.signals[1]!.aborted).toBe(true)
+})
+
+// ---- slot caps count sessions: the session record wiring (spec 2026-12-23) ----
+
+const SLOT_OPTIONS = {
+  cloud: false,
+  codexHome: "/nonexistent/tier-router-test/codex",
+  slots: { basalt: 1 },
+  tiers: { mid: { models: ["basalt/q"] } },
+}
+
+/** One session of OpenCode's list: `id` running on basalt since 5 s ago, active 1 s ago. */
+const runningOnBasalt = (id: string) => ({
+  id,
+  model: { providerID: "basalt", id: "q" },
+  time: { created: Date.now() - 60_000, updated: Date.now() - 1000, busy: Date.now() - 5000 },
+})
+
+const listWith = (rows: unknown[]) => async () => ({ data: rows, cursor: { next: null } })
+
+test("slot caps: a launch is refused when the list shows a session running on the only slot", async () => {
+  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { options: SLOT_OPTIONS, models: ["basalt/q"] })
+  f.ctx.session.list = listWith([runningOnBasalt("agent")])
+  await expect(f.hooks["session.prompt"]!({ sessionID: "s1" })).rejects.toThrow(/^mid unavailable: all local slots busy: basalt 1\/1$/)
+})
+
+test("slot caps: setup run twice (reload) still refuses — the record, not the memory, holds the count", async () => {
+  const extra = { options: SLOT_OPTIONS, models: ["basalt/q"] }
+  const f1 = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, extra)
+  f1.ctx.session.list = listWith([]) // nothing running yet
+  await f1.hooks["session.prompt"]!({ sessionID: "s1" }) // s1 is routed; the count lives in f1's memory
+  // The reload: a fresh setup, and the shared placements cleared as a server restart would clear them.
+  sharedPlacements().clear()
+  const f2 = await load({ s2: { id: "s2", model: { providerID: "tier", id: "mid" } } }, extra)
+  f2.ctx.session.list = listWith([runningOnBasalt("s1")]) // OpenCode records the session as running
+  await expect(f2.hooks["session.prompt"]!({ sessionID: "s2" })).rejects.toThrow(/^mid unavailable: all local slots busy: basalt 1\/1$/)
+})
+
+test("slot caps: a rejecting list still routes, and the status names the fallback", async () => {
+  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { options: SLOT_OPTIONS, models: ["basalt/q"] })
+  f.ctx.session.list = async () => {
+    throw new Error("session table down")
+  }
+  await f.hooks["session.prompt"]!({ sessionID: "s1" }) // the router's own count carries the fallback
+  const { content } = await f.added.tool.execute({}, {})
+  expect(content).toContain("session list not readable; slots use the router's own count")
+  expect(content).toContain("managed sessions: 1") // the launch routed on the fallback
 })
 
 // ---- consumption history wiring (capacity-scaling task 6) ----

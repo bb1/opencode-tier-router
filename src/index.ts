@@ -23,6 +23,7 @@ import { DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H, DEFAULT_PCT_PER_SLOT_H, FIVE_HOUR_PCT
 import { openaiSource } from "./sources/openai.ts"
 import { openRouterSource } from "./sources/openrouter.ts"
 import { nodeSkillFs, scanSkills } from "./skills.ts"
+import { sessionSource, sharedPlacements } from "./sessions.ts"
 import { formatStatus, withPacing } from "./status.ts"
 import { isCloud, TIER_PROVIDER, type ModelRef, type Options } from "./types.ts"
 import { childSessionID, cloudSwitch, CONTEXT_ENTRY_KEY, contextEntry, providersIn, validateTiers, withRoutingLine } from "./wiring.ts"
@@ -217,11 +218,23 @@ export default Plugin.define({
       log: (line) => console.error(line),
     })
 
+    // OpenCode's own record of running sessions, read last on every snapshot; the placements bridge
+    // the gap until OpenCode marks a session running. The map is shared by every location of this
+    // server and survives a plugin reload, which is exactly what the in-memory counts cannot do.
+    const sessions = sessionSource({
+      list: (input) => ctx.session.list(input),
+      now: Date.now,
+      maxIdleMs: parsed.options.maxRunningMinutes * 60_000,
+      log: (line) => console.error(line),
+    })
+
     const board = new LimitBoard({
       sources,
       probes,
       hostStatus,
       streams,
+      sessions,
+      placements: sharedPlacements(),
       hasLogin,
       now: Date.now,
       active: (providerID) => inUse.has(providerID),
@@ -271,7 +284,10 @@ export default Plugin.define({
     const statusText = async (): Promise<string> => {
       await checkRegistry()
       const snap = await board.snapshot(router.cloud())
-      return withPacing(formatStatus(snap, options, [...errors, ...registryErrors], router.managedCount()), snap, options)
+      // The record's absence is fail-open, but it is not silent: the status names the fallback.
+      const warnings = [...errors, ...registryErrors]
+      if (sessions.failing()) warnings.push("session list not readable; slots use the router's own count")
+      return withPacing(formatStatus(snap, options, warnings, router.managedCount()), snap, options)
     }
 
     // 6. Session hooks.
@@ -308,6 +324,9 @@ export default Plugin.define({
         const fault = err instanceof RouterFault
         const short = describeError(fault ? err.cause : err)
         console.error(LOG, "routing failed:", short)
+        // The throw is a defect to OpenCode — session hooks run as bare promises — and ends the
+        // turn when another tool call of the same step is still running. The wrapper in 7b routes
+        // a subagent's launch through the promise adapter, so there it is a tool error instead.
         if (fault) throw new Error(`tier router failed: ${short}`)
       }
     })

@@ -1,7 +1,7 @@
 # Slot caps count running sessions: design
 
-Status: **approved by the owner** — 2026-12-23. Nothing is built yet. Three short spikes come
-first (see "Spikes").
+Status: **built** — 2026-12-23, on branch `fix/slot-count`, the day it was approved by the owner.
+The three spikes ran first and passed; their results are under "Spikes".
 
 It is one spec, not two: the gate fix alone would let one stopped agent block a host for two hours, so it
 may not ship without the new source of the count.
@@ -174,6 +174,15 @@ In an isolated instance with a small debug plugin and a fake model server. No re
 
 With S1, time the read on 4,000 seeded sessions. No index covers it. Over 100 ms, come back.
 
+**Results (2026-12-23):** all three passed, in an isolated instance with a small debug plugin and a
+fake model server. `ctx.session.list({ limit, order, cursor })` resolves to
+`{ data: SessionInfo[], cursor: { next } }`; pass `cursor.next` back as `cursor`. Running is
+`time.busy !== undefined && time.busy > (time.idle ?? 0)`; success, error and a user stop all set
+`idle`. `busy` appears 11–17 ms after the `prompt` hook returns. A row keeps `tier/<name>` as its
+model when the client re-sends it; only `switchModel` changes it. On the live table a page takes
+about 12 ms, and the busiest two hours so far held 81 sessions — one page. Two locations share
+`globalThis`, and the map survives a plugin reload.
+
 Only a managed server resumes sessions at its start; a `--standalone` one does not
 (`core/src/session/execution/restart.ts`). S2 and live check 6 therefore need a managed server that runs
 entirely on the isolated XDG directories. Confirm that it does before killing anything.
@@ -263,7 +272,5 @@ runs a tool. Changing it is one line in the config and needs no code.
 
 ## Not verified
 
-- S1 and S2: read in the source, not run. S3 is an inference: plugins are loaded by an import in the
-  service process, and no worker was found in the loader.
 - The timeline and database counts come from the review of 2026-12-23; this design did not repeat them.
 - The installed types are 2.5.1, the service runs 2.6.7. The fields used here exist in both.
