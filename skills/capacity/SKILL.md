@@ -46,8 +46,9 @@ Room now: no free local slots; openai has room, claude is conserved.
 ## Rules
 
 - Free local slots = `slots − running`. For an events-tracked host the status
-  shows `running ours/slots (host total)`; the cap counts **ours**, so free is
-  `slots − ours`. Show the count, but treat a quiet/down host as not free.
+  shows `running used/slots (host total)`; the cap counts **used** (OpenCode
+  sessions running there, also between requests), so free is `slots − used`,
+  never below 0. Show the count, but treat a quiet/down host as not free.
 - `recovery unverified` in the PACE block means a quota failure contradicted a
   healthy reading and no successful work has confirmed recovery yet — mention it,
   and do not present that provider as fully available.

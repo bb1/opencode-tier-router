@@ -245,3 +245,12 @@ test("sharedPlacements: one map for the whole process", () => {
   expect(sharedPlacements()).toBe(sharedPlacements())
   expect(sharedPlacements()).toBeInstanceOf(Map)
 })
+test("runningOn: a fresh placement counts without a row: the list was read before the session existed", () => {
+  const placements: Placements = new Map([
+    ["young", { providerID: "corridor-inference", at: NOW - 59_000 }],
+    ["old", { providerID: "corridor-inference", at: NOW - PLACEMENT_MS }],
+  ])
+  const running = runningOn(new Map(), new Map(), placements, NOW, MAX_IDLE)
+  expect([...running]).toEqual([["young", "corridor-inference"]])
+  expect([...placements.keys()]).toEqual(["young"])
+})

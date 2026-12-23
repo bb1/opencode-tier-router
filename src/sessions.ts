@@ -137,7 +137,7 @@ export function sharedPlacements(): Placements {
  * sessionID → provider for every session that counts as running now, each exactly once. A session
  * runs on:
  * 1. its placement's provider, while that is under 60 s old and the session has not ended since
- *    (`idle` ≥ placement time);
+ *    (`idle` ≥ placement time) — also when the record has no row for it yet;
  * 2. else, if the record says it is running, the provider of its model — a `tier/*` model (the
  *    client re-sent it with a prompt) counts on its last placement, however old, and nowhere
  *    without one;
@@ -170,7 +170,13 @@ export function runningOn(
     if (row.providerID !== TIER_PROVIDER) running.set(sessionID, row.providerID)
     else if (placement !== undefined) running.set(sessionID, placement.providerID)
   }
-  for (const [sessionID, p] of placements) if (now - p.at >= PLACEMENT_MS && !running.has(sessionID)) placements.delete(sessionID)
+  for (const [sessionID, p] of placements) {
+    if (now - p.at >= PLACEMENT_MS) {
+      if (!running.has(sessionID)) placements.delete(sessionID)
+    } else if (!record.has(sessionID)) {
+      running.set(sessionID, p.providerID) // the list was read before this session existed: a launch at the same time
+    }
+  }
   return running
 }
 

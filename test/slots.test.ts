@@ -206,3 +206,13 @@ test("slots: onCapped for a woken session places it and opens no history interva
   expect(board.holds("woken")).toBe("basalt") // the mid-turn route wrote a placement
   expect(busy.filter((e) => e.kind === "open")).toHaveLength(0) // a wake-up opens no history interval
 })
+test("two launches at once whose session lists were read before the other session existed: one is refused", async () => {
+  const placements: Placements = new Map()
+  const a = harness({ placements }) // both lists stay empty: neither read saw the other's session
+  const b = harness({ placements })
+  const results = await Promise.allSettled([a.router.onPrompt("a1"), b.router.onPrompt("b1")])
+  expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1)
+  const refused = results.find((r) => r.status === "rejected") as PromiseRejectedResult
+  expect(refused.reason).toBeInstanceOf(RouterRefusal)
+  expect(refused.reason.message).toBe("mid unavailable: all local slots busy: corridor-inference 1/1")
+})
