@@ -43,10 +43,11 @@ function providerParts(name: string, st: ProviderState, at: number, opts: Option
   if (st.usedPct !== undefined) parts.push(Number.isFinite(st.usedPct) ? `${Math.round(st.usedPct)}%` : "?%")
   if (st.resetsAt !== undefined) parts.push(`resets ${formatReset(st.resetsAt, at)}`)
   const slots = slotsOf(opts, name)
-  if (st.ours !== undefined) {
-    // Attribution: ours (in-flight OpenCode requests) against the cap, the host's total in parens.
-    const total = st.hostBusy ?? st.ours
-    parts.push(slots === undefined ? `running ${st.ours} (host ${total})` : `running ${st.ours}/${slots} (host ${total})`)
+  if (st.used !== undefined) {
+    // Attribution: the cap's count — the sessions running there and the in-flight OpenCode
+    // requests, whichever is higher — against the slots, the host's total in parens.
+    const total = st.hostBusy ?? st.used
+    parts.push(slots === undefined ? `running ${st.used} (host ${total})` : `running ${st.used}/${slots} (host ${total})`)
   } else {
     const src = st.source === undefined ? "" : ` (${st.source})`
     parts.push(slots === undefined ? `running ${st.running}${src}` : `running ${st.running}/${slots}${src}`)

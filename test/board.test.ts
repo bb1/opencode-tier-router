@@ -3,6 +3,7 @@ import { describeError, LimitBoard, type LimitSource, type LocalProbe, type Sour
 import type { HostStatusSource } from "../src/hoststatus.ts"
 import type { HistoryHooks } from "../src/history.ts"
 import type { Calibration } from "../src/burn.ts"
+import type { Placements, SessionRecord, SessionRow, SessionSource } from "../src/sessions.ts"
 import type { ModelRef, ProviderState } from "../src/types.ts"
 
 const T0 = Date.parse("2026-12-15T12:00:00Z")
@@ -49,7 +50,7 @@ class FakeHostStatus implements HostStatusSource {
   }
 }
 
-function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number; quiet?: (providerID: string, at: number) => boolean; hostStatus?: HostStatusSource[]; streams?: { providerID: string; counts: () => { ours: number; total: number } | undefined }[]; history?: HistoryHooks; maxRunningMs?: number } = {}) {
+function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number; quiet?: (providerID: string, at: number) => boolean; hostStatus?: HostStatusSource[]; streams?: { providerID: string; counts: () => { ours: number; total: number } | undefined }[]; history?: HistoryHooks; maxRunningMs?: number; sessions?: SessionSource; placements?: Placements } = {}) {
   const clock = opts.clock ?? new Clock()
   const loginCalls: string[] = []
   const b = new LimitBoard({
@@ -63,6 +64,8 @@ function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (
     ...(opts.streams === undefined ? {} : { streams: opts.streams }),
     ...(opts.history === undefined ? {} : { history: opts.history }),
     ...(opts.maxRunningMs === undefined ? {} : { maxRunningMs: opts.maxRunningMs }),
+    ...(opts.sessions === undefined ? {} : { sessions: opts.sessions }),
+    ...(opts.placements === undefined ? {} : { placements: opts.placements }),
   })
   return { b, clock, loginCalls }
 }
@@ -476,7 +479,7 @@ test("expiry: a session counted 121 minutes ago with no new mark is not counted,
   expect((await b.snapshot(false)).providers.basalt!.running).toBe(0)
   expect(b.counted("s1")).toBeUndefined()
   expect((await b.snapshot(false)).providers.basalt!.running).toBe(0)
-  expect(logs).toEqual(["[tier-router] running count expired: session s1 on basalt after 121 min"])
+  expect(logs).toEqual(["[tier-router] busy interval expired: session s1 on basalt after 121 min"])
 })
 
 test("expiry: a session re-marked at 100 minutes is still counted at 121", async () => {
@@ -509,7 +512,7 @@ test("expiry: recount() and counted() drop old sessions too; only the old one go
   clock.advance(5 * MIN) // old 11 min, new 5 min
   expect(b.recount(snap).providers.basalt!.running).toBe(1)
   expect(b.counted("new")).toBe("basalt")
-  expect(logs).toEqual(["[tier-router] running count expired: session old on basalt after 11 min"])
+  expect(logs).toEqual(["[tier-router] busy interval expired: session old on basalt after 11 min"])
 })
 
 test("expiry: a session finished before the limit is not logged", async () => {
@@ -719,19 +722,19 @@ test("host status: a provider without a host source carries no source attributio
   expect(st.hostBusy).toBeUndefined()
 })
 
-// ---- slot attribution: event-stream counts (ours vs total) ----
+// ---- slot attribution: event-stream counts (used vs total) ----
 
 const fakeStream = (providerID: string, counts: { ours: number; total: number } | undefined) => ({
   providerID,
   counts: () => counts,
 })
 
-test("streams: a live stream's counts become hostBusy and ours; running merges as max(total, internal)", async () => {
+test("streams: a live stream's counts become hostBusy and used; running merges as max(total, sessions)", async () => {
   const { b } = board({ probes: [new FakeProbe("basalt", true)], streams: [fakeStream("basalt", { ours: 1, total: 3 })] })
   b.started("s1", "basalt")
   const st = (await b.snapshot(false)).providers["basalt"]!
   expect(st.hostBusy).toBe(3)
-  expect(st.ours).toBe(1)
+  expect(st.used).toBe(1)
   expect(st.running).toBe(3)
   expect(st.source).toBe("host")
 })
@@ -741,17 +744,17 @@ test("streams: a disconnected stream (counts undefined) falls back to internal c
   b.started("s1", "basalt")
   const st = (await b.snapshot(false)).providers["basalt"]!
   expect(st.hostBusy).toBeUndefined()
-  expect(st.ours).toBeUndefined()
+  expect(st.used).toBeUndefined()
   expect(st.running).toBe(1)
   expect(st.source).toBe("sessions")
 })
 
-test("streams: recount preserves ours and re-merges running", async () => {
+test("streams: recount preserves used and re-merges running", async () => {
   const { b } = board({ probes: [new FakeProbe("basalt", true)], streams: [fakeStream("basalt", { ours: 2, total: 3 })] })
   const snap = await b.snapshot(false)
-  expect(snap.providers["basalt"]!.ours).toBe(2)
+  expect(snap.providers["basalt"]!.used).toBe(2)
   const again = b.recount(snap)
-  expect(again.providers["basalt"]!.ours).toBe(2)
+  expect(again.providers["basalt"]!.used).toBe(2)
   expect(again.providers["basalt"]!.running).toBe(3)
   expect(again.providers["basalt"]!.source).toBe("host")
 })
@@ -761,16 +764,146 @@ test("streams: inside quiet hours the provider reads down and the stream counts 
   const st = (await b.snapshot(false)).providers["basalt"]!
   expect(st.state).toBe("down")
   expect(st.detail).toBe("quiet hours")
-  expect(st.ours).toBeUndefined()
+  expect(st.used).toBeUndefined()
   expect(st.hostBusy).toBeUndefined()
 })
 
 test("streams: a stream for one provider invents no counts for another", async () => {
   const { b } = board({ probes: [new FakeProbe("basalt", true)], streams: [fakeStream("corridor-inference", { ours: 1, total: 1 })] })
   const st = (await b.snapshot(false)).providers["basalt"]!
-  expect(st.ours).toBeUndefined()
+  expect(st.used).toBeUndefined()
   expect(st.hostBusy).toBeUndefined()
   expect(st.running).toBe(0)
+})
+
+test("streams: a stream that drops between snapshot and recount leaves used and hostBusy undefined", async () => {
+  let counts: { ours: number; total: number } | undefined = { ours: 1, total: 1 }
+  const stream = { providerID: "corridor-inference", counts: () => counts }
+  const { b } = board({ probes: [new FakeProbe("corridor-inference", true)], streams: [stream] })
+  const snap = await b.snapshot(false)
+  expect(snap.providers["corridor-inference"]!.used).toBe(1)
+  expect(snap.providers["corridor-inference"]!.hostBusy).toBe(1)
+  counts = undefined // the stream drops before the decision is made
+  const again = b.recount(snap)
+  expect(again.providers["corridor-inference"]!.used).toBeUndefined()
+  expect(again.providers["corridor-inference"]!.hostBusy).toBeUndefined()
+  expect(again.providers["corridor-inference"]!.running).toBe(0)
+  expect(again.providers["corridor-inference"]!.source).toBe("sessions")
+})
+
+// ---- the session record: OpenCode's own list of running sessions (spec 2026-12-23) ----
+
+/** A session source over a settable record and a failure switch; counts read() calls. */
+class FakeSessions implements SessionSource {
+  reads = 0
+  failNext = false
+  rows: Map<string, SessionRow> = new Map()
+  async read(): Promise<SessionRecord | undefined> {
+    this.reads++
+    return this.failNext ? undefined : this.rows
+  }
+  failing(): boolean { return this.failNext }
+}
+
+/** A session running right now on `providerID`: busy set, never ended, touched at `at`. */
+const runningSession = (id: string, providerID: string, at: number): SessionRow => ({ id, providerID, busy: at - 5000, updated: at })
+
+test("the record: used is max(sessions, ours) — one running session and ours 0 gives used 1", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("s1", runningSession("s1", "corridor-inference", T0))
+  const { b } = board({ probes: [new FakeProbe("corridor-inference", true)], streams: [fakeStream("corridor-inference", { ours: 0, total: 0 })], sessions })
+  const st = (await b.snapshot(false)).providers["corridor-inference"]!
+  expect(st.used).toBe(1) // the session runs while no request is in flight: the tool-call case
+  expect(st.hostBusy).toBe(0)
+  expect(st.running).toBe(1)
+  expect(st.source).toBe("host")
+})
+
+test("the record: used is 0 with three foreign requests and no session, running 3", async () => {
+  const sessions = new FakeSessions()
+  const { b } = board({ probes: [new FakeProbe("corridor-inference", true)], streams: [fakeStream("corridor-inference", { ours: 0, total: 3 })], sessions })
+  const st = (await b.snapshot(false)).providers["corridor-inference"]!
+  expect(st.used).toBe(0) // another client's load never consumes the budget
+  expect(st.hostBusy).toBe(3)
+  expect(st.running).toBe(3)
+})
+
+test("the record: a new board over the same list counts the same sessions (reload)", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("s1", runningSession("s1", "basalt", T0))
+  const first = board({ probes: [new FakeProbe("basalt", true)], sessions }).b
+  expect((await first.snapshot(false)).providers.basalt!.running).toBe(1)
+  const reload = board({ probes: [new FakeProbe("basalt", true)], sessions }).b // fresh in-memory counts
+  expect((await reload.snapshot(false)).providers.basalt!.running).toBe(1)
+})
+
+test("the record: two boards sharing one placements map see each other's place", () => {
+  const placements: Placements = new Map()
+  const first = board({ probes: [new FakeProbe("basalt", true)], placements }).b
+  const second = board({ probes: [new FakeProbe("basalt", true)], placements }).b
+  first.place("s1", "basalt")
+  expect(second.holds("s1")).toBe("basalt")
+  second.unplace("s1")
+  expect(first.holds("s1")).toBeUndefined()
+})
+
+test("the record: a session ending as failed or interrupted is gone on the next snapshot", async () => {
+  for (const end of ["idle set", "row gone"] as const) {
+    const sessions = new FakeSessions()
+    sessions.rows.set("s1", runningSession("s1", "basalt", T0))
+    const { b } = board({ probes: [new FakeProbe("basalt", true)], sessions })
+    expect((await b.snapshot(false)).providers.basalt!.running).toBe(1)
+    // success, error and a user stop all set idle; the row may also leave the list
+    if (end === "idle set") sessions.rows.set("s1", { id: "s1", providerID: "basalt", busy: T0 - 10_000, idle: T0 - 1000, updated: T0 - 1000 })
+    else sessions.rows.delete("s1")
+    expect((await b.snapshot(false)).providers.basalt!.running).toBe(0)
+    expect(b.holds("s1")).toBeUndefined()
+  }
+})
+
+test("the record: a session with no started call counts", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("s1", runningSession("s1", "basalt", T0))
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], sessions })
+  expect((await b.snapshot(false)).providers.basalt!.running).toBe(1)
+  expect(b.counted("s1")).toBeUndefined() // no prompt hook ever called started
+})
+
+test("the record: holds and counted differ for a session only in the record", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("s1", runningSession("s1", "basalt", T0))
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], sessions })
+  await b.snapshot(false)
+  expect(b.holds("s1")).toBe("basalt") // the record says it runs
+  expect(b.counted("s1")).toBeUndefined() // the history never saw a prompt
+})
+
+test("the record: a failed read falls back to the started counts", async () => {
+  const sessions = new FakeSessions()
+  sessions.failNext = true
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], sessions })
+  b.started("s1", "basalt")
+  expect((await b.snapshot(false)).providers.basalt!.running).toBe(1)
+  expect(b.holds("s1")).toBe("basalt") // the own count carries while the list is unreadable
+})
+
+test("the record: out-of-order reads keep the newer record; the older one brings nothing back", async () => {
+  const gates: Array<(r: SessionRecord | undefined) => void> = []
+  const src: SessionSource = {
+    read: () => new Promise((resolve) => void gates.push(resolve)),
+    failing: () => false,
+  }
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], sessions: src })
+  const first = b.snapshot(false) // read #1 …
+  const second = b.snapshot(false) // … read #2, started later
+  await new Promise((r) => setImmediate(r)) // drain microtasks: both reads are now waiting on a gate
+  gates[1]!(new Map([["s2", runningSession("s2", "basalt", T0)]])) // the newer read settles first …
+  gates[0]!(new Map([["s1", runningSession("s1", "basalt", T0)]])) // … the older one last
+  const [s1, s2] = await Promise.all([first, second])
+  expect(s2.providers.basalt!.running).toBe(1)
+  expect(s1.providers.basalt!.running).toBe(1) // both recount after the newer record: s2, not s1
+  expect(b.holds("s1")).toBeUndefined()
+  expect(b.holds("s2")).toBe("basalt")
 })
 
 // ---- history emission: busy intervals, readings, events, baselines, burn (capacity-scaling task 3) ----

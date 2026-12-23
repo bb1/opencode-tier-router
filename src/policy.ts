@@ -23,27 +23,31 @@ type Verdict = { ok: true; note: string; overflow?: OverflowSpend } | { ok: fals
 const pass = (note: string, overflow?: OverflowSpend): Verdict => (overflow ? { ok: true, note, overflow } : { ok: true, note })
 const skip = (cause: string): Verdict => ({ ok: false, cause })
 
-/** A local provider's slot use as this session sees it. `others` leaves out the slot this session holds. */
-type SlotView = { slots?: number; others: number; free: number }
+/** A local provider's slot use as this session sees it: the cap, and whether this session holds it. */
+type SlotView = { slots?: number; held: boolean }
 
-function slotView(providerID: string, snap: Snapshot, opts: Options, held: string | undefined): SlotView {
-  const running = snap.providers[providerID]?.running ?? 0
-  const others = held === providerID ? running - 1 : running
-  const slots = slotsOf(opts, providerID)
-  return slots === undefined ? { others, free: Infinity } : { slots, others, free: slots - others }
+function slotView(providerID: string, opts: Options, held: string | undefined): SlotView {
+  return { slots: slotsOf(opts, providerID), held: held === providerID }
 }
 
 /**
+ * The number the slot cap counts for a provider: the sessions running there and the in-flight
+ * OpenCode requests (`used`, set for a provider with a live event stream), whichever is higher;
+ * `running` alone without a stream. Serves the gate, the routing note, the refusal and the status.
+ */
+export const slotsUsed = (st: ProviderState): number => st.used ?? st.running
+
+/**
  * Why a live local provider is not eligible for its slots, or undefined when it has a free slot (or no limit).
- * When the provider's live event stream reports `ours` (in-flight OpenCode requests), that count is
- * the cap's subject — no held adjustment: at choose() time the new prompt has no in-flight request
- * yet, so a session's own past turns never block it. Otherwise the held-adjusted internal count is.
+ * A session never needs a second slot where it already runs: the check passes for the provider it
+ * holds, however full the host is. Otherwise the cap counts `slotsUsed` — other clients' load
+ * never consumes the budget.
  */
 function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
-  if (view.slots === undefined) return undefined
-  const count = st.ours !== undefined ? st.ours : view.others
+  if (view.slots === undefined || view.held) return undefined
+  const count = slotsUsed(st)
   if (count < view.slots) return undefined
-  const busy = `${st.ours !== undefined ? st.ours : st.running}/${view.slots}`
+  const busy = `${count}/${view.slots}`
   const src = st.source === undefined ? "" : ` (${st.source})`
   return { ok: false, cause: `${busy} slots busy${src}`, busy }
 }
@@ -71,8 +75,9 @@ function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
  *    - when every local entry and local fallback entry was skipped only because their slots are
  *      taken: `<tier> unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1`.
  * Slots: a local provider with `slots` is eligible only while fewer sessions than that run on it.
- * `held` is the provider this session already counts as running on: that slot is its own, so
- * it is left out of the count there (a sticky session on a full host stays).
+ * `held` is the provider this session already runs on: its slot check passes there, however full
+ * the host is — a session never needs a second slot where it already runs (a sticky session on a
+ * full host stays, and a follow-up to a running agent is never refused or moved for slots).
  * `failed` holds the models that hit their cap in this turn: each is skipped in every variant, whatever
  * its provider's reading says. They stay in the tier, so the tier still counts as cloud-configured.
  * Entries the registry check dropped (`tier.dropped`) are named in the fallback reason and the
@@ -231,9 +236,9 @@ function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
  *   is skipped with `5h buffer <pct>% used until <reset>`, except in the last 15 minutes before the
  *   reset; a missing reset time keeps it blocked;
  * - absent from `snap.providers`: not eligible ("no data");
- * - local: state is "ok", and with `slots` fewer sessions running there than slots — the held
- *   internal count, or `ours` (in-flight OpenCode requests from the live event stream) when the
- *   provider has one; the stream count takes no held adjustment;
+ * - local: state is "ok", and either `held` is the provider — the check passes for it, however
+ *   full the host is — or `slotsUsed(st)`, the sessions running there and the in-flight OpenCode
+ *   requests whichever is higher, is under `slots`;
  * - cloud: `snap.cloud`, `hasLogin`, state not "exhausted", and either
  *   (a) state "unknown" and `ceiling >= 100`, or
  *   (b) state known and `effectivePct < 100` and `effectivePct <= ceiling`,
@@ -250,10 +255,10 @@ function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undef
   if (!isCloud(providerID)) {
     if (!st) return skip("no data")
     if (st.state !== "ok") return skip(st.state)
-    const view = slotView(providerID, snap, opts, held)
+    const view = slotView(providerID, opts, held)
     const busy = slotsBusy(st, view)
     if (busy) return busy
-    return pass(view.slots === undefined ? `${providerID} ${st.running} running` : `${providerID} ${st.running}/${view.slots} running`)
+    return pass(view.slots === undefined ? `${providerID} ${st.running} running` : `${providerID} ${slotsUsed(st)}/${view.slots} running`)
   }
 
   if (!snap.cloud) return skip("cloud off")

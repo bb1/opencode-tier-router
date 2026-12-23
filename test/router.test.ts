@@ -62,6 +62,7 @@ function setup(model: string, init: { record?: unknown; options?: Options; board
     logs: [] as string[],
   }
   const counted = new Map<string, string>() // sessionID → providerID
+  const placed = new Map<string, string>() // sessionID → providerID: the fresh placements
   const running = (providerID: string) => [...counted.values()].filter((v) => v === providerID).length
   // `queue` feeds the next snapshots in order; once empty, `providers` is used
   const env = { providers: allUp(), queue: [] as Record<string, ProviderState>[], options: init.options ?? OPTIONS, missing: new Set<string>() }
@@ -102,8 +103,11 @@ function setup(model: string, init: { record?: unknown; options?: Options; board
       noteQuotaError(providerID) { calls.contradicted.push(providerID) },
       started(sessionID, providerID, opts) { calls.started.push([sessionID, providerID]); calls.startedOpts.push(opts?.subagent); calls.startedModels.push(opts?.model); counted.set(sessionID, providerID) },
       finished(sessionID, reason) { calls.finished.push(sessionID); calls.finishedReasons.push(reason); counted.delete(sessionID) },
+      place(sessionID, providerID) { placed.set(sessionID, providerID) },
+      unplace(sessionID) { placed.delete(sessionID) },
       recount: (snap) => snap, // running counts come from `providers` in these tests
       counted: (sessionID) => counted.get(sessionID),
+      holds: (sessionID) => placed.get(sessionID) ?? counted.get(sessionID), // a placement wins over the counted turn, as runningOn does
     },
     now: () => NOW,
     log: (line) => void calls.logs.push(line),
@@ -1346,7 +1350,7 @@ test("onCapped moves a running count but never creates one: only a counted turn 
 test("onIdleRoute: full slots alone do not push a session off its host", async () => {
   const { options } = parseOptions({ slots: { basalt: 1 }, tiers: { orchestrator: ORCH } })
   const { router, calls, env } = setup("basalt/q#xhigh", { options, record: { tier: "orchestrator", current: m("basalt/q#xhigh"), via: "fallback" } })
-  env.providers = { "claude-agent": exhausted(), openai: exhausted(), basalt: p("local", "ok", { ours: 1, running: 1 }), "corridor-inference": p("local", "ok") }
+  env.providers = { "claude-agent": exhausted(), openai: exhausted(), basalt: p("local", "ok", { used: 1, running: 1 }), "corridor-inference": p("local", "ok") }
   expect(await router.onIdleRoute(S)).toBeUndefined()
   expect(calls.switchModel).toEqual([])
 })

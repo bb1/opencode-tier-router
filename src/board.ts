@@ -3,6 +3,7 @@ import type { ModelRef, ProviderState, Snapshot, UsageWindow } from "./types.ts"
 import type { HostStatusSource } from "./hoststatus.ts"
 import type { InflightCounts } from "./eventstream.ts"
 import type { BusyEndReason, HistoryHooks } from "./history.ts"
+import { runningOn, type Placements, type SessionRecord, type SessionSource } from "./sessions.ts"
 import { sameWindowInstance } from "./burn.ts"
 
 /** A live in-flight event stream for one local provider (see `src/eventstream.ts`). */
@@ -40,8 +41,10 @@ type Counted = { providerID: string; markedAt: number; role: "subagent" | "prima
 
 /**
  * Assembles snapshots of every provider: cloud providers from their limit
- * sources, local providers from their probes, overlaid with exhaustion marks
- * and the board's own count of running sessions. Time comes only from `now`.
+ * sources, local providers from their probes and live event streams, overlaid
+ * with exhaustion marks and the count of running sessions — OpenCode's own
+ * session record, the router's fresh placements and the counted turns. Time
+ * comes only from `now`.
  */
 export class LimitBoard {
   private readonly sources: LimitSource[]
@@ -59,8 +62,15 @@ export class LimitBoard {
   private readonly probed = new Map<string, Cell<Probed>>()
   private readonly marks = new Map<string, Mark>()
   private readonly contradictions = new Map<string, { sinceMs: number; usedPct: number }>()
-  private readonly sessions = new Map<string, Counted>() // sessionID → where it runs
+  private readonly own = new Map<string, Counted>() // sessionID → where it runs: the history count, and the fallback while the record is unreadable
   private readonly history: HistoryHooks | undefined
+  private readonly sessionSource: SessionSource | undefined
+  private readonly placements: Placements
+  /** The last stored session record; undefined while the list has never been read or every read failed. */
+  private sessionRecord: SessionRecord | undefined
+  /** Read numbering: a result — also a failed one — is stored only if no later-started read has been stored. */
+  private sessionReadSeq = 0
+  private storedReadSeq = 0
   /** provider → window name → the last fresh reading: the window-baseline bookkeeping (B4). In memory only. */
   private readonly windowPrev = new Map<string, Map<string, { usedPct: number; readAtMs: number; resetsAt?: number }>>()
 
@@ -68,15 +78,20 @@ export class LimitBoard {
    * `active` (default: every provider) is asked on each snapshot; a provider it
    * answers false for is left out and nothing about it is called.
    * `minMarkMs` (default 15 min): how long a mark lives before an "ok" reading can end it.
-   * `maxRunningMs` (default 120 min): a session counted as running this long with no new `started`
-   * is dropped from the count on the next read, with one `log` line (session id, provider, age).
+   * `maxRunningMs` (default 120 min): a session OpenCode calls running is ignored once its last
+   * activity is older than this; a counted turn without an idle event is dropped this long after
+   * its last `started`, with one `log` line (session id, provider, age).
    */
   constructor(deps: {
     sources: LimitSource[]; probes: LocalProbe[]; hasLogin: (providerID: string) => Promise<boolean>; now: () => number
     /** Host busy sources for local providers; merged into the running count on every recount. */
     hostStatus?: HostStatusSource[]
-    /** Live event streams for local providers: their `ours` count caps the router's own sessions. */
+    /** Live event streams for local providers: their counts set `hostBusy` and the in-flight half of `used` on every recount. */
     streams?: StreamSource[]
+    /** OpenCode's own record of running sessions (src/sessions.ts), read last on every snapshot; absent, the own count and the placements carry. */
+    sessions?: SessionSource
+    /** sessionID → the router's own fresh placements; default a new map. Share one (globalThis) so two locations see each other's decisions. */
+    placements?: Placements
     active?: (providerID: string) => boolean
     /** A provider it answers true for is inside its quiet window: not probed, reads down "quiet hours". */
     quiet?: (providerID: string, at: number) => boolean
@@ -90,6 +105,8 @@ export class LimitBoard {
     this.probes = deps.probes
     this.hostStatus = deps.hostStatus ?? []
     this.streams = deps.streams ?? []
+    this.sessionSource = deps.sessions
+    this.placements = deps.placements ?? new Map()
     this.hasLogin = deps.hasLogin
     this.now = deps.now
     this.active = deps.active ?? (() => true)
@@ -137,6 +154,18 @@ export class LimitBoard {
     }
     const settled = await Promise.allSettled(pending)
 
+    // The session record is read last, after the usage reads and probes, so it is fresh at the
+    // decision. Reads are numbered at their start: a result — also a failed one — is stored only
+    // if no later-started read has been stored, so an older read never brings back an ended session.
+    if (this.sessionSource !== undefined) {
+      const seq = ++this.sessionReadSeq
+      const record = await this.sessionSource.read()
+      if (seq >= this.storedReadSeq) {
+        this.storedReadSeq = seq
+        this.sessionRecord = record
+      }
+    }
+
     const providers: Record<string, ProviderState> = {}
     settled.forEach((result, i) => {
       const id = ids[i]
@@ -153,24 +182,69 @@ export class LimitBoard {
    * A copy of `snap` with the running counts as they are now. Reading a snapshot
    * takes time; a caller that chooses by running counts and then calls `started`
    * without awaiting in between sees every session started meanwhile. Sessions past `maxRunningMs`
-   * are dropped first.
+   * are dropped first. A stream provider's counts are read again here — the snapshot's may be
+   * stale by the decision, and a stream that dropped in between must not leave an in-flight number
+   * behind. Sessions that count: the record and the placements where the list could be read, else
+   * the counted turns and fresh placements (src/sessions.ts).
    */
   recount(snap: Snapshot): Snapshot {
     this.expire()
-    const running = new Map<string, number>()
-    for (const { providerID } of this.sessions.values()) running.set(providerID, (running.get(providerID) ?? 0) + 1)
+    const at = this.now()
+    const sessions = new Map<string, number>()
+    for (const providerID of this.runningBySession().values()) sessions.set(providerID, (sessions.get(providerID) ?? 0) + 1)
     const providers: Record<string, ProviderState> = {}
     for (const [id, st] of Object.entries(snap.providers)) {
-      const internal = running.get(id) ?? 0
-      const hostBusy = st.hostBusy
+      const count = sessions.get(id) ?? 0
+      let hostBusy = st.hostBusy
+      let used = st.used
+      if (this.streams.some((s) => s.providerID === id)) {
+        const counts = this.quiet(id, at) ? undefined : this.readStreamCounts(id)
+        if (counts !== undefined) {
+          hostBusy = counts.total
+          used = Math.max(count, counts.ours) // the sessions and the in-flight requests, whichever is higher
+        } else {
+          hostBusy = undefined
+          used = undefined
+        }
+      }
       const hasHost = this.hostStatus.some((h) => h.providerID === id) || this.streams.some((s) => s.providerID === id)
-      providers[id] = {
+      const out: ProviderState = {
         ...st,
-        running: hostBusy !== undefined ? Math.max(hostBusy, internal) : internal,
+        running: hostBusy !== undefined ? Math.max(hostBusy, count) : count,
         ...(hasHost ? { source: hostBusy !== undefined ? ("host" as const) : ("sessions" as const) } : {}),
       }
+      if (hostBusy === undefined) delete out.hostBusy
+      else out.hostBusy = hostBusy
+      if (used === undefined) delete out.used
+      else out.used = used
+      providers[id] = out
     }
     return { ...snap, providers }
+  }
+
+  /**
+   * The router's own fresh decision for the session: written right after `choose()`, with no await
+   * in between, so parallel launches see each other before OpenCode records anything as running.
+   */
+  place(sessionID: string, providerID: string): void {
+    this.placements.set(sessionID, { providerID, at: this.now() })
+  }
+
+  /** Drops the session's placement: the model switch failed, or the session went idle. */
+  unplace(sessionID: string): void {
+    this.placements.delete(sessionID)
+  }
+
+  /** The provider the session counts as running on now — its placement, else the record, else its counted turn — or undefined. */
+  holds(sessionID: string): string | undefined {
+    return this.runningBySession().get(sessionID)
+  }
+
+  /** sessionID → provider for every session that counts as running now (src/sessions.ts `runningOn`). */
+  private runningBySession(): Map<string, string> {
+    const own = new Map<string, string>()
+    for (const [sessionID, c] of this.own) own.set(sessionID, c.providerID)
+    return runningOn(this.sessionRecord, own, this.placements, this.now(), this.maxRunningMs)
   }
 
   /**
@@ -195,7 +269,7 @@ export class LimitBoard {
    */
   started(sessionID: string, providerID: string, opts?: { subagent?: boolean; model?: ModelRef }): void {
     const at = this.now()
-    const existing = this.sessions.get(sessionID)
+    const existing = this.own.get(sessionID)
     if (existing !== undefined) {
       if (existing.providerID === providerID) {
         existing.markedAt = at // an idempotent re-start: the interval stays open, as the count is
@@ -206,7 +280,7 @@ export class LimitBoard {
     }
     const intervalId = randomBytes(8).toString("hex")
     const role: "subagent" | "primary" = opts?.subagent === true ? "subagent" : "primary"
-    this.sessions.set(sessionID, { providerID, markedAt: at, role, intervalId })
+    this.own.set(sessionID, { providerID, markedAt: at, role, intervalId })
     this.emit((h) => h.onBusy({ kind: "open", id: intervalId, sessionID, providerID, role, atMs: at, model: opts?.model }))
   }
 
@@ -235,30 +309,31 @@ export class LimitBoard {
   /** The provider the session counts as running on, or undefined when it is not counted (or expired). */
   counted(sessionID: string): string | undefined {
     this.expire()
-    return this.sessions.get(sessionID)?.providerID
+    return this.own.get(sessionID)?.providerID
   }
 
   /**
    * Drops sessions marked more than `maxRunningMs` ago: a turn whose idle event never came (an
-   * aborted turn) must not hold a slot for ever. One log line each, with no user content.
+   * aborted turn) must not linger. The session record decides the slots now; this bounds the
+   * fallback count and closes the history interval. One log line each, with no user content.
    */
   private expire(): void {
     const at = this.now()
-    for (const [sessionID, c] of this.sessions) {
+    for (const [sessionID, c] of this.own) {
       const age = at - c.markedAt
       if (!(age > this.maxRunningMs)) continue
-      this.sessions.delete(sessionID)
+      this.own.delete(sessionID)
       const { intervalId, markedAt } = c
       // The interval ends when the board stopped counting the session, not when the sweep ran.
       this.emit((h) => h.onBusy({ kind: "close", id: intervalId, atMs: markedAt + this.maxRunningMs, reason: "expired" }))
-      this.log(`[tier-router] running count expired: session ${sessionID} on ${c.providerID} after ${Math.floor(age / 60_000)} min`)
+      this.log(`[tier-router] busy interval expired: session ${sessionID} on ${c.providerID} after ${Math.floor(age / 60_000)} min`)
     }
   }
 
   /** The session no longer counts as running. Unknown sessions are ignored. */
   finished(sessionID: string, reason: BusyEndReason = "idle"): void {
-    const c = this.sessions.get(sessionID)
-    this.sessions.delete(sessionID)
+    const c = this.own.get(sessionID)
+    this.own.delete(sessionID)
     if (c === undefined) return
     const { intervalId } = c
     this.emit((h) => h.onBusy({ kind: "close", id: intervalId, atMs: this.now(), reason }))
@@ -267,7 +342,7 @@ export class LimitBoard {
   /** Closes every open busy interval with `reason` (plugin unload, `/router cloud off`); the counted sessions stay. */
   closeOpenIntervals(reason: BusyEndReason): void {
     const at = this.now()
-    for (const c of this.sessions.values()) {
+    for (const c of this.own.values()) {
       const { intervalId } = c
       this.emit((h) => h.onBusy({ kind: "close", id: intervalId, atMs: at, reason }))
     }
@@ -294,7 +369,7 @@ export class LimitBoard {
     const streamCounts = this.readStreamCounts(probe.providerID)
     if (streamCounts !== undefined) {
       st.hostBusy = streamCounts.total
-      st.ours = streamCounts.ours // the cap counts these; other clients' load never does
+      st.used = streamCounts.ours // recount merges this with the session count; other clients' load never counts
     }
     return st
   }

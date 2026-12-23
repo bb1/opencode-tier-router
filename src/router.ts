@@ -20,7 +20,7 @@ export type RouterDeps = {
    */
   registry: { refresh(): Promise<void>; missing(tier: string): boolean }
   store: { get(key: string): Promise<unknown>; set(key: string, v: unknown): Promise<void>; remove(key: string): Promise<void> }
-  board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "noteQuotaError" | "started" | "finished" | "counted">
+  board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "noteQuotaError" | "started" | "finished" | "counted" | "place" | "unplace" | "holds">
   now: () => number
   /** One complete log line. Never given a secret. */
   log: (line: string) => void
@@ -235,9 +235,10 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
 
     const on = cloudOverride ?? options.cloud
     const tier = options.tiers[tierName]!
-    // Only the providers this tier names are read. Running counts as of now, and `started` with no
+    // Only the providers this tier names are read. Running counts as of now, and `place` with no
     // await in between: sessions routed at the same time see each other and spread over a local group.
-    // `held`: the provider this session already counts as running on (a slot it holds), read with the counts.
+    // `held`: the provider this session already runs on — its placement, else the record, else its
+    // counted turn. Its slot check passes there, however full the host is.
     const read = await deps.board.snapshot(on, providersOf(tier))
     const midSession = how.failed !== undefined || how.idle === true
     if (midSession) {
@@ -246,12 +247,18 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       if (how.signal?.aborted || !sameSessionModel(now.model, session.model)) return
     }
     const snap = deps.board.recount(read)
-    const held = deps.board.counted(sessionID)
+    const held = deps.board.holds(sessionID)
     const slots = { ...options.slots }
     if (how.idle === true) delete slots[session.model.providerID]
-    const count = !midSession || (how.idle !== true && held !== undefined)
+    // `count` decides whether a history interval is opened; a wake-up must still not open one, so
+    // it reads the counted turns, not `held`. The two lookups must not be merged.
+    const count = !midSession || (how.idle !== true && deps.board.counted(sessionID) !== undefined)
     const decision = choose(tier, snap, { ...options, cloud: on, slots }, current, held, how.failed)
     if (decision.kind === "refuse") throw new RouterRefusal(decision.message)
+    // Every route except the idle one places the session, right after the decision and before any
+    // await: OpenCode records the session as running only after this hook returns, and the
+    // placement covers the gap until it does.
+    if (how.idle !== true) deps.board.place(sessionID, decision.model.providerID)
     if (how.idle === true && previous !== undefined && decision.via === previous.via && sameSessionModel(decision.model, previous.current)) return
     if (count) deps.board.started(sessionID, decision.model.providerID, { subagent: session.parentID !== undefined, model: decision.model })
 
@@ -271,6 +278,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       }
     } catch (err) {
       if (count) deps.board.finished(sessionID, "failed") // this prompt fails, so the session is not running
+      if (how.idle !== true) deps.board.unplace(sessionID) // the placement was of a route that did not happen
       throw err
     }
     managed.add(sessionID)
@@ -300,6 +308,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       capped.delete(sessionID)
       try {
         deps.board.finished(sessionID)
+        deps.board.unplace(sessionID) // the record says the session ended; the placement must not outlive it
       } catch {
         // never throws
       }

@@ -143,26 +143,37 @@ test("withPacing leaves the status untouched when cloud is off", () => {
   expect(withPacing(status, s, options)).toBe(status)
 })
 
-test("attribution: a provider with stream counts shows ours against the cap and the host total", () => {
+test("attribution: a provider with stream counts shows used against the cap and the host total", () => {
   const { options: o } = parseOptions({ slots: { basalt: 2 }, tiers: {} })
   const s: Snapshot = {
     at: AT,
     cloud: false,
-    providers: { basalt: p("local", "ok", { running: 3, ours: 2, hostBusy: 3, source: "host", detail: "alive" }) },
+    providers: { basalt: p("local", "ok", { running: 3, used: 2, hostBusy: 3, source: "host", detail: "alive" }) },
   }
   const out = formatStatus(s, o, [], 0)
   expect(out).toMatch(/^basalt\s+ok\s+running 2\/2 \(host 3\)$/m)
 })
 
-test("attribution: ours without a cap shows ours and the host total", () => {
+test("attribution: used without a cap shows used and the host total", () => {
   const { options: o } = parseOptions({ tiers: {} })
   const s: Snapshot = {
     at: AT,
     cloud: false,
-    providers: { basalt: p("local", "ok", { running: 3, ours: 2, hostBusy: 3, source: "host", detail: "alive" }) },
+    providers: { basalt: p("local", "ok", { running: 3, used: 2, hostBusy: 3, source: "host", detail: "alive" }) },
   }
   const out = formatStatus(s, o, [], 0)
   expect(out).toMatch(/^basalt\s+ok\s+running 2 \(host 3\)$/m)
+})
+
+test("attribution: three sessions on the only slot with no request in flight show running 3/1 (host 0)", () => {
+  const { options: o } = parseOptions({ slots: { "corridor-inference": 1 }, tiers: {} })
+  const s: Snapshot = {
+    at: AT,
+    cloud: false,
+    providers: { "corridor-inference": p("local", "ok", { running: 3, used: 3, hostBusy: 0, source: "host", detail: "alive" }) },
+  }
+  const out = formatStatus(s, o, [], 0)
+  expect(out).toMatch(/^corridor-inference\s+ok\s+running 3\/1 \(host 0\)$/m)
 })
 
 test("attribution: without stream counts the existing rendering is unchanged", () => {
