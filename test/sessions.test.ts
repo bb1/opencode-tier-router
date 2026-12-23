@@ -182,6 +182,30 @@ test("session list: an older read that fails after a newer one succeeded neither
   expect(logs).toEqual([])
 })
 
+test("session list: an old success after a newer one does not turn a stale failure into an outage", async () => {
+  const logs: string[] = []
+  const gates: Array<(fail: boolean) => void> = []
+  const s = sessionSource({
+    list: () =>
+      new Promise<SessionPage>((resolve, reject) => {
+        gates.push((fail) => (fail ? reject(new Error("down")) : resolve({ data: [], cursor: { next: null } })))
+      }),
+    now: () => NOW,
+    maxIdleMs: 60_000,
+    log: (line) => void logs.push(line),
+  })
+  const reads = [s.read(), s.read(), s.read()]
+  await new Promise((r) => setImmediate(r))
+  gates[2]!(false)
+  await reads[2]
+  gates[0]!(false)
+  await reads[0]
+  gates[1]!(true) // older than read #3, which succeeded
+  await reads[1]
+  expect(s.failing()).toBe(false)
+  expect(logs).toEqual([])
+})
+
 // ---- runningOn: which session counts where ----
 
 const MAX_IDLE = 120 * 60_000

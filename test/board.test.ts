@@ -940,6 +940,18 @@ test("the record: the last good list is used while it is under 60 s old, then th
   expect((await b.snapshot(false)).providers.basalt!.running).toBe(1) // … and now it carries the count
 })
 
+test("the record: its age counts from the start of the read, not from the answer", async () => {
+  let answer!: (r: SessionRecord | undefined) => void
+  const src: SessionSource = { read: () => new Promise((resolve) => void (answer = resolve)), failing: () => false }
+  const { b, clock } = board({ probes: [new FakeProbe("basalt", true)], sessions: src })
+  const snap = b.snapshot(false)
+  await new Promise((r) => setImmediate(r))
+  clock.advance(1_500)
+  answer(new Map())
+  await snap
+  expect(b.recordAgeMs()).toBe(1_500)
+})
+
 test("the record: while the last good list is used, a failed session in the own count does not count", async () => {
   const sessions = new FakeSessions()
   sessions.rows.set("agent", runningSession("agent", "basalt", T0))

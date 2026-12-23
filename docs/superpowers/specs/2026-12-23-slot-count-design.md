@@ -3,8 +3,8 @@
 Status: **built** — 2026-12-23, on branch `fix/slot-count`, the day it was approved by the owner.
 The three spikes ran first and passed; their results are under "Spikes".
 
-**Amended the same day** after the deep QA review, not built yet: when the list is read and what a failed
-read means (sections 1 and 6), placements written again and put back (section 2), four known limits, and
+**Amended the same day** after the deep QA review, and built: when the list is read and what a failed
+read means (sections 1 and 6), placements written again and put back (section 2), known limits, and
 tests 13 to 19.
 
 It is one spec, not two: the gate fix alone would let one stopped agent block a host for two hours, so it
@@ -240,6 +240,13 @@ agents.
 - **A session without a model in its row is not counted.** OpenCode runs it on its agent's configured
   model. The router never routes such a session, and its own launches always have a model. Its requests
   still count while they are in flight, on both hosts.
+- **While the list cannot be read, a follow-up can pass on old data.** "A session never needs a second slot
+  where it runs" is then answered from the last good list or the router's own count, so a session that has
+  ended in the meantime is let in without a slot check. It takes a failed read, and the slot must have been
+  given away since. A stricter rule would refuse follow-ups to agents that really run on a host over its
+  cap, which is worse than one agent too many for one turn.
+- **After 60 s without a readable list, a failed follow-up drops its running agent from the own count.**
+  That takes two faults at once. The next good read counts it again.
 
 ## Testing
 

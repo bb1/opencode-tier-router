@@ -69,7 +69,7 @@ export function sessionSource(deps: {
         return undefined
       }
       failed = false
-      lastSuccess = seq
+      lastSuccess = Math.max(lastSuccess, seq)
       return record
     },
     failing: () => failed,
@@ -153,7 +153,7 @@ export function sharedPlacements(): Placements {
  * 3. else nowhere.
  * A row without activity for more than `maxIdleMs` is a stale record and does not count. An expired
  * placement of a session that is not running is dropped; one of a running session stays (a
- * `tier/*` row needs it). With no record — the list could not be read — the router's own count
+ * `tier/*` row needs it). With no record — no good list under 60 s old — the router's own count
  * carries the fallback and fresh placements win over it; nothing is dropped then.
  */
 export function runningOn(
