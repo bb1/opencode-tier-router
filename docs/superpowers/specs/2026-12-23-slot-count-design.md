@@ -3,6 +3,10 @@
 Status: **built** — 2026-12-23, on branch `fix/slot-count`, the day it was approved by the owner.
 The three spikes ran first and passed; their results are under "Spikes".
 
+**Amended the same day** after the deep QA review, not built yet: when the list is read and what a failed
+read means (sections 1 and 6), placements written again and put back (section 2), four known limits, and
+tests 13 to 19.
+
 It is one spec, not two: the gate fix alone would let one stopped agent block a host for two hours, so it
 may not ship without the new source of the count.
 
@@ -76,9 +80,12 @@ Reads `ctx.session.list`, newest `updated` first, 100 per page, until a row is o
 `maxRunningMinutes`. It returns the sessions with their provider, `busy` and `idle`.
 
 - No directory and no archive filter: archived sessions can run too.
-- Bounded to 2 s in total. It never throws.
+- Bounded to 2 s in total; no further page is requested after that. It never throws.
 - `board.snapshot` reads it **last**, after the usage reads and probes, so it is fresh at the decision.
-- An older read never replaces a newer one.
+- It is read only when the snapshot covers a local host, with or without `slots` (the ranking needs the
+  count too). A tier that names only cloud models never waits for it.
+- The board keeps the last good list with the time its read **started**. A failed read stores nothing. A
+  good one is stored unless a read that started later has already succeeded.
 
 ### 2. Placements
 
@@ -88,8 +95,15 @@ remembers its own decision: a **placement**, `sessionID → { provider, time }`.
 - It is written right after `choose()`, with no await in between, so parallel launches see each other.
 - It lives in one map on `globalThis`, under a versioned `Symbol.for` key. All locations in the process
   share it and it survives a reload. Plugin storage cannot do this job: it is async.
-- It is removed when the model switch fails, and by the idle hook. The second matters only while the record
-  cannot be read: otherwise the record already says that the session has ended.
+- **At the end of a successful prompt route it is written again**, with the time of that moment, whether or
+  not it is still there. The turn before may have ended while the route was at work: its `idle`, or its idle
+  hook, cancelled the first placement, but not the turn that is about to start. A mid-turn fallback does not
+  write it again: no new turn follows, so a user stop in that moment must free the slot.
+- When the route fails after `choose()` (record write or model switch), **the placement it replaced is put
+  back** with its old time, or the new one is removed if there was none. For a running session whose row
+  says `tier/*`, the old placement is the only link to its host.
+- The idle hook removes it. This matters only for the fallback in section 6: a list that can be read
+  already says that the session has ended.
 
 A session runs on:
 
@@ -139,8 +153,19 @@ providers are never recorded there anyway (`src/history.ts:487`). The log line `
 
 - **After a load** there is no gap: each decision waits for its own read of the record.
 - **Over the cap after a reload:** nothing is stopped. New launches are refused until enough sessions end.
-- **The record cannot be read:** the router's own count and the placements are used, as today. This fails
-  open right after a reload. It is logged once per outage, and the status shows a warning.
+- **A read fails:** the last good list is used while it is under 60 s old, counted from the start of its
+  read, together with the placements. The 60 s are those of a placement, on purpose: a session started
+  after that list was read still has its placement, so nothing is lost between the two.
+  - The router's own count is **not** mixed in. It still holds sessions that failed or were stopped.
+  - A session that ends meanwhile keeps its slot until the list is 60 s old. The idle hook does not free
+    it: it does not run after a failure or a stop, and one wrong refusal costs less than a second rule.
+- **No good list under 60 s old** (a longer outage, or the first read after a load fails): the router's own
+  count and the placements are used. This fails open right after a reload and for sessions started from
+  another location. A session that failed or was stopped can keep its slot there for `maxRunningMinutes`.
+- One log line per outage: `[tier-router] session list not readable: <reason>; slots use the last good
+  list for up to 60 s, then the router's own count`.
+- The status names what its numbers come from: `session list not readable; slots use the list read <N> s
+  ago`, or `session list not readable; slots use the router's own count`.
 
 ### 7. `maxRunningMinutes`
 
@@ -200,7 +225,21 @@ agents.
   before. OpenCode on another machine is seen only while it has a request in flight.
 - A compaction or title request on a local model counts while it is in flight, as today.
 - After a switch by hand within 60 s of a placement, the session counts on its old host until the 60 s end.
-- If a run ends in the moment a new prompt for it is routed, it is not counted for some milliseconds.
+- If a run ends while a new prompt for it is routed, it is not counted until that route is done: normally
+  milliseconds, for the record write and the model switch. For a primary session whose route changed, the
+  same holds while its context entry is written (at most 2 s).
+- **An agent can be missed when the list needs a second page.** If its `updated` changes between the two
+  reads, it moves to the first page, which was already read. This needs more than 100 sessions active
+  within `maxRunningMinutes`; the most so far is 81. It also needs a change within the about 12 ms between
+  the pages. The next decision counts the agent again. A page of 500 would close it, and OpenCode's source
+  sets no maximum, but every decision would then load 500 rows. If more than 100 becomes normal, measure
+  that page size and raise it.
+- **While the list hangs, each routed prompt waits 2 s** if its tier names a local host. There is no shorter
+  limit after a failure: a list that is only slow would then never be read again, and the cap would fail
+  open. The session and storage calls of the same prompt use the same database and have no limit at all.
+- **A session without a model in its row is not counted.** OpenCode runs it on its agent's configured
+  model. The router never routes such a session, and its own launches always have a model. Its requests
+  still count while they are in flight, on both hosts.
 
 ## Testing
 
@@ -214,10 +253,24 @@ Unit tests. Those marked * use the real board with a fake stream and a fake sess
 6. * After `failed` and after `interrupted`, the next launch is admitted.
 7. * Three hermes requests on corridor: a launch is admitted.
 8. * A session resumed without a prompt counts. So does one on a hand-picked model.
-9. The record: paging stops at the cutoff; a timeout or a wrong shape falls back, with one log line.
+9. The record: paging stops at the cutoff and at the time limit; a timeout or a wrong shape fails the read,
+   with one log line.
 10. The placement rules: 60 s, ended since, `tier/*` model, failed switch.
 11. `onCapped` for a woken session writes a placement and opens no history interval.
 12. Status, refusal and routing note show the same number.
+13. * Refused at `1/1`, then a failed read: still refused at `1/1`. The same for a session started after the
+    last good read. At 60 s after the start of that read the router's own count takes over.
+14. * While the last good list is used, a failed session that is still in the router's own count does not
+    count. A session that ends, idle hook included, frees its slot at 60 s.
+15. A failed read that started later does not keep out a good one that started earlier.
+16. * A running session with a `tier/*` row and a placement over 60 s old: its follow-up fails at the record
+    write, or at the model switch. The next launch is still refused.
+17. * The turn before ends (`idle` set, idle hook run) while the follow-up's model switch is pending. After
+    the route the next launch is refused. The same with a user stop during a mid-turn fallback: the next
+    launch is admitted.
+18. The list is not read for a tier with only cloud models. It is read for one with a local fallback, and for
+    a local host without `slots`.
+19. Status during an outage: the age of the list while it is used, then the router's own count.
 
 These encode the old rule and are rewritten: `test/policy.test.ts` 763, 782, 791, and the `2/1` half of
 391. Tests that only name the field `ours` (policy, board, status, consumption, router) follow the rename,
@@ -252,7 +305,8 @@ After the release, compare `router_status` with the agents that really run on co
 
 ## Documents to update with the build
 
-- `README.md`: "Slots" (how sessions are counted, over the cap, the log line), the `maxRunningMinutes` row,
+- `README.md`: "Slots" (how sessions are counted, over the cap, the log line; with the amendment also the
+  last good list, the new outage log line and the two status warnings), the `maxRunningMinutes` row,
   the `hostStatus` `"events"` paragraph ("caps ours only"), "Compatibility" (`session.list` and `time`
   instead of the idle hook), and Policy 3.1, which still ranks local hosts by free slots.
 - `2026-12-17-slot-attribution-design.md`: mark as superseded the "in-flight semantics fit the engine"
