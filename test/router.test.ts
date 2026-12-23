@@ -8,6 +8,7 @@ import { createHistory } from "../src/history.ts"
 import { parseModel, parseOptions } from "../src/options.ts"
 import { choose } from "../src/policy.ts"
 import { createRouter, isQuotaError, RouterFault, RouterRefusal, type RetryEvent, type RouterDeps, type SessionView } from "../src/router.ts"
+import type { Placement } from "../src/sessions.ts"
 import type { ModelRef, Options, ProviderState, Snapshot } from "../src/types.ts"
 
 const NOW = Date.parse("2026-12-15T12:00:00Z")
@@ -62,7 +63,7 @@ function setup(model: string, init: { record?: unknown; options?: Options; board
     logs: [] as string[],
   }
   const counted = new Map<string, string>() // sessionID → providerID
-  const placed = new Map<string, string>() // sessionID → providerID: the fresh placements
+  const placed = new Map<string, Placement>() // sessionID → placement: the fresh placements
   const running = (providerID: string) => [...counted.values()].filter((v) => v === providerID).length
   // `queue` feeds the next snapshots in order; once empty, `providers` is used
   const env = { providers: allUp(), queue: [] as Record<string, ProviderState>[], options: init.options ?? OPTIONS, missing: new Set<string>() }
@@ -103,11 +104,11 @@ function setup(model: string, init: { record?: unknown; options?: Options; board
       noteQuotaError(providerID) { calls.contradicted.push(providerID) },
       started(sessionID, providerID, opts) { calls.started.push([sessionID, providerID]); calls.startedOpts.push(opts?.subagent); calls.startedModels.push(opts?.model); counted.set(sessionID, providerID) },
       finished(sessionID, reason) { calls.finished.push(sessionID); calls.finishedReasons.push(reason); counted.delete(sessionID) },
-      place(sessionID, providerID) { placed.set(sessionID, providerID) },
-      unplace(sessionID) { placed.delete(sessionID) },
+      place(sessionID, providerID) { const previous = placed.get(sessionID); placed.set(sessionID, { providerID, at: NOW }); return previous },
+      unplace(sessionID, previous) { if (previous !== undefined) placed.set(sessionID, previous); else placed.delete(sessionID) },
       recount: (snap) => snap, // running counts come from `providers` in these tests
       counted: (sessionID) => counted.get(sessionID),
-      holds: (sessionID) => placed.get(sessionID) ?? counted.get(sessionID), // a placement wins over the counted turn, as runningOn does
+      holds: (sessionID) => placed.get(sessionID)?.providerID ?? counted.get(sessionID), // a placement wins over the counted turn, as runningOn does
     },
     now: () => NOW,
     log: (line) => void calls.logs.push(line),

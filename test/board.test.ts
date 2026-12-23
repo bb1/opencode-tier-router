@@ -800,7 +800,7 @@ class FakeSessions implements SessionSource {
   rows: Map<string, SessionRow> = new Map()
   async read(): Promise<SessionRecord | undefined> {
     this.reads++
-    return this.failNext ? undefined : this.rows
+    return this.failNext ? undefined : new Map(this.rows) // a copy: the board stores what the read answered at that moment
   }
   failing(): boolean { return this.failNext }
 }
@@ -904,6 +904,98 @@ test("the record: out-of-order reads keep the newer record; the older one brings
   expect(s1.providers.basalt!.running).toBe(1) // both recount after the newer record: s2, not s1
   expect(b.holds("s1")).toBeUndefined()
   expect(b.holds("s2")).toBe("basalt")
+})
+
+test("the record: a failed read that started later does not keep out a good one that started earlier", async () => {
+  const gates: Array<(r: SessionRecord | undefined) => void> = []
+  const src: SessionSource = {
+    read: () => new Promise((resolve) => void gates.push(resolve)),
+    failing: () => false,
+  }
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], sessions: src })
+  const first = b.snapshot(false) // read #1 …
+  const second = b.snapshot(false) // … read #2, started later
+  await new Promise((r) => setImmediate(r))
+  gates[1]!(undefined) // the newer read fails: it stores nothing and advances nothing
+  gates[0]!(new Map([["s1", runningSession("s1", "basalt", T0)]])) // the older, good one is stored
+  await Promise.all([first, second])
+  expect(b.holds("s1")).toBe("basalt")
+})
+
+test("the record: the last good list is used while it is under 60 s old, then the own count takes over", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("s1", runningSession("s1", "basalt", T0))
+  const { b, clock } = board({ probes: [new FakeProbe("basalt", true)], sessions })
+  await b.snapshot(false) // the last good read, started at T0
+  expect(b.recordAgeMs()).toBe(0)
+  sessions.failNext = true
+  await b.snapshot(false) // the failed read stores nothing
+  clock.advance(59_000)
+  expect(b.recordAgeMs()).toBe(59_000)
+  expect((await b.snapshot(false)).providers.basalt!.running).toBe(1) // the list is still used: s1 counts
+  clock.advance(2_000) // 61 s after the read started: the list is not usable any more
+  expect(b.recordAgeMs()).toBeUndefined()
+  expect((await b.snapshot(false)).providers.basalt!.running).toBe(0) // the own count takes over: nothing was started
+  b.started("s2", "basalt")
+  expect((await b.snapshot(false)).providers.basalt!.running).toBe(1) // … and now it carries the count
+})
+
+test("the record: while the last good list is used, a failed session in the own count does not count", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("agent", runningSession("agent", "basalt", T0))
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], sessions })
+  b.started("agent", "basalt") // the prompt that began the turn was counted …
+  await b.snapshot(false) // … and the list, read good, shows the agent running
+  // the turn fails: the row ends; the own count stays — no idle hook runs after a failure
+  sessions.rows.set("agent", { id: "agent", providerID: "basalt", busy: T0 - 60_000, idle: T0 - 1000, updated: T0 - 1000 })
+  await b.snapshot(false) // good read: the agent has ended — this list is the last good one
+  sessions.failNext = true
+  const st = (await b.snapshot(false)).providers.basalt! // the read fails: the last good list is used, the own count is not mixed in
+  expect(st.running).toBe(0)
+  expect(b.holds("agent")).toBeUndefined()
+})
+
+test("the record: a session that ends, idle hook included, frees its slot when the list turns 60 s old", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("agent", runningSession("agent", "basalt", T0))
+  const { b, clock } = board({ probes: [new FakeProbe("basalt", true)], sessions })
+  b.started("agent", "basalt")
+  b.place("agent", "basalt")
+  await b.snapshot(false) // the last good read: the agent runs
+  // the agent ends and the idle hook releases the own count and the placement …
+  sessions.rows.delete("agent")
+  b.finished("agent")
+  b.unplace("agent")
+  sessions.failNext = true // … and the list stops being read: the last good list still says it runs
+  expect((await b.snapshot(false)).providers.basalt!.running).toBe(1)
+  clock.advance(59_000)
+  expect((await b.snapshot(false)).providers.basalt!.running).toBe(1) // it keeps its slot until the list is 60 s old
+  clock.advance(2_000)
+  expect((await b.snapshot(false)).providers.basalt!.running).toBe(0) // … then the slot is free
+})
+
+test("the record: the list is read only when the snapshot covers a local provider", async () => {
+  const cloudSessions = new FakeSessions()
+  const cloudOnly = board({ sources: [new FakeSource("openai", 180 * SEC)], sessions: cloudSessions }).b
+  await cloudOnly.snapshot(true)
+  expect(cloudSessions.reads).toBe(0) // a tier that names only cloud models never waits for it
+  const localSessions = new FakeSessions()
+  const local = board({ probes: [new FakeProbe("basalt", true)], sessions: localSessions }).b
+  await local.snapshot(false)
+  expect(localSessions.reads).toBe(1) // a local host, with or without slots
+})
+
+test("placements: place returns what it replaced; unplace with it puts it back, with its old time", () => {
+  const { b, clock } = board({ probes: [new FakeProbe("basalt", true)] })
+  expect(b.place("s1", "basalt")).toBeUndefined() // nothing replaced
+  clock.advance(1000)
+  const replaced = b.place("s1", "corridor-inference")
+  expect(replaced).toEqual({ providerID: "basalt", at: T0 })
+  expect(b.holds("s1")).toBe("corridor-inference")
+  b.unplace("s1", replaced)
+  expect(b.holds("s1")).toBe("basalt") // put back with its old time
+  b.unplace("s1") // the idle hook: removes, nothing to put back
+  expect(b.holds("s1")).toBeUndefined()
 })
 
 // ---- history emission: busy intervals, readings, events, baselines, burn (capacity-scaling task 3) ----

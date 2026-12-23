@@ -3,7 +3,7 @@ import type { ModelRef, ProviderState, Snapshot, UsageWindow } from "./types.ts"
 import type { HostStatusSource } from "./hoststatus.ts"
 import type { InflightCounts } from "./eventstream.ts"
 import type { BusyEndReason, HistoryHooks } from "./history.ts"
-import { runningOn, type Placements, type SessionRecord, type SessionSource } from "./sessions.ts"
+import { PLACEMENT_MS, runningOn, type Placement, type Placements, type SessionRecord, type SessionSource } from "./sessions.ts"
 import { sameWindowInstance } from "./burn.ts"
 
 /** A live in-flight event stream for one local provider (see `src/eventstream.ts`). */
@@ -66,9 +66,10 @@ export class LimitBoard {
   private readonly history: HistoryHooks | undefined
   private readonly sessionSource: SessionSource | undefined
   private readonly placements: Placements
-  /** The last stored session record; undefined while the list has never been read or every read failed. */
+  /** The last good session list, and the time its read started. A failed read stores nothing. */
   private sessionRecord: SessionRecord | undefined
-  /** Read numbering: a result — also a failed one — is stored only if no later-started read has been stored. */
+  private sessionReadAt = 0
+  /** Read numbering: a good result is stored only if no later-started read has been stored. */
   private sessionReadSeq = 0
   private storedReadSeq = 0
   /** provider → window name → the last fresh reading: the window-baseline bookkeeping (B4). In memory only. */
@@ -88,7 +89,7 @@ export class LimitBoard {
     hostStatus?: HostStatusSource[]
     /** Live event streams for local providers: their counts set `hostBusy` and the in-flight half of `used` on every recount. */
     streams?: StreamSource[]
-    /** OpenCode's own record of running sessions (src/sessions.ts), read last on every snapshot; absent, the own count and the placements carry. */
+    /** OpenCode's own record of running sessions (src/sessions.ts), read last on every snapshot that covers a local host; absent, the own count and the placements carry. */
     sessions?: SessionSource
     /** sessionID → the router's own fresh placements; default a new map. Share one (globalThis) so two locations see each other's decisions. */
     placements?: Placements
@@ -155,14 +156,19 @@ export class LimitBoard {
     const settled = await Promise.allSettled(pending)
 
     // The session record is read last, after the usage reads and probes, so it is fresh at the
-    // decision. Reads are numbered at their start: a result — also a failed one — is stored only
-    // if no later-started read has been stored, so an older read never brings back an ended session.
-    if (this.sessionSource !== undefined) {
+    // decision — and only when the snapshot covers a local host: a tier of cloud models never
+    // waits for it. Reads are numbered at their start; a good result is stored only if no
+    // later-started read has been stored, so an older read never brings back an ended session.
+    // A failed read stores nothing and advances nothing: the last good list stays, until it is
+    // 60 s old and the own count takes over.
+    if (this.sessionSource !== undefined && kinds.includes(true)) {
       const seq = ++this.sessionReadSeq
+      const startedAt = this.now()
       const record = await this.sessionSource.read()
-      if (seq >= this.storedReadSeq) {
+      if (record !== undefined && seq >= this.storedReadSeq) {
         this.storedReadSeq = seq
         this.sessionRecord = record
+        this.sessionReadAt = startedAt
       }
     }
 
@@ -225,14 +231,22 @@ export class LimitBoard {
   /**
    * The router's own fresh decision for the session: written right after `choose()`, with no await
    * in between, so parallel launches see each other before OpenCode records anything as running.
+   * Returns the placement it replaced, so a failed route can put it back.
    */
-  place(sessionID: string, providerID: string): void {
+  place(sessionID: string, providerID: string): Placement | undefined {
+    const previous = this.placements.get(sessionID)
     this.placements.set(sessionID, { providerID, at: this.now() })
+    return previous
   }
 
-  /** Drops the session's placement: the model switch failed, or the session went idle. */
-  unplace(sessionID: string): void {
-    this.placements.delete(sessionID)
+  /**
+   * Drops the session's placement. With `previous` — what `place` replaced — it is put back with
+   * its old time: a failed route must not erase the link a `tier/*` row has to its host. Without
+   * it (the idle hook) the placement is removed.
+   */
+  unplace(sessionID: string, previous?: Placement): void {
+    if (previous !== undefined) this.placements.set(sessionID, previous)
+    else this.placements.delete(sessionID)
   }
 
   /** The provider the session counts as running on now — its placement, else the record, else its counted turn — or undefined. */
@@ -240,11 +254,28 @@ export class LimitBoard {
     return this.runningBySession().get(sessionID)
   }
 
+  /**
+   * The last good list while it is under 60 s old — counted from the start of its read, the 60 s
+   * of a placement on purpose: a session started after that list was read still has its placement,
+   * so nothing is lost between the two. After that: undefined, and the own count carries.
+   */
+  private usableRecord(): SessionRecord | undefined {
+    if (this.sessionRecord === undefined) return undefined
+    return this.now() - this.sessionReadAt < PLACEMENT_MS ? this.sessionRecord : undefined
+  }
+
+  /** The age of the last good list in ms, or undefined when no list is usable. */
+  recordAgeMs(): number | undefined {
+    if (this.sessionRecord === undefined) return undefined
+    const age = this.now() - this.sessionReadAt
+    return age < PLACEMENT_MS ? age : undefined
+  }
+
   /** sessionID → provider for every session that counts as running now (src/sessions.ts `runningOn`). */
   private runningBySession(): Map<string, string> {
     const own = new Map<string, string>()
     for (const [sessionID, c] of this.own) own.set(sessionID, c.providerID)
-    return runningOn(this.sessionRecord, own, this.placements, this.now(), this.maxRunningMs)
+    return runningOn(this.usableRecord(), own, this.placements, this.now(), this.maxRunningMs)
   }
 
   /**
