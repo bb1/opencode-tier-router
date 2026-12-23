@@ -123,7 +123,7 @@ during its quiet hours, which `isolated.sh` does not copy.
 | 1 | 0b after the change | exact refusal text as tool error; `bash` finishes; turn goes on |
 | 2 | One free slot, two `mid` launches in one step | one runs and reports back, one is refused; turn goes on |
 | 3 | A normal launch, then a follow-up with its `sessionID` | routing line first on both; background results arrive |
-| 4 | Launch permission set to ask, user declines | turn stops, as before the change |
+| 4 | Launch permission set to ask, user declines **without a message** (a reject with a message is a `CorrectedError` — feedback; the turn goes on by design) | turn stops, as before the change |
 | 5 | User stops the turn during a launch | turn stops; no child keeps running |
 
 If 0a or 0b does not behave as expected, stop: the cause above is wrong and the design goes back to the

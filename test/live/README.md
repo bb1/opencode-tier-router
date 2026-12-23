@@ -481,9 +481,11 @@ they do not exercise the refusal path at all. A declined permission reaches Open
 inside the tool error, and a user stop arrives by abort signal; neither has a unit test in this repo —
 upstream tests the decline (`core/test/plugin/promise-tool.test.ts`) — so they could not ride on the
 unit tests either, and 2 and 3 needed the fake server like the rest. All four were run on the fake
-server on 2026-12-23 — see "Slot counts and the subagent wrapper, 2026-12-23" below. Check 4's
-expected "turn stops" did not reproduce; the measured behaviour — identical on v0.12.1 and on this
-branch — is recorded there.
+server on 2026-12-23 — see "Slot counts and the subagent wrapper, 2026-12-23" below. Check 4's first
+attempt sent the decline WITH a message, which 2.6.7 treats as `CorrectedError` feedback (the turn
+goes on by design) and which compared against v0.12.1 — the release that *introduced* the wrapper;
+the rerun (plain decline, no message; v0.12.0 as the no-wrapper comparison) confirmed the expected
+"turn stops", identically on v0.12.0 and on this branch — recorded there.
 
 ## Slot counts and the subagent wrapper, 2026-12-23
 
@@ -547,7 +549,7 @@ text. A subagent launch gets the same text as a tool error (the wrapper).
 |---|---|---|---|---|
 | 2 | One free slot, two `subagent` launches in one step | Orchestrator session (live-orchestrator model) prompted with the scripted `[[orch2]]` model: two `subagent` tool calls in ONE message, both agent `plain` (the corridor-only tier) | Call 1 receipt, first line `[router] plain → corridor-inference/qwen4-35b-a3b (corridor-inference 0/1 running)`, child launched; call 2 tool error, exact text `plain unavailable: all local slots busy: corridor-inference 1/1`; the refused child was removed (exactly one child session in the list — `removeIfFresh`); the orchestrator's turn went on (final answer; zero `Failed to drain Session`); the child's `<background-result kind="subagent" …>` arrived and woke it | PASS |
 | 3 | A normal launch, then a follow-up with its `sessionID` | Scripted `[[orch3]]` model: launch a child (slow first turn), then a follow-up to it — the fake host parses the child's `sessionID` from the launch receipt | Launch receipt first line `[router] plain → corridor-inference/qwen4-35b-a3b (corridor-inference 0/1 running)`; follow-up receipt first line `[router] plain → corridor-inference/qwen4-35b-a3b (sticky)`; one child session, both rounds ran; the `<background-result>` message arrived (a `synthetic` message) and woke the orchestrator, which then answered; zero drain failures | PASS |
-| 4 | Launch permission set to ask, user declines | Agent `askorch` (config: `permissions: [{action: "subagent", resource: "*", effect: "ask"}]`); orchestrator prompted `[[launch]]`; the pending request (`action: subagent, resources: ["plain"]`, from `GET /api/session/{id}/permission`) declined via `POST …/permission/{requestID}/reply {"decision":"reject"}` | **The expected "turn stops" did not reproduce — identically on HEAD and on v0.12.1 (no wrapper):** no child session was created (the launch was blocked at the permission gate); the decline reached the call as the `error` inside the tool error (tool part `state: "error"`, the error carrying the decline message); the model was called again and the turn completed `succeeded`; zero `Failed to drain Session`. So the wrapper did not change the decline behaviour — "as before the change" holds — but the turn goes on with the tool error rather than stopping. Recorded as the expectation not reproducing; reported to the owner | **FAIL (expectation)** — see note |
+| 4 | Launch permission set to ask, user declines | Agent `askorch` (config: `permissions: [{action: "subagent", resource: "*", effect: "ask"}]`); orchestrator prompted `[[launch]]`; the pending request (`action: subagent, resources: ["plain"]`, from `GET /api/session/{id}/permission`) declined via `POST …/permission/{requestID}/reply`. **First attempt** declined WITH a message (`{"decision":"reject","message":…}`) — 2.6.7 turns that into a `CorrectedError` (feedback): the turn goes on by design, so the run proved nothing about the stop path (and it compared against v0.12.1, which *introduced* the wrapper — the version without it is v0.12.0, `4a24da7`). **Rerun** (owner's corrections): {plain decline `{"decision":"reject"}`, no message at all; decline with a message} × {v0.12.0 — loaded `src/index.ts` has **0** `warnedNoSubagentTool`, no wrapper; HEAD — **3**, wrapper present}, plus a plain decline while a `shell sleep 10` runs in the same step (one message, subagent + shell calls) | **Plain decline stops the turn on both versions:** outcome `interrupted`, tool part `state: "error"`, error `The user declined this tool call` (the `DeclinedError` text), zero model calls after the decline, no child session, zero `Failed to drain Session`. **Decline with a message lets it go on on both:** the model is called again, the tool error carries the decline message, outcome `succeeded`, no child session. **Plain decline with `shell sleep 10` in the same step, both versions:** turn stops (`interrupted`); the subagent call errors with the decline text, the sibling shell call is interrupted (`Tool execution interrupted`), no orphaned `sleep`, no child session. HEAD is identical to v0.12.0 in every case — **no regression from the wrapper**. Evidence: `wrapper-4b-{v0120,head}-{a,b,c}.json` | PASS (expectation holds: a decline *without a message* stops the turn; with a message it is feedback) |
 | 5 | User stops the turn during a launch | Orchestrator prompted `[[launch]] [[childtool=25]]`; the driver watched the isolated DB for the child's row (the session-list API lags the DB by ~500 ms — wider than the whole launch) and fired the interrupt 3 ms after the row appeared; to make "during" certain, the window was widened from the inside: the fake host delayed its `/v1/models` answer by 1200 ms (the plain tier's probe) after waiting out the 30 s probe cache, so the receipt could not go out for ≥ 1.2 s | The launch tool call was aborted — tool part `state: "error"`, error `All fibers interrupted without error` (the promise adapter turned the abort into a tool error for that call alone); **no child session remained** (the child was never admitted: its busy was never stamped; the row is gone); the orchestrator's turn stopped (outcome `interrupted`); no receipt went out (no orchestrator model call after the prompt); no orphaned `sleep 25` process; zero drain failures. Boundary, recorded: when the stop lands after the receipt went out (the earlier, narrower-window attempts), the turn stops (outcome `interrupted`) but the already-launched child keeps running in the background — its background-result (`completed` or `cancelled`) still arrives | PASS (in-window stop) |
 
 ### Notes and findings
@@ -569,10 +571,16 @@ text. A subagent launch gets the same text as a tool error (the wrapper).
   later) finds the slot legitimately free. The rerun keeps the first agent running, which is what the
   case asks for.
 - **W4's decline path**: the pending request is `GET /api/session/{id}/permission`; the decline is
-  `POST /api/session/{id}/permission/{requestID}/reply {"decision":"reject","message":…}`
-  (`decision` ∈ `once|always|reject`). Upstream tests the decline
-  (`core/test/plugin/promise-tool.test.ts`). The measured behaviour is identical before and after the
-  wrapper; the 2026-12-22 spec's expected column for check 4 needs the owner's ruling.
+  `POST /api/session/{id}/permission/{requestID}/reply {"decision":"reject", …}` (`decision` ∈
+  `once|always|reject`). Upstream tests the decline (`core/test/plugin/promise-tool.test.ts`). 2.6.7
+  distinguishes two declines (`packages/core/src/permission.ts`): reject **with** a message is a
+  `CorrectedError` — feedback, the turn goes on by design; reject **without** a message is a
+  `DeclinedError`, which `session/runner/step.ts` classifies as a user interaction and answers with
+  `Effect.interrupt` — the turn stops. The first W4 attempt sent a decline with a message (hence the
+  turn went on) and compared against v0.12.1, which already carried the wrapper; the rerun used a
+  plain decline and v0.12.0 (`4a24da7`, no wrapper) as the comparison. The measured behaviour is
+  identical before and after the wrapper in all cases — no regression; the 2026-12-22 spec's expected
+  column for check 4 now says "declines without a message".
 - **Restart (check 6)**: `kill -9` of the verified isolated PID left the row `busy set, idle null,
   suspended set, outcome null`; the managed start resumed it (busy re-stamped, `resume_attempts`
   bumped as in the spikes). A `--standalone` server would not resume — not exercised here.
