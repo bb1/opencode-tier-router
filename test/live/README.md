@@ -476,6 +476,105 @@ The 0b stack on unchanged code is byte-identical to the production crashes (`rou
 `router.ts:254` → `SessionPrompt.prepare` → `Session.prompt` → `Tool.execute` → `SessionRunner.runStep`).
 
 Not run live this session: checks 2–5 (one free slot with two launches; a follow-up's routing line; a
-declined launch permission; a user stop mid-launch). They need an open provider or a fake server, or an
-interactive prompt. The wrapper's mechanism for them is the same as check 1 — a refusal becomes a scoped
-`Tool.Error` whatever else runs in the step — and is covered by the unit tests in `test/index.test.ts`.
+declined launch permission; a user stop mid-launch). The reason first given here was wrong for 4 and 5:
+they do not exercise the refusal path at all. A declined permission reaches OpenCode as the `error`
+inside the tool error, and a user stop arrives by abort signal; neither has a unit test in this repo —
+upstream tests the decline (`core/test/plugin/promise-tool.test.ts`) — so they could not ride on the
+unit tests either, and 2 and 3 needed the fake server like the rest. All four were run on the fake
+server on 2026-12-23 — see "Slot counts and the subagent wrapper, 2026-12-23" below. Check 4's
+expected "turn stops" did not reproduce; the measured behaviour — identical on v0.12.1 and on this
+branch — is recorded there.
+
+## Slot counts and the subagent wrapper, 2026-12-23
+
+Code at `6f24600` on branch `fix/slot-count` (the task brief named `eea2715`; the branch already
+carried one review-fix commit when the session started — `bun test`: 793 pass, `bun run typecheck`
+clean). OpenCode
+**2.6.7**, isolated **managed** server (`opencode serve --service --hostname 127.0.0.1 --port 49510`)
+on its own XDG dirs under `/tmp/opencode/slot-live` — managed, because check 6 needs a restart and
+only a managed server resumes. Checks were driven over the isolated server's HTTP API (Basic auth
+from the isolated `service.json`); sessions were created with explicit locations (`projA`, `projB`).
+In 2.6.7 the shell tool is `shell` (the spikes' correction), so an "agent in `bash sleep N`" is an
+agent running `sleep N` through it. One JSON evidence file per check under
+`/tmp/opencode/slot-live/evidence/`.
+
+**Fake host.** `scripts/fake-host.ts` (new in this commit): OpenAI-compatible streaming chat, `/slots`
+(kind slots), `/api/events` (kind events) in the wire format of `src/eventstream.ts`, plus control
+endpoints the checks use (a delayed probe answer, injected in-flight entries, and the scripted
+orchestrator models `orch2`/`orch3`/`launch`). `scripts/isolated.sh --fake-host <url>` points both
+local providers — and `live-orchestrator`, so no orchestrator turn reaches a real host — at
+`<url>/v1`, and gives the plugin `hostStatus` basalt `<url>/slots` (kind slots) and
+corridor-inference `<url>/api/events` (kind events), like the live config, with
+`--slots basalt=3,corridor-inference=1`. Cloud off. The generated config was verified before the
+first start: every provider `baseURL` and both `hostStatus` URLs on `127.0.0.1:49521`, `cloud: false`.
+No GPU host and no cloud model was contacted at any point; request headers are never logged.
+
+**Isolation and live-service safety.** The isolated server wrote its own `service.json` (own
+id/pid/port/password) and its own fresh DB under the isolated XDG dirs; the live DB was never copied
+or opened. Before every signal: `/proc/<pid>/environ` confirmed the isolated XDG dirs and
+`opencode serve` in the cmdline (the stop script refuses otherwise). The live service was untouched
+throughout: PID 410137 started Wed Dec 23 09:56:40 2026 before and after; both `service.json`
+sha256 identical (`611359fd…`, `bdf47676…`) and their mtimes unchanged; port 49374 still the live
+service; the live `~/.local/state/opencode` and `~/.config/opencode` listings identical before and
+after. The plugin was loaded from a copy of HEAD under `/tmp/opencode/slot-live/plugin`
+(`node_modules` symlinked to the repo); the repo's working tree and the live worktree were never
+modified by a check — the reload checks touched only the copy.
+
+**Refusal text on a direct prompt.** A refusal leaves the `prompt` hook as a defect (the 2026-12-22
+spec): a direct API prompt answers HTTP 500 `UnknownError` with a `ref`, and the exact
+`RouterRefusal` text is in the isolated server's log under that ref — the evidence below quotes that
+text. A subagent launch gets the same text as a tool error (the wrapper).
+
+### Slot checks (spec `2026-12-23-slot-count-design.md`, live table; 9–11 from the task brief)
+
+| # | Case | How | Observed | Result |
+|---|---|---|---|---|
+| 1 | Corridor 1 slot, agent in `shell sleep 60`, second launch | Session A (`tier/plain`, projA) prompted `[[tool]] [[sleep=60]]`; wait for running; `/router`; create+prompt B | A running (busy +22 ms, row switched to `corridor-inference/qwen4-35b-a3b`); status `corridor-inference  ok  running 1/1 (host 0)` and `plain: unavailable (all local slots busy: corridor-inference 1/1)`; B: HTTP 500, log `cause="RouterRefusal: plain unavailable: all local slots busy: corridor-inference 1/1"`; A still running after the refusal | PASS |
+| 2 | Two launches in one step | see wrapper check 2 below | one runs and reports back, one refused with the exact text; turn goes on | PASS |
+| 3 | Follow-up to the running agent | A prompted `[[tool]] [[sleep=20]]` (corridor 1/1 with A); client re-sends the tier model (`switchModel` to `tier/plain`); follow-up prompt while A still runs | follow-up answered HTTP 200 while A ran — corridor counted A itself at 1/1 and `held` let it through; A's model back on corridor 11 ms after the follow-up while A was still running (the route ran mid-turn); both turns completed (final outcome `succeeded`) | PASS |
+| 4 | Stop the agent; separately, let its model fail | 4a: A running `shell sleep 60`, interrupt. 4b: C prompted `[[error]]` (fake host answers HTTP 400) | 4a: idle 10 ms after the interrupt, outcome `interrupted`; next launch admitted 16 ms later. 4b: outcome `failed` (the log holds `Failed to drain Session … cause="AI.Error: fake host non-retryable model error"` — how a model error mid-turn surfaces); next launch admitted 19 ms later | PASS |
+| 5 | Reload the plugin while the agent runs, then launch | A running `shell sleep 90`; touched the plugin copy's `src/index.ts` (repo untouched); waited for `loading plugin` lines; launched B | two `loading plugin` lines 169–194 ms after the touch (one per location instance); B refused `plain unavailable: all local slots busy: corridor-inference 1/1`; A unaffected — same execution (identical busy stamp), still running | PASS |
+| 6 | Restart the server while the agent runs, then launch | A running `shell sleep 120 [[resumeslow]]`; server PID verified via `/proc/<pid>/environ` (7 XDG vars under the isolated dir), `kill -9`; restart; launch as soon as the server answered | **First attempt:** the resumed turn completed in ~1.1 s before the launch arrived (~2.1 s after the restart, 0.3 s after the resumed turn ended) — admitted because the slot was legitimately free; a timing gap in the check, recorded. **Rerun** (resumed model call slowed, launch sent immediately): row at kill `busy set, idle null, suspended set, outcome null` (the shutdown does not set idle); the managed start resumed the session (busy re-stamped); the launch 510 ms after the server answered was refused `plain unavailable: all local slots busy: corridor-inference 1/1`; the resumed turn completed `succeeded` | PASS (rerun) |
+| 7 | Two project directories, one launch each at once | Sessions A (projA) and B (projB), both `tier/plain`; prompts fired together; A runs `shell sleep 30` | **First attempt:** both accepted — the two hooks arrived 549 ms apart and A's fast `[[text]]` turn had already ended (idle ≥ its placement), so corridor was legitimately free; recorded. **Rerun** with A still running: A accepted and running; B refused `plain unavailable: all local slots busy: corridor-inference 1/1` — the projB location's plugin instance counted the projA session | PASS (rerun) |
+| 8 | A foreign request in flight on corridor, then a launch | curl (UA `curl/8.5.0-foreign-client`) holding a slow completion on the fake corridor; `/router`; launch | status during the foreign request `corridor-inference  ok  running 0/1 (host 1)` (the host total includes it; `ours` does not — other clients never use up the cap); the launch admitted (HTTP 200); after the foreign request finished: `running 0/1 (host 0)` | PASS |
+| 9 | Agent running > 60 s in projA (placement expired); launch from projB | A (projA) prompted `[[tool]] [[sleep=100]]`, routed at t0; at t0+66 s launch from B (projB) | at t0+66.0 s (placement life 60 s expired) A still running (busy > idle, row model `corridor-inference`); the projB launch at t0+67.0 s refused `plain unavailable: all local slots busy: corridor-inference 1/1`; A still running at the refusal. With the placement over 60 s old, only the record can count A | PASS |
+| 10 | Follow-up sent just as the agent's turn ends; launch refused while its new turn runs | A prompted `[[slow]] [[chunks=50]] [[delay=120]]` (~6 s); follow-up sent as the turn ends; launch while the follow-up's turn runs | attempt 1: follow-up delivered 569 ms after turn 1 ended; its turn ran; a launch during the second follow-up's turn was refused `plain unavailable: all local slots busy: corridor-inference 1/1`; agent finished `succeeded`. Attempt 2 (refined timing): follow-up delivered ~20 ms after turn 1's end; its turn ran; the launch refused 42 ms into the follow-up-driven turn; agent finished `succeeded`. The exact race — the route at work while the previous turn's idle hook runs — is covered deterministically by unit test 17; the live follow-ups landed just after the end, and the refusal while the follow-up's turn ran is what this row records | PASS |
+| 11 | Upgrade path: start on v0.12.1 with an agent on corridor; switch the copy to HEAD (hot reload); launch refused; agent undisturbed | Server on the v0.12.1 copy (no `src/sessions.ts`); A launched under v0.12.1, running `shell sleep 45`; the copy's files overwritten with HEAD's (`git archive HEAD \| tar -x` — overwrite-only: no file was deleted between the two); launch after the reload | A launched under v0.12.1: `[tier-router] session ses_d5c86ded9ffe…: [router] plain → corridor-inference/qwen4-35b-a3b (corridor-inference 0/1 running)`. Swap at 15:15:55.856Z; `loading plugin` line 315 ms later; the next launch refused `plain unavailable: all local slots busy: corridor-inference 1/1` — the log's stack shows HEAD's `router.ts:258` from the swapped directory. A unaffected: same execution (identical busy stamp) across the reload; its post-tool model call reached the fake host after the reload; the turn completed `succeeded`. **Conclusion: a release does not need a quiet moment for running agents** — the reload does not disturb them, and the new gate counts a pre-existing agent from the first launch after the reload, because the record is the source and nothing has to be rebuilt | PASS |
+
+### Wrapper checks (2026-12-22 spec, checks 2–5)
+
+| # | Case | How | Observed | Result |
+|---|---|---|---|---|
+| 2 | One free slot, two `subagent` launches in one step | Orchestrator session (live-orchestrator model) prompted with the scripted `[[orch2]]` model: two `subagent` tool calls in ONE message, both agent `plain` (the corridor-only tier) | Call 1 receipt, first line `[router] plain → corridor-inference/qwen4-35b-a3b (corridor-inference 0/1 running)`, child launched; call 2 tool error, exact text `plain unavailable: all local slots busy: corridor-inference 1/1`; the refused child was removed (exactly one child session in the list — `removeIfFresh`); the orchestrator's turn went on (final answer; zero `Failed to drain Session`); the child's `<background-result kind="subagent" …>` arrived and woke it | PASS |
+| 3 | A normal launch, then a follow-up with its `sessionID` | Scripted `[[orch3]]` model: launch a child (slow first turn), then a follow-up to it — the fake host parses the child's `sessionID` from the launch receipt | Launch receipt first line `[router] plain → corridor-inference/qwen4-35b-a3b (corridor-inference 0/1 running)`; follow-up receipt first line `[router] plain → corridor-inference/qwen4-35b-a3b (sticky)`; one child session, both rounds ran; the `<background-result>` message arrived (a `synthetic` message) and woke the orchestrator, which then answered; zero drain failures | PASS |
+| 4 | Launch permission set to ask, user declines | Agent `askorch` (config: `permissions: [{action: "subagent", resource: "*", effect: "ask"}]`); orchestrator prompted `[[launch]]`; the pending request (`action: subagent, resources: ["plain"]`, from `GET /api/session/{id}/permission`) declined via `POST …/permission/{requestID}/reply {"decision":"reject"}` | **The expected "turn stops" did not reproduce — identically on HEAD and on v0.12.1 (no wrapper):** no child session was created (the launch was blocked at the permission gate); the decline reached the call as the `error` inside the tool error (tool part `state: "error"`, the error carrying the decline message); the model was called again and the turn completed `succeeded`; zero `Failed to drain Session`. So the wrapper did not change the decline behaviour — "as before the change" holds — but the turn goes on with the tool error rather than stopping. Recorded as the expectation not reproducing; reported to the owner | **FAIL (expectation)** — see note |
+| 5 | User stops the turn during a launch | Orchestrator prompted `[[launch]] [[childtool=25]]`; the driver watched the isolated DB for the child's row (the session-list API lags the DB by ~500 ms — wider than the whole launch) and fired the interrupt 3 ms after the row appeared; to make "during" certain, the window was widened from the inside: the fake host delayed its `/v1/models` answer by 1200 ms (the plain tier's probe) after waiting out the 30 s probe cache, so the receipt could not go out for ≥ 1.2 s | The launch tool call was aborted — tool part `state: "error"`, error `All fibers interrupted without error` (the promise adapter turned the abort into a tool error for that call alone); **no child session remained** (the child was never admitted: its busy was never stamped; the row is gone); the orchestrator's turn stopped (outcome `interrupted`); no receipt went out (no orchestrator model call after the prompt); no orphaned `sleep 25` process; zero drain failures. Boundary, recorded: when the stop lands after the receipt went out (the earlier, narrower-window attempts), the turn stops (outcome `interrupted`) but the already-launched child keeps running in the background — its background-result (`completed` or `cancelled`) still arrives | PASS (in-window stop) |
+
+### Notes and findings
+
+- **The session-list API lags the DB by ~500 ms**: a child row visible in `session_v2` was missing
+  from `GET /api/session?parentID=` for about half a second. The W5 driver watches the DB; any future
+  driver that must act inside a launch window should too.
+- **The probe result is cached for 30 s** (`PROBE_TTL_MS`): a delayed fake-host probe only widens the
+  admission window for the first snapshot after the TTL — hence W5's 31 s wait before the launch.
+- **The fake host accumulates `[[directives]]` from the whole message history** (the spikes' design): a
+  follow-up whose history contains `[[slow]]` re-runs the slow behaviour — check 10's follow-up turns
+  were slow streams for this reason; `[[resumeslow]]` makes the resumed execution's model call slow
+  (check 6), and `/control/delay` slows a probe answer (W5). All scaffolding, nothing that changes
+  router behaviour.
+- **Check 6's first attempt** is recorded as run: the resumed turn completed in ~1.1 s (tool result
+  present → model re-asked → closed), so a launch arriving seconds later finds the slot free. The
+  rerun widened the window from the inside and passed.
+- **Check 7's first attempt** is recorded as run: with a fast first turn, the second hook (549 ms
+  later) finds the slot legitimately free. The rerun keeps the first agent running, which is what the
+  case asks for.
+- **W4's decline path**: the pending request is `GET /api/session/{id}/permission`; the decline is
+  `POST /api/session/{id}/permission/{requestID}/reply {"decision":"reject","message":…}`
+  (`decision` ∈ `once|always|reject`). Upstream tests the decline
+  (`core/test/plugin/promise-tool.test.ts`). The measured behaviour is identical before and after the
+  wrapper; the 2026-12-22 spec's expected column for check 4 needs the owner's ruling.
+- **Restart (check 6)**: `kill -9` of the verified isolated PID left the row `busy set, idle null,
+  suspended set, outcome null`; the managed start resumed it (busy re-stamped, `resume_attempts`
+  bumped as in the spikes). A `--standalone` server would not resume — not exercised here.
+- No `level=ERROR` line appeared in any run beyond the refusals above and the one model-error drain
+  (check 4b); the server log was checked after every check.

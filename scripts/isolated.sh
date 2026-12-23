@@ -2,7 +2,7 @@
 # Prepares an isolated OpenCode instance for the live checks in test/live/README.md.
 #
 #   scripts/isolated.sh <dir> [--cloud-on] [--closed-local] [--cloud-entries] [--plugin <path>]
-#                       [--slots <provider>=<n>[,<provider>=<n>...]]
+#                       [--slots <provider>=<n>[,<provider>=<n>...]] [--fake-host <url>]
 #
 # Creates <dir>/xdg/{config/opencode,data,state,cache} and writes
 # <dir>/xdg/config/opencode/opencode.json (mode 600) holding:
@@ -29,9 +29,17 @@
 #                   the plugin would read Claude usage: never combine the two.
 #   --slots <spec>  plugin option `slots`, e.g. --slots basalt=2,corridor-inference=1
 #                   (default: none). Passed through as is; the plugin validates it.
+#   --fake-host <url>
+#                   point all model traffic and both hostStatus endpoints at one fake
+#                   local server (scripts/fake-host.ts): basalt, corridor-inference
+#                   AND live-orchestrator get baseURL <url>/v1, and the plugin gets
+#                   hostStatus basalt <url>/slots (kind "slots") and
+#                   corridor-inference <url>/api/events (kind "events"). Like the live
+#                   config, so no GPU host and no cloud model is ever contacted.
+#                   Overrides --closed-local for the three providers it names.
 set -euo pipefail
 
-usage() { echo "usage: $0 <dir> [--cloud-on] [--closed-local] [--cloud-entries] [--plugin <path>] [--slots <provider>=<n>,...]" >&2; exit 2; }
+usage() { echo "usage: $0 <dir> [--cloud-on] [--closed-local] [--cloud-entries] [--plugin <path>] [--slots <provider>=<n>,...] [--fake-host <url>]" >&2; exit 2; }
 [ $# -ge 1 ] || usage
 dir=$1; shift
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -40,6 +48,7 @@ cloud=false
 closed=false
 cloudEntries=false
 slots=""
+fake=""
 while [ $# -gt 0 ]; do
   case $1 in
     --cloud-on) cloud=true ;;
@@ -48,6 +57,7 @@ while [ $# -gt 0 ]; do
     --cloud-entries) cloudEntries=true ;;
     --plugin) [ $# -ge 2 ] || usage; plugin=$2; shift ;;
     --slots) [ $# -ge 2 ] || usage; slots=$2; shift ;;
+    --fake-host) [ $# -ge 2 ] || usage; fake=$2; shift ;;
     *) usage ;;
   esac
   shift
@@ -75,20 +85,25 @@ mkdir -p "$dir/xdg/config/opencode" "$dir/xdg/data" "$dir/xdg/state" "$dir/xdg/c
 SOURCE_CONFIG=${TIER_ROUTER_SOURCE_CONFIG:-$HOME/.config/opencode/opencode.jsonc} \
 OUT=$dir/xdg/config/opencode/opencode.json \
 PLUGIN=$plugin CLOUD=$cloud CLOSED=$closed CLOUD_ENTRIES=$cloudEntries CODEX_HOME_DIR=$dir/codex \
-HISTORY_DB=$dir/state/history/consumption.sqlite SLOTS=$slots \
+HISTORY_DB=$dir/state/history/consumption.sqlite SLOTS=$slots FAKE=$fake \
 bun -e '
 const { renameSync, chmodSync, writeFileSync } = require("node:fs")
 const env = process.env
 const src = Bun.JSONC.parse(await Bun.file(env.SOURCE_CONFIG).text())
+const fake = env.FAKE === "" ? undefined : env.FAKE.replace(/\/+$/, "")
+const fakeBase = fake === undefined ? undefined : `${fake}/v1`
 const providers = {}
 for (const id of ["basalt", "corridor-inference"]) {
   const block = src.providers?.[id]
   if (!block) { console.error(`provider "${id}" not found in the source config`); process.exit(1) }
   providers[id] = structuredClone(block)
-  if (env.CLOSED === "true") providers[id].settings = { ...providers[id].settings, baseURL: "http://127.0.0.1:9/v1" }
+  if (fakeBase !== undefined) providers[id].settings = { ...providers[id].settings, baseURL: fakeBase }
+  else if (env.CLOSED === "true") providers[id].settings = { ...providers[id].settings, baseURL: "http://127.0.0.1:9/v1" }
 }
 // The orchestrator runs on its own copy of basalt, never closed and not in any tier.
+// --fake-host points it at the fake server too, so no orchestrator turn reaches a real host.
 providers["live-orchestrator"] = { ...structuredClone(src.providers.basalt), name: "live orchestrator" }
+if (fakeBase !== undefined) providers["live-orchestrator"].settings = { ...providers["live-orchestrator"].settings, baseURL: fakeBase }
 // "basalt=2,corridor-inference=1" → { basalt: 2, "corridor-inference": 1 }; a value that is not a number stays a string.
 const slots = {}
 for (const pair of (env.SLOTS ?? "").split(",").filter((x) => x !== "")) {
@@ -111,6 +126,12 @@ const config = {
       codexHome: env.CODEX_HOME_DIR,
       historyPath: env.HISTORY_DB,
       ...(Object.keys(slots).length > 0 ? { slots } : {}),
+      // Like the live config: basalt reports its busy count as slots, corridor streams
+      // in-flight requests; both point at the fake server when --fake-host is given.
+      ...(fake !== undefined ? { hostStatus: {
+        basalt: { url: `${fake}/slots`, kind: "slots" },
+        "corridor-inference": { url: `${fake}/api/events`, kind: "events" },
+      } } : {}),
       tiers: {
         mid: { models: ["basalt/qwen4-35b-a3b#low", "corridor-inference/qwen4-35b-a3b"] },
         plain: { models: ["corridor-inference/qwen4-35b-a3b"] }, // no variant: OpenCode reports "default"
