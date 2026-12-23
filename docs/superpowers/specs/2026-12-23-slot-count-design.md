@@ -257,9 +257,9 @@ After the release, compare `router_status` with the agents that really run on co
 
 ## Decided by the owner
 
-**Corridor stays at 1 slot** (2026-12-23). The question was 1 or 2: The config says 1; on 2026-12-17 the owner said "keep the max to 2 sessions".
-Until now the setting hardly mattered. Once the cap holds, 1 means corridor sits idle while its only agent
-runs a tool. This spec leaves it at 1. It is one line in the config and needs no code.
+**Corridor stays at 1 slot** (2026-12-23). The config says 1, but on
+2026-12-17 the owner had said "keep the max to 2 sessions", so it was asked again. Until now the setting hardly mattered. Once the cap holds, 1 means corridor sits idle while its only agent
+runs a tool. Changing it is one line in the config and needs no code.
 
 ## Not verified
 
