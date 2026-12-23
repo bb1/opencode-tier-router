@@ -284,9 +284,17 @@ export default Plugin.define({
     const statusText = async (): Promise<string> => {
       await checkRegistry()
       const snap = await board.snapshot(router.cloud())
-      // The record's absence is fail-open, but it is not silent: the status names the fallback.
+      // The record's absence is fail-open, but it is not silent: the status names the fallback —
+      // the last good list while it is under 60 s old, the router's own count after that.
       const warnings = [...errors, ...registryErrors]
-      if (sessions.failing()) warnings.push("session list not readable; slots use the router's own count")
+      if (sessions.failing()) {
+        const age = board.recordAgeMs()
+        warnings.push(
+          age === undefined
+            ? "session list not readable; slots use the router's own count"
+            : `session list not readable; slots use the list read ${Math.floor(age / 1000)} s ago`,
+        )
+      }
       return withPacing(formatStatus(snap, options, warnings, router.managedCount()), snap, options)
     }
 

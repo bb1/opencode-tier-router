@@ -30,7 +30,7 @@ function fakeContext(opts: {
   const hooks: Record<string, Hook> = {}
   const added: { provider?: any; tool?: any; command?: any } = {}
   const storage = new Map<string, unknown>()
-  const calls = { switchModel: [] as unknown[], synthetic: [] as any[], prompt: [] as any[], sessionGet: 0, providerGet: [] as string[], removed: [] as string[], context: [] as string[], modelList: 0, entries: [] as any[] }
+  const calls = { switchModel: [] as unknown[], synthetic: [] as any[], prompt: [] as any[], sessionGet: 0, providerGet: [] as string[], removed: [] as string[], context: [] as string[], modelList: 0, entries: [] as any[], sessionList: 0 }
   const contexts: Record<string, { id: string; type: string }[]> = {} // sessionID → stored messages
   const skills = new Map<string, any>() // the host's skill registry
   const skillEditor = {
@@ -88,7 +88,10 @@ function fakeContext(opts: {
         return s
       },
       // OpenCode's own list of sessions, newest first; empty by default, tests set their own
-      list: async (_input: { limit: number; order: "desc"; cursor?: string }): Promise<{ data: readonly unknown[]; cursor: { next?: string | null } }> => ({ data: [], cursor: { next: null } }),
+      list: async (_input: { limit: number; order: "desc"; cursor?: string }): Promise<{ data: readonly unknown[]; cursor: { next?: string | null } }> => {
+        calls.sessionList++
+        return { data: [], cursor: { next: null } }
+      },
       switchModel: async (input: { sessionID: string; model: Session["model"] }) => {
         calls.switchModel.push(input)
         opts.sessions[input.sessionID]!.model = input.model
@@ -892,6 +895,79 @@ test("slot caps: a rejecting list still routes, and the status names the fallbac
   const { content } = await f.added.tool.execute({}, {})
   expect(content).toContain("session list not readable; slots use the router's own count")
   expect(content).toContain("managed sessions: 1") // the launch routed on the fallback
+})
+
+test("slot caps: the list is read for a tier that names a local host, not for a cloud-only one", async () => {
+  const cloudOnly = await load({}, {
+    options: { ...SLOT_OPTIONS, cloud: true, tiers: { senior: { models: ["openai/sol"] } } },
+    models: ["openai/sol"],
+    loggedIn: true,
+  })
+  await cloudOnly.added.tool.execute({}, {})
+  expect(cloudOnly.calls.sessionList).toBe(0) // a tier that names only cloud models never waits for it
+
+  const withFallback = await load({}, {
+    options: { ...SLOT_OPTIONS, cloud: true, tiers: { senior: { models: ["openai/sol"], fallback: "basalt/q" } } },
+    models: ["openai/sol", "basalt/q"],
+    loggedIn: true,
+  })
+  await withFallback.added.tool.execute({}, {})
+  expect(withFallback.calls.sessionList).toBeGreaterThan(0) // the local fallback is a local host
+
+  const noSlots = await load({}, {
+    options: { cloud: false, codexHome: "/nonexistent/tier-router-test/codex", tiers: { mid: { models: ["basalt/q"] } } },
+    models: ["basalt/q"],
+  })
+  await noSlots.added.tool.execute({}, {})
+  expect(noSlots.calls.sessionList).toBeGreaterThan(0) // a local host, without slots
+})
+
+test("slot caps: the status during an outage names the last good list while it is used", async () => {
+  // The age while the list is used, here; the router's own count once it is 60 s old is the
+  // board's takeover (test/board.test.ts), and the no-list warning is the rejecting-list test above.
+  const f = await load({}, { options: SLOT_OPTIONS, models: ["basalt/q"] })
+  let fail = false
+  f.ctx.session.list = async () => {
+    if (fail) throw new Error("session table down")
+    return { data: [runningOnBasalt("agent")], cursor: { next: null } }
+  }
+  const { content: withList } = await f.added.tool.execute({}, {})
+  expect(withList).toMatch(/^basalt\s+ok\s+running 1\/1$/m)
+  fail = true
+  const { content: outage } = await f.added.tool.execute({}, {})
+  expect(outage).toMatch(/session list not readable; slots use the list read \d+ s ago/)
+  expect(outage).toMatch(/^basalt\s+ok\s+running 1\/1$/m) // the last good list still carries the count
+})
+
+test("slot caps: two setups launching at once share the placements — one is refused", async () => {
+  // Two project directories, one launch each at once (the live check 7 shape): the placements are
+  // shared process-wide, so the second launch sees the first even before OpenCode records it.
+  const f1 = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { options: SLOT_OPTIONS, models: ["basalt/q"] })
+  const f2 = await load({ s2: { id: "s2", model: { providerID: "tier", id: "mid" } } }, { options: SLOT_OPTIONS, models: ["basalt/q"] })
+  const results = await Promise.allSettled([
+    f1.hooks["session.prompt"]!({ sessionID: "s1" }),
+    f2.hooks["session.prompt"]!({ sessionID: "s2" }),
+  ])
+  expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1)
+  const refused = results.filter((r) => r.status === "rejected")
+  expect(refused).toHaveLength(1)
+  const err = refused[0]!.status === "rejected" ? refused[0]!.reason : undefined
+  expect(err).toBeInstanceOf(Error)
+  expect((err as Error).message).toBe("mid unavailable: all local slots busy: basalt 1/1")
+})
+
+test("slot caps: a stale running row does not block a launch, and its page is the last one", async () => {
+  const f = await load({ s1: { id: "s1", model: { providerID: "tier", id: "mid" } } }, { options: SLOT_OPTIONS, models: ["basalt/q"] })
+  const stale = Date.now() - 3 * 3_600_000 // three hours ago: older than maxRunningMinutes (120)
+  let listCalls = 0
+  f.ctx.session.list = async () => {
+    listCalls++
+    return listCalls === 1
+      ? { data: [{ id: "old", model: { providerID: "basalt", id: "q" }, time: { created: stale - 60_000, updated: stale, busy: stale - 5000 } }], cursor: { next: "c2" } }
+      : { data: [], cursor: { next: null } }
+  }
+  await f.hooks["session.prompt"]!({ sessionID: "s1" }) // admitted: the row is stale, not running
+  expect(listCalls).toBe(1) // the walk stopped at the stale row: no second page
 })
 
 // ---- consumption history wiring (capacity-scaling task 6) ----

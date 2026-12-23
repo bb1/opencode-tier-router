@@ -40,8 +40,21 @@ class FakeSessions implements SessionSource {
 /** A session running right now: busy set, never ended, touched recently. */
 const runningRow = (id: string): SessionRow => ({ id, providerID: "corridor-inference", busy: NOW - 5000, updated: NOW - 1000 })
 
-function harness(opts: { sessions?: FakeSessions; placements?: Placements; stream?: { ours: number; total: number } | undefined; history?: HistoryHooks; options?: Options } = {}) {
+function harness(opts: {
+  sessions?: FakeSessions
+  placements?: Placements
+  stream?: { ours: number; total: number } | undefined
+  history?: HistoryHooks
+  options?: Options
+  /** A movable clock: the board's `now` follows `at.t`, so tests can move time between steps. */
+  at?: { t: number }
+  /** `switchModel` stays pending until `release()` is called. */
+  holdSwitch?: boolean
+  /** The route fails at the record write (`"set"`) or at the model switch (`"switch"`). */
+  failAt?: "set" | "switch"
+} = {}) {
   const sessions = opts.sessions ?? new FakeSessions()
+  const clock = opts.at ?? { t: NOW }
   const board = new LimitBoard({
     sources: [],
     probes: [
@@ -49,7 +62,7 @@ function harness(opts: { sessions?: FakeSessions; placements?: Placements; strea
       { providerID: "basalt", alive: async () => true },
     ],
     hasLogin: async () => false,
-    now: () => NOW,
+    now: () => clock.t,
     sessions,
     ...(opts.placements === undefined ? {} : { placements: opts.placements }),
     ...(opts.stream === undefined ? {} : { streams: [{ providerID: "corridor-inference", counts: () => opts.stream }] }),
@@ -58,19 +71,29 @@ function harness(opts: { sessions?: FakeSessions; placements?: Placements; strea
   const models = new Map<string, ModelRef>() // sessionID → the model it is on; others report the tier model
   const kv = new Map<string, unknown>()
   const calls = { switchModel: [] as ModelRef[] }
+  let releaseSwitch: (() => void) | undefined
+  let switchReleased = false // the gate holds the first switch only; later switches go through
   const deps: RouterDeps = {
     async getSession(id) { return { id, model: models.get(id) ?? model("tier/mid") } },
-    async switchModel(id, m2) { models.set(id, m2); calls.switchModel.push(m2) },
+    async switchModel(id, m2) {
+      if (opts.holdSwitch && !switchReleased) await new Promise<void>((r) => { releaseSwitch = r })
+      if (opts.failAt === "switch") throw new Error("switch failed")
+      models.set(id, m2); calls.switchModel.push(m2)
+    },
     async removeSession() {},
     async hasHistory() { return true },
     registry: { async refresh() {}, missing: () => false },
-    store: { async get(k) { return kv.get(k) }, async set(k, v) { kv.set(k, v) }, async remove(k) { kv.delete(k) } },
+    store: {
+      async get(k) { return kv.get(k) },
+      async set(k, v) { if (opts.failAt === "set") throw new Error("store full"); kv.set(k, v) },
+      async remove(k) { kv.delete(k) },
+    },
     board,
-    now: () => NOW,
+    now: () => clock.t,
     log: () => {},
   }
   const router = createRouter(() => opts.options ?? OPTIONS, deps)
-  return { router, board, sessions, calls, models, kv }
+  return { router, board, sessions, calls, models, kv, clock, release: () => { switchReleased = true; releaseSwitch?.() } }
 }
 
 const BUSY = "mid unavailable: all local slots busy: corridor-inference 1/1"
@@ -215,4 +238,68 @@ test("two launches at once whose session lists were read before the other sessio
   const refused = results.find((r) => r.status === "rejected") as PromiseRejectedResult
   expect(refused.reason).toBeInstanceOf(RouterRefusal)
   expect(refused.reason.message).toBe("mid unavailable: all local slots busy: corridor-inference 1/1")
+})
+
+// 16. A running session with a `tier/*` row and a placement over 60 s old: its follow-up fails at
+// the record write, or at the model switch. The next launch is still refused.
+test("slots: a failed follow-up puts the old placement back; the next launch is still refused", async () => {
+  for (const failAt of ["set", "switch"] as const) {
+    const placements: Placements = new Map([["agent", { providerID: "corridor-inference", at: NOW - 61_000 }]])
+    const { router, board, sessions } = harness({ placements, failAt })
+    // the client re-sent the tier model: the row says `tier`, and the old placement is the only link to its host
+    sessions.rows.push({ id: "agent", providerID: "tier", busy: NOW - 5000, updated: NOW - 1000 })
+    await expect(router.onPrompt("agent")).rejects.toThrow() // the follow-up routed, then the route failed
+    expect(board.holds("agent")).toBe("corridor-inference") // the old placement is back, with its old time
+    expect(await refusal(router.onPrompt("b"))).toBe(BUSY) // the session still counts: the next launch is refused
+  }
+})
+
+// 17. The turn before ends (`idle` set, idle hook run) while the follow-up's model switch is
+// pending. After the route the next launch is refused. The same with a user stop during a
+// mid-turn fallback: the next launch is admitted.
+test("slots: a turn that ends while the follow-up is routed keeps its slot; a user stop mid-fallback frees it", async () => {
+  const drain = () => new Promise((r) => setImmediate(r))
+  // Part 1 — a successful prompt route writes the placement again, even when the idle hook took it.
+  const at = { t: NOW }
+  const placements: Placements = new Map()
+  const { router, sessions, models, kv, clock, release } = harness({ at, placements, holdSwitch: true })
+  sessions.rows.push(runningRow("agent"))
+  models.set("agent", model("tier/mid")) // the client re-sent the tier model: the follow-up switches the model
+  kv.set("session/agent", { tier: "mid", current: model("corridor-inference/q"), via: "models" })
+  const route = router.onPrompt("agent") // the follow-up: first placement, then the pending switch
+  await drain()
+  expect(placements.get("agent")).toEqual({ providerID: "corridor-inference", at: NOW })
+  // the turn before ends while the switch is pending, and its idle hook runs: the first placement goes
+  clock.t += 1000
+  sessions.rows[0] = { id: "agent", providerID: "corridor-inference", busy: NOW - 60_000, idle: clock.t, updated: clock.t }
+  router.onIdle("agent")
+  expect(placements.has("agent")).toBe(false)
+  // the switch resolves; the route completes and writes the placement again — strictly after the idle hook
+  clock.t += 1000
+  release()
+  expect((await route)?.kind).toBe("routed")
+  expect(placements.get("agent")).toEqual({ providerID: "corridor-inference", at: NOW + 2000 })
+  expect(await refusal(router.onPrompt("b"))).toBe(BUSY) // the session still holds its slot
+
+  // Part 2 — a mid-turn fallback does not write the placement again: a user stop during it frees the slot.
+  const at2 = { t: NOW }
+  const placements2: Placements = new Map()
+  const h2 = harness({ at: at2, placements: placements2, holdSwitch: true, options: FALLBACK_OPTIONS })
+  h2.sessions.rows.push(runningRow("agent"))
+  h2.models.set("agent", model("corridor-inference/q"))
+  h2.kv.set("session/agent", { tier: "mid", current: model("corridor-inference/q"), via: "models" })
+  const capped = h2.router.onCapped("agent", model("corridor-inference/q")) // the fallback's switch is pending
+  await drain()
+  // the user stops the session: the row ends, the idle hook releases what the fallback placed
+  at2.t += 1000
+  h2.sessions.rows[0] = { id: "agent", providerID: "corridor-inference", busy: NOW - 60_000, idle: at2.t, updated: at2.t }
+  h2.router.onIdle("agent")
+  expect(placements2.has("agent")).toBe(false)
+  const idleRoute = h2.router.onIdleRoute("agent") // the idle hook's re-check queues behind the capped route
+  h2.release()
+  expect((await capped)?.kind).toBe("routed")
+  await idleRoute
+  // neither the fallback nor the idle route wrote the placement again: the slot is free
+  expect(placements2.has("agent")).toBe(false)
+  expect((await h2.router.onPrompt("b"))?.kind).toBe("routed") // the next launch is admitted
 })

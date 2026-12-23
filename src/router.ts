@@ -1,5 +1,6 @@
 import { describeError, type LimitBoard } from "./board.ts"
 import { choose, isCreditGated } from "./policy.ts"
+import type { Placement } from "./sessions.ts"
 import { formatModel, TIER_PROVIDER, type ModelRef, type Options, type OverflowSpend, type Tier } from "./types.ts"
 
 export type SessionView = { id: string; parentID?: string; model: ModelRef; agent?: string }
@@ -257,8 +258,9 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     if (decision.kind === "refuse") throw new RouterRefusal(decision.message)
     // Every route except the idle one places the session, right after the decision and before any
     // await: OpenCode records the session as running only after this hook returns, and the
-    // placement covers the gap until it does.
-    if (how.idle !== true) deps.board.place(sessionID, decision.model.providerID)
+    // placement covers the gap until it does. What it replaced comes back if the route fails.
+    let placedBefore: Placement | undefined
+    if (how.idle !== true) placedBefore = deps.board.place(sessionID, decision.model.providerID)
     if (how.idle === true && previous !== undefined && decision.via === previous.via && sameSessionModel(decision.model, previous.current)) return
     if (count) deps.board.started(sessionID, decision.model.providerID, { subagent: session.parentID !== undefined, model: decision.model })
 
@@ -278,9 +280,16 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
       }
     } catch (err) {
       if (count) deps.board.finished(sessionID, "failed") // this prompt fails, so the session is not running
-      if (how.idle !== true) deps.board.unplace(sessionID) // the placement was of a route that did not happen
+      // The route did not happen: put the replaced placement back with its old time — for a running
+      // session whose row says `tier/*`, it is the only link to its host — or remove the new one.
+      if (how.idle !== true) deps.board.unplace(sessionID, placedBefore)
       throw err
     }
+    // The turn before may have ended while the route was at work — its `idle`, or its idle hook,
+    // cancelled the first placement — but the turn that is about to start keeps its slot: the
+    // placement is written again, with the time of this moment. A mid-turn fallback does not write
+    // it again: no new turn follows, so a user stop in that moment must free the slot.
+    if (!midSession) deps.board.place(sessionID, decision.model.providerID)
     managed.add(sessionID)
     const line = `[router] ${tierName} → ${formatModel(decision.model)} (${decision.reason})`
     remember(sessionID, line)
