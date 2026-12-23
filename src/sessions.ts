@@ -29,9 +29,10 @@ const TIMEOUT_MS = 2_000
 /**
  * Reads the list newest-first, 100 per page, until a row is older than `maxIdleMs`, the cursor
  * ends, or the cursor repeats the one just used. The whole read is bounded to `timeoutMs` (2 s by
- * default) and never throws: a rejection, a timeout or a wrong-shaped envelope falls back to
- * `undefined` and one log line per outage. Rows without an id, a model or a usable `updated` are
- * skipped; a bad row never fails the read.
+ * default): no further page is requested once it runs out, even one already in the air. It never
+ * throws: a rejection, a timeout or a wrong-shaped envelope falls back to `undefined`, and one log
+ * line names an outage — a read that failed behind a newer success says nothing, the list works
+ * again. Rows without an id, a model or a usable `updated` are skipped; a bad row never fails the read.
  */
 export function sessionSource(deps: {
   list(input: { limit: number; order: "desc"; cursor?: string }): Promise<SessionPage>
@@ -42,12 +43,15 @@ export function sessionSource(deps: {
 }): SessionSource {
   const timeoutMs = deps.timeoutMs ?? TIMEOUT_MS
   let failed = false
+  let readSeq = 0
+  let lastSuccess = 0 // the sequence of the last read that succeeded: a failure behind it is no outage
   return {
     async read(): Promise<SessionRecord | undefined> {
+      const seq = ++readSeq
       let detail: string
       let record: SessionRecord | undefined
       try {
-        const outcome = await bounded(timeoutMs, () => load(deps))
+        const outcome = await bounded(timeoutMs, (signal) => load(deps, signal))
         if (outcome === TIMEOUT) detail = `no answer within ${timeoutMs / 1000} s`
         else {
           record = outcome
@@ -58,11 +62,14 @@ export function sessionSource(deps: {
       }
       if (record === undefined) {
         // One line per outage, not per prompt: while the fallback carries the count, the gap stays named.
-        if (!failed) deps.log(`[tier-router] session list not readable: ${detail}; slots use the router's own count`)
-        failed = true
+        if (seq > lastSuccess) {
+          if (!failed) deps.log(`[tier-router] session list not readable: ${detail}; slots use the last good list for up to 60 s, then the router's own count`)
+          failed = true
+        }
         return undefined
       }
       failed = false
+      lastSuccess = seq
       return record
     },
     failing: () => failed,
@@ -73,12 +80,14 @@ async function load(deps: {
   list(input: { limit: number; order: "desc"; cursor?: string }): Promise<SessionPage>
   now(): number
   maxIdleMs: number
-}): Promise<SessionRecord> {
+}, signal: AbortSignal): Promise<SessionRecord> {
   const record = new Map<string, SessionRow>()
   const cutoff = deps.now() - deps.maxIdleMs
   let cursor: string | undefined
   for (;;) {
+    if (signal.aborted) return record // the read is over: no further page
     const page = await deps.list({ limit: PAGE, order: "desc", ...(cursor === undefined ? {} : { cursor }) })
+    if (signal.aborted) return record // the answer came after the timeout: nothing more is read
     if (!Array.isArray(page?.data)) throw new Error("the session list page has no data array")
     let stale = false
     for (const raw of page.data) {

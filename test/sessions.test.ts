@@ -109,7 +109,7 @@ test("session list: a rejecting list falls back with one log line naming the err
   }, logs)
   expect(await s.read()).toBeUndefined()
   expect(s.failing()).toBe(true)
-  expect(logs).toEqual(["[tier-router] session list not readable: Error: boom at <url>; slots use the router's own count"])
+  expect(logs).toEqual(["[tier-router] session list not readable: Error: boom at <url>; slots use the last good list for up to 60 s, then the router's own count"])
 })
 
 test("session list: a list that never settles falls back after the timeout", async () => {
@@ -119,6 +119,20 @@ test("session list: a list that never settles falls back after the timeout", asy
   expect(s.failing()).toBe(true)
   expect(logs).toHaveLength(1)
   expect(logs[0]).toContain("no answer within")
+})
+
+test("session list: no further page is requested after the timeout, also with a cursor that never ends", async () => {
+  let calls = 0
+  const s = src(async () => {
+    calls++
+    await new Promise((r) => setTimeout(r, 10)) // each page yields to the event loop, so the timeout can fire
+    return { data: [], cursor: { next: `c${calls}` } } // a fresh cursor each page: the walk never ends by itself
+  }, [], 50)
+  expect(await s.read()).toBeUndefined()
+  const atTimeout = calls
+  await new Promise((r) => setTimeout(r, 100)) // the walk left dangling must not call again
+  expect(calls).toBe(atTimeout)
+  expect(s.failing()).toBe(true)
 })
 
 test("session list: one log line per outage — a success clears it, the next failure logs again", async () => {
@@ -139,6 +153,33 @@ test("session list: one log line per outage — a success clears it, the next fa
   expect(await s.read()).toBeUndefined()
   expect(logs).toHaveLength(2)
   expect(s.failing()).toBe(true)
+})
+
+test("session list: an older read that fails after a newer one succeeded neither flags failing() nor logs", async () => {
+  const logs: string[] = []
+  const gates: Array<(fail: boolean) => void> = []
+  const s = sessionSource({
+    list: () =>
+      new Promise<SessionPage>((resolve, reject) => {
+        gates.push((fail) => (fail ? reject(new Error("down")) : resolve({ data: [], cursor: { next: null } })))
+      }),
+    now: () => NOW,
+    maxIdleMs: 60_000,
+    log: (line) => void logs.push(line),
+  })
+  const drain = () => new Promise((r) => setImmediate(r))
+  const older = s.read() // read #1, in flight …
+  await drain()
+  const newer = s.read() // … read #2, started later
+  await drain()
+  expect(gates.length).toBe(2)
+  gates[1]!(false) // the newer read succeeds …
+  expect((await newer)!.size).toBe(0)
+  expect(s.failing()).toBe(false)
+  gates[0]!(true) // … and the older one fails afterwards: it says nothing about the list
+  expect(await older).toBeUndefined()
+  expect(s.failing()).toBe(false)
+  expect(logs).toEqual([])
 })
 
 // ---- runningOn: which session counts where ----
