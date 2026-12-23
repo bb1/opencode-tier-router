@@ -174,16 +174,16 @@ test("slots: two locations launching at once share the placements — one is ref
   expect((err as Error).message).toBe(BUSY)
 })
 
-// 6. After failed and after interrupted, the next launch is admitted.
-test("slots: after a turn ends failed or interrupted, the next launch is admitted", async () => {
-  for (const end of ["failed", "interrupted"] as const) {
-    const { router, sessions } = harness()
-    sessions.rows.push(runningRow("agent"))
-    expect(await refusal(router.onPrompt("b1"))).toBe(BUSY)
-    // success, error and a user stop all set idle on the row (spikes S2), whatever the outcome
-    sessions.rows[0] = { id: "agent", providerID: "corridor-inference", busy: NOW - 60_000, idle: NOW - 1000, updated: NOW - 1000 }
-    expect((await router.onPrompt("b2"))?.kind).toBe("routed") // the slot is free as soon as the session ends
-  }
+// 6. After failed and after interrupted, the next launch is admitted. Success, error and a user
+// stop all set idle on the row (spikes S2), so one case covers them; a row leaving the list is the
+// board's own test ("a session ending as failed or interrupted is gone on the next snapshot").
+test("slots: after the running session's turn ends, the next launch is admitted", async () => {
+  const { router, sessions } = harness()
+  sessions.rows.push(runningRow("agent"))
+  expect(await refusal(router.onPrompt("b1"))).toBe(BUSY)
+  // the turn ends — failed, interrupted or stopped — and OpenCode sets idle on the row
+  sessions.rows[0] = { id: "agent", providerID: "corridor-inference", busy: NOW - 60_000, idle: NOW - 1000, updated: NOW - 1000 }
+  expect((await router.onPrompt("b2"))?.kind).toBe("routed") // the slot is free as soon as the session ends
 })
 
 // 7. Three hermes requests on corridor: a launch is admitted.

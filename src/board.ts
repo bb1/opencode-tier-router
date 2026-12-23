@@ -186,12 +186,12 @@ export class LimitBoard {
 
   /**
    * A copy of `snap` with the running counts as they are now. Reading a snapshot
-   * takes time; a caller that chooses by running counts and then calls `started`
+   * takes time; a caller that chooses by running counts and then calls `place` and `started`
    * without awaiting in between sees every session started meanwhile. Sessions past `maxRunningMs`
    * are dropped first. A stream provider's counts are read again here — the snapshot's may be
    * stale by the decision, and a stream that dropped in between must not leave an in-flight number
-   * behind. Sessions that count: the record and the placements where the list could be read, else
-   * the counted turns and fresh placements (src/sessions.ts).
+   * behind. Sessions that count: the last good list and the placements while it is under 60 s old,
+   * else the counted turns and fresh placements (src/sessions.ts).
    */
   recount(snap: Snapshot): Snapshot {
     this.expire()
