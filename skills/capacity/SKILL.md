@@ -52,6 +52,8 @@ Room now: no free local slots; openai has room, claude is conserved.
 - `recovery unverified` in the PACE block means a quota failure contradicted a
   healthy reading and no successful work has confirmed recovery yet — mention it,
   and do not present that provider as fully available.
+- An `Off-hours start at …` or `since …` line at the end means the machine is
+  normally off then: repeat it in the verdict. It frees or blocks no lane.
 - Runway, pace, projections, and "which tier runs dry first" belong to
   `provider-consumption`; point there rather than computing them here.
 - Report a provider line that shows an error or `unknown` as unreadable, not as a

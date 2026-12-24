@@ -8,6 +8,8 @@
 - Revision 3 records the OpenCode session id on every busy interval, so intervals can later be joined to OpenCode's own session data.
 - Revision 4 records the model the router routed on every busy interval (`busy.model`), so the audit can see hours per model — the model mix behind Q/Q5 stops being invisible. Owner ruling 2026-12-21: "We should collect the model routed though. That's enough." Collection and audit visibility only; calibration is unchanged.
 
+**Amended 2026-12-24 by `2026-12-24-off-hours-design.md`** (binding where the two differ): with `offHours` set, every span in §2 is active time. Claude's reserve releases in the last 3 **active** hours before the last usable instant, not the last 3 wall-clock hours before the reset, and the weekly line lands there. `busy.end_reason` gains `reboot`, `meta` gains `boot_id`, and calibration skips the segment a reboot cut.
+
 ## Revision 3 amendment: session ids on busy intervals (its model-exclusion boundary is superseded by revision 4)
 
 **Owner (verbatim):** "Although lets add session ids for better attribution later on." N1 is answered yes, with session ids. Nothing is built yet, so this is a schema-v1 decision, not a migration.

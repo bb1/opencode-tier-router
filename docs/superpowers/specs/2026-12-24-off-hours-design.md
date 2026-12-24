@@ -1,6 +1,6 @@
 # Off-hours: pacing around a machine that sleeps at night: design
 
-**Status.** Owner-approved in conversation, 2026-12-24 ("Let's implement it"). Three refinements after approval, marked **(R)** below.
+**Status.** Owner-approved in conversation, 2026-12-24 ("Let's implement it"). Three refinements after approval, marked **(R)** below. Architect gate 2026-12-24: approved with changes, folded in and marked **(A)**.
 
 ## Intent
 
@@ -39,12 +39,17 @@ What was wrong, measured 2026-12-23:
 - The conserve band (5) tapers over the active time of the final day, to 0 at D.
 - Claude's reserve releases in the last 3 **active** hours before D.
 - `daysLeft` counts to D.
+- **(A)** The allowance A_W: h = clamp(active hours to D, 0.5, 1); the wave ends at now + h on the wall clock, so late work never opens the next day's budget. From D to the reset, h uses the real time to the reset. The expired-reading guard stays on the raw reset.
 - The line is flat during off-hours, the current one included: late work spends what is left of the day's budget, it does not open tomorrow's.
 
-**5-hour window.** The capacity horizon and the exhaustion projection use the active hours to the reset (awake rule). **(R)** This gives *more* slots late in the evening: the window's room would expire overnight. The weekly allowance still caps them.
+**5-hour window.** The capacity horizon and the exhaustion projection use the active hours to the reset (awake rule); with no window or reset, the active hours in the next 5 **(A)**. **(R)** This gives *more* slots late in the evening: the window's room would expire overnight. The weekly allowance still caps them.
 
-**Runway** (`consumption.ts`). Elapsed share, pace, projection and crossing times count active time (awake rule; wall-clock when a window has no active time at all). A reset inside the off-hours shows the last usable time. One note names the off-hours.
+**Runway** (`consumption.ts`). Elapsed share, pace, projection and crossing times count active time (awake rule; wall-clock when a window has no active time at all). A reset inside the off-hours shows the last usable time while that is still ahead **(A)**. One note names the off-hours.
 
 **Wind-down** (`router_status`, cloud on or off). From 60 minutes before the off-hours, and during them, one closing line says so. The orchestrator protocol gains one static sentence: only short tasks then, and list what is left instead of starting it.
 
-**Cut-off intervals (R)** (`history.ts`). The kernel's boot id is kept in `meta.boot_id`. When the recorder opens the DB and the id differs, every interval still open belongs to an earlier boot. It is closed with reason `reboot` at the last recorded observation, never before its start and never after start + `maxRunningMinutes`. No stored id (first run), or no readable boot id: only store what is known, close nothing. The crash bound stays as the backstop. The id is a random local value; `schema_version` stays 1.
+**Cut-off intervals (R)** (`history.ts`). The kernel's boot id is kept in `meta.boot_id`. When the recorder opens the DB and the id differs, every interval still open that started before this boot was cut off. It is closed with reason `reboot` at the last observation from before the boot, never before its start and never after start + `maxRunningMinutes`. **(A)** Compare, sweep and store happen in one `BEGIN IMMEDIATE` transaction before the handle is published, so of several instances exactly one sweeps; rows an older build wrote since the boot stay open. No stored id (first run), or no readable boot id: only store what is known, close nothing. The crash bound stays as the backstop. The id is a random local value; `schema_version` stays 1. The read-only reader never sweeps.
+
+**Calibration (A)** (`burn.ts`, the recorder and `--calibration` alike). The segment in which a subagent was cut off is skipped: its use is real but the busy time is not on record, so it would be learned as background.
+
+**Not taken from the gate.** Keeping today's arithmetic as a second path when `offHours` is unset, in case rounding flips a slot count. Checked instead against `main`: 200,000 random and 137,760 round-number states, no difference in slots, modes or the report.

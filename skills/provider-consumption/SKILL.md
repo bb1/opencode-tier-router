@@ -31,7 +31,8 @@ running sessions and the `/router cloud` switch; the script does not.
 | Text | Meaning |
 |---|---|
 | `N% used`, `resets …` | The provider's own figure for that window, all devices. |
-| `window E% elapsed` | How far the window is in time. |
+| `last usable Mon 23:00` | The reset falls in the off-hours, when the machine is normally off. Name this time, not the reset, as the deadline. |
+| `window E% elapsed` | How far the window is in time; with `offHours` configured, in the hours the machine is on. |
 | `pace Px` | Used % ÷ elapsed %. Above 1 means the window fills before it resets. |
 | `projected N% at reset` | At this pace the window ends under its limit. |
 | `100% in ~T, D before the reset` | At this pace the limit is hit, with D left to wait. |
@@ -57,6 +58,7 @@ arithmetic, you do not.
 | `provider: blocked / unavailable / unknown — …` | Do not recommend that provider; never accelerate it. It gets 0 slots. |
 | `Cloud-bound work: dispatch up to N cloud subagents in total` | The advisory total across providers (`cloudSlotsTotal`, capped at 15) — the orchestrator's single cloud dispatch signal. The router places each subagent on the provider with the most headroom; you do not pick providers. |
 | `Defer optional cloud-bound work …` | Optional cloud-bound reviews can wait while local lanes keep running; required gates and expertise are never dropped for pacing. |
+| `Off-hours start at … / since …` | The machine is normally off then. Advise only short tasks and name what waits for the morning. It is advice, not a block: if the user wants to go on, go on. |
 
 Pacing and the slot counts are advisory: they never change which model a session is served on. Ceilings, local slots and quota marks still enforce the limits.
 

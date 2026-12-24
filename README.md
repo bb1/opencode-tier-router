@@ -78,6 +78,7 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
 | `cooldownMinutes` | `15` | How long a provider stays marked exhausted after a quota error that states no wait. |
 | `slots` | `{}` | Concurrent-session limit per local provider, for example `{ "basalt": 3, "corridor-inference": 1 }`. A provider not listed is unlimited. See "Slots" below. |
 | `quietHours` | `{}` | Per-provider local-time windows `"HH:MM-HH:MM"` (may cross midnight), for example `{ "corridor-inference": "22:50-01:00" }`. Inside a window the plugin does not touch the provider's host at all: no liveness probes, no assignments; a session on it moves away at its next prompt. A turn already in flight when the window opens still reaches the host until it ends. |
+| `offHours` | none | The local-time window `"HH:MM-HH:MM"` (may cross midnight) in which this machine is normally off, for example `"23:00-08:00"`. Advisory: pacing, slot counts and runway leave these hours out, and `router_status` advises winding down from an hour before. Routing never reads it, so late work is served as usual. Not to be confused with `quietHours`, which blocks a host. |
 | `maxRunningMinutes` | `120` | A session OpenCode calls running is ignored after this long without activity. See "Slots" below. |
 | `codexHome` | `~/.local/share/opencode-tier-router/codex` | Where the plugin's own Codex login lives. It may not be `~/.codex` or `~/.claude` or inside them (symlinks are followed); such a value is a config error and the default is used. |
 | `historyPath` | `~/.local/share/opencode-tier-router/consumption.sqlite` | Where the consumption history (the calibration store behind the slot counts) lives. It may not be `~/.codex` or `~/.claude` or inside them; such a value is a config error and the default is used. See "Consumption history" below. |
@@ -323,6 +324,7 @@ bun <plugin dir>/scripts/consumption.ts [--config <opencode.jsonc>] [--json]
   - the model the policy picks now, and when that entry crosses its ceiling at this pace (earliest over the provider's windows that apply to the model, per-model caps included) and whether that is before the reset;
   - then what the tier uses next: another entry, its fallback, or `refuses`.
   - A tier on local models has no limit. A tier on its fallback says why, and when the blocking window resets. Unknown usage is named, with the entries it makes unusable.
+- With `offHours` set, elapsed time, pace and runway count only the hours the machine is on, and a reset during the off-hours also shows when the window is last usable.
 - **`NOTES`:** the pace is an average so far, not a promise; the figures are the providers' own and count all devices; running sessions are not counted here (use `/router`).
 - `--json` prints the same facts as one object (providers with windows, tiers with `runwayMs`, `crossesAt`, `beforeReset`, `next`).
 - A failing source shows its short error on its line and the script still exits 0. It exits 1 only when the config or the tier router entry cannot be read. It never prints a token, key, account ID, email, URL or header.
@@ -362,6 +364,13 @@ Three rules back it:
   conservative ("recovery unverified") until real work succeeds on that provider. A credit-gated
   model's (fable) credit exhaustion is isolated to that model — it never marks the provider, so
   opus/sonnet keep routing.
+
+**Off-hours.** With `offHours` set, all of the above counts only the time the machine is on. The
+weekly target stands still overnight and lands at the last usable hour before the reset; Claude's
+reserve releases in the last 3 hours the machine is on, so a reset at Tue 03:00 is treated as Mon
+23:00; the 5-hour room is spread over the usable hours, which gives more slots late in the evening.
+From an hour before the off-hours and during them the status ends with a line advising short tasks
+only. See `docs/superpowers/specs/2026-12-24-off-hours-design.md`.
 
 Pacing and the slot counts are advisory: they never change which model a session is served. Ceilings,
 local slots and quota marks still enforce the limits.
@@ -413,7 +422,8 @@ Where and how:
   detail text, no message content, no tokens, URLs or emails. Anything failing its pattern is stored
   as NULL, and the row is kept.
 - **Inert while cloud is off:** nothing is read or written; the one exception is closing the open
-  intervals when cloud is switched off or the plugin unloads, so the hours stay honest.
+  intervals when cloud is switched off or the plugin unloads, so the hours stay honest. Intervals the
+  machine going off cut short are closed at the next start, at the last observation before it (`reboot`).
 - Routing never waits on it: the hooks only enqueue, a deferred flush writes off the hot path, and a
   missing, corrupt or unwritable database degrades to a no-op recorder — the seed constants stay in
   charge and nothing about routing changes.
