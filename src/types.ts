@@ -42,6 +42,12 @@ export type Options = {
    * prompt. See src/quiet.ts.
    */
   quietHours: Record<string, string>
+  /**
+   * The daily local-time window "HH:MM-HH:MM" (may cross midnight) in which this machine is normally
+   * off; absent when it never is. Advisory: pacing and runway leave these hours out, routing does
+   * not read it. See src/offhours.ts.
+   */
+  offHours?: string
   tiers: Record<string, Tier>
 }
 /**

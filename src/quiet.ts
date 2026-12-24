@@ -9,6 +9,15 @@
  */
 const WINDOW = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/
 
+/** A window's ends as minutes of the day, or undefined when the text is no window (equal ends included). */
+export function parseWindow(text: string): { from: number; to: number } | undefined {
+  const match = WINDOW.exec(text)
+  if (match === null) return undefined
+  const from = Number(match[1]) * 60 + Number(match[2])
+  const to = Number(match[3]) * 60 + Number(match[4])
+  return from === to ? undefined : { from, to }
+}
+
 /** Parses the `quietHours` map; malformed entries are reported in `errors` and skipped. */
 export function parseQuietHours(raw: unknown, errors: string[]): Record<string, string> {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {

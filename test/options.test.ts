@@ -484,3 +484,15 @@ test("review focus 5: a historyPath that resolves through a symlink into the log
   expect(errors).toHaveLength(1)
   expect(options.historyPath).toBe("/h/.local/share/opencode-tier-router/consumption.sqlite")
 })
+
+test("offHours: one window string; a malformed one is an error and means no off-hours", () => {
+  const parse = (offHours: unknown) => parseOptions({ offHours, tiers: {} })
+  expect(parse("23:00-08:00")).toMatchObject({ options: { offHours: "23:00-08:00" }, errors: [] })
+  expect(parseOptions({ tiers: {} }).options.offHours).toBeUndefined()
+  for (const bad of ["23-8", "24:00-08:00", "08:00-08:00", 23, { basalt: "23:00-08:00" }, null]) {
+    const r = parse(bad)
+    expect(r.options.offHours).toBeUndefined()
+    expect(r.errors).toHaveLength(1)
+    expect(r.errors[0]).toContain("offHours")
+  }
+})
