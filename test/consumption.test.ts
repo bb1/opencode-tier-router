@@ -343,3 +343,21 @@ test("off-hours: a reset later the same night is not announced as last usable in
   expect(viewWindow(w, local(28, 22), NIGHT).lastUsableAt).toBe(local(28, 23))
   expect(viewWindow(w, local(29, 0, 30), NIGHT).lastUsableAt).toBeUndefined()
 })
+
+test("off-hours: work begun before 08:00 keeps counting after 08:00", () => {
+  // 5-hour window 07:00-12:00 at a steady 16%/h: always heading for 80%, never a false alarm.
+  for (const [h, m] of [[7, 59], [8, 0], [8, 15], [9, 0], [11, 0]] as const) {
+    const at = local(24, h, m)
+    const used = (16 * (at - local(24, 7))) / H
+    const w = until("5-hour", used, local(24, 12), H5)
+    expect(viewWindow(w, at, NIGHT).projectedPct).toBeCloseTo(80, 6)
+  }
+})
+
+test("off-hours: late work's crossing time counts tonight as on, and the report's target knows the nights", () => {
+  // 22:30-03:30, 40% at 23:30: 100% comes 1.5 h later, at 01:00, not the next morning.
+  const v = viewWindow(until("5-hour", 40, local(25, 3, 30), H5), local(24, 23, 30), NIGHT)
+  expect(v.fullAt).toBeCloseTo(local(25, 1), 0)
+  const s: Snapshot = { at: local(28, 8), cloud: true, providers: { openai: cloud([until("weekly", 50, local(29, 3), WEEK)]) } }
+  expect(buildReport(s, options({}, { offHours: NIGHT })).providers[0]!.windows[0]!.targetPct).toBeCloseTo(80, 9)
+})

@@ -642,3 +642,11 @@ test("off-hours: between the last usable hour and the reset, late work spends th
   const r = nightly("openai", { usedPct: 90, burn: burnOf(2, 0.2), windows: [fiveTo(0, at + 5 * HOUR), weeklyTo(90, TUE_3)] }, at)
   expect(r.slots["openai"]).toBe(5)
 })
+
+test("off-hours: the 5-hour projection during late work looks to the real reset", () => {
+  // 40% at 23:30 rising 20%/h, reset 03:30: 4 h → over 100.
+  const at = local(24, 23, 30)
+  const st = { usedPct: 40, windows: [fiveTo(40, local(25, 3, 30))], windowBaselines: { "5-hour": { usedPct: 30, readAtMs: at - HOUR / 2, resetsAt: local(25, 3, 30) } } }
+  const p = nightly("openai", st, at).providers["openai"]!
+  expect(p.status === "paced" && p.mode).toBe("conserve")
+})

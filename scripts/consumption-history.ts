@@ -40,7 +40,7 @@
 import { Database } from "bun:sqlite"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { calibrate, sameWindowInstance, type BusyRow, type Calibration, type ReadingRow } from "../src/burn.ts"
+import { calibrate, sameWindowInstance, type BusyRow, type Calibration, type Cut, type ReadingRow } from "../src/burn.ts"
 import { fiveHourCapFor } from "../src/policy.ts"
 import { DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H, DEFAULT_PCT_PER_SLOT_H, FIVE_HOUR_PCT_PER_SLOT_H, WEEKLY_PCT_PER_SLOT_H } from "../src/pacing.ts"
 
@@ -258,8 +258,9 @@ export function calibrationAt(
   const bClauses = [...(bw.sql === "" ? [] : [bw.sql.replace("WHERE ", "")]), "start_ms <= ?"]
   const bParams = [...bw.params, opts.at]
   const busy = db
-    .query(`SELECT provider, role, start_ms, end_ms, end_reason FROM busy ${bClauses.length ? "WHERE " + bClauses.join(" AND ") : ""} ORDER BY start_ms`)
-    .all(...bParams) as Array<{ provider: string; role: string; start_ms: number; end_ms: number | null; end_reason: string | null }>
+    .query(`SELECT provider, role, start_ms, end_ms FROM busy ${bClauses.length ? "WHERE " + bClauses.join(" AND ") : ""} ORDER BY start_ms`)
+    .all(...bParams) as Array<{ provider: string; role: string; start_ms: number; end_ms: number | null }>
+  const cuts = db.query("SELECT provider, ts_ms AS atMs FROM events WHERE kind = 'reboot' AND ts_ms <= ?").all(opts.at) as Cut[]
   return calibrate({
     readings: readings.map(
       (r): ReadingRow => ({
@@ -272,7 +273,8 @@ export function calibrationAt(
         ...(r.plan_key === null ? {} : { planKey: r.plan_key }),
       }),
     ),
-    busy: busy.map((r): BusyRow => ({ provider: r.provider, role: r.role as BusyRow["role"], startMs: r.start_ms, ...(r.end_ms === null || r.end_ms > opts.at ? {} : { endMs: r.end_ms, ...(r.end_reason === "reboot" ? { cut: true } : {}) }) })),
+    busy: busy.map((r): BusyRow => ({ provider: r.provider, role: r.role as BusyRow["role"], startMs: r.start_ms, ...(r.end_ms === null || r.end_ms > opts.at ? {} : { endMs: r.end_ms }) })),
+    cuts,
     now: opts.at,
     maxRunningMs: opts.maxRunningMs,
     seeds: { weekly: DEFAULT_PCT_PER_SLOT_H, fiveHour: DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H },

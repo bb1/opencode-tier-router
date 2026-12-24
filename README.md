@@ -365,7 +365,8 @@ Three rules back it:
   model's (fable) credit exhaustion is isolated to that model — it never marks the provider, so
   opus/sonnet keep routing.
 
-**Off-hours.** With `offHours` set, all of the above counts only the time the machine is on. The
+**Off-hours.** With `offHours` set, the pace, the slot counts and the runway count only the time the
+machine is on; the 5-hour buffer and its last-15-minutes release are routing and stay on the clock. The
 weekly target stands still overnight and lands at the last usable hour before the reset; Claude's
 reserve releases in the last 3 hours the machine is on, so a reset at Tue 03:00 is treated as Mon
 23:00; the 5-hour room is spread over the usable hours, which gives more slots late in the evening.
@@ -423,7 +424,8 @@ Where and how:
   as NULL, and the row is kept.
 - **Inert while cloud is off:** nothing is read or written; the one exception is closing the open
   intervals when cloud is switched off or the plugin unloads, so the hours stay honest. Intervals the
-  machine going off cut short are closed at the next start, at the last observation before it (`reboot`).
+  machine going off cut short are closed at the next start, at the last observation before it and at most `maxRunningMinutes` after
+  they began (`reboot`).
 - Routing never waits on it: the hooks only enqueue, a deferred flush writes off the hot path, and a
   missing, corrupt or unwritable database degrades to a no-op recorder — the seed constants stay in
   charge and nothing about routing changes.

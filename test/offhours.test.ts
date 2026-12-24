@@ -79,3 +79,31 @@ test("windDownLine: from an hour before the off-hours, and during them", () => {
   expect(windDownLine(at(29, 8), NIGHT)).toBeUndefined()
   expect(windDownLine(at(28, 22), undefined)).toBeUndefined()
 })
+
+test("activeMs: a reset absurdly far away answers at once", () => {
+  const t0 = performance.now()
+  expect(activeMs(at(28, 9), at(28, 9) * 1000, NIGHT)).toBeGreaterThan(365 * 24 * H)
+  expect(performance.now() - t0).toBeLessThan(50)
+})
+
+test("windows with an end in the hour a clock change skips never overlap or invert", () => {
+  // In whatever zone the tests run (bun defaults to UTC; use TZ=Europe/Berlin): 2027's days, one by one, for windows ending or starting between 02:00 and 03:00.
+  for (const off of ["03:00-02:30", "02:30-03:00", "02:30-02:00", "23:00-02:30"]) {
+    for (let d = 0; d < 365; d++) {
+      const a = new Date(2027, 0, 1 + d, 12).getTime()
+      const b = new Date(2027, 0, 2 + d, 12).getTime()
+      let minutes = 0 // counted half hour by half hour
+      for (let t = a; t < b; t += 30 * MIN) if (lastUsable(t + 1, off) === t + 1) minutes += 30
+      expect(activeMs(a, b, off)).toBe(minutes * MIN)
+    }
+  }
+  const bad = "02:30-03:00" // on the spring night in Berlin this half hour does not exist
+  if (Intl.DateTimeFormat().resolvedOptions().timeZone === "Europe/Berlin") {
+    expect(activeMs(new Date(2027, 2, 28, 0).getTime(), new Date(2027, 2, 28, 12).getTime(), bad)).toBe(11 * H)
+  }
+})
+
+test("windDownLine: a window shorter than an hour is announced until it starts", () => {
+  for (const m of [35, 59]) expect(windDownLine(at(28, 11, m), "12:00-12:30")).toContain("Off-hours start at 12:00")
+  expect(windDownLine(at(28, 10, 59), "12:00-12:30")).toBeUndefined()
+})

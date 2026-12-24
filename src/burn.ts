@@ -6,12 +6,15 @@
  */
 
 export type ReadingRow = { readAtMs: number; provider: string; window: string; usedPct?: number; resetsAtMs?: number; state: "ok" | "exhausted" | "unknown"; planKey?: string }
-export type BusyRow = { provider: string; role: "subagent" | "primary"; startMs: number; endMs?: number; cut?: boolean } // endMs undefined = open; cut = a reboot ended it, its real end is unknown
+export type BusyRow = { provider: string; role: "subagent" | "primary"; startMs: number; endMs?: number } // endMs undefined = open
 export type BurnEstimate = { pctPerSubagentH: number; basisH: number; backgroundPctH: number; source: "measured" | "seed" | "override" }
 export type Calibration = Record<string, { weekly?: BurnEstimate; fiveHour?: BurnEstimate }> // keyed by providerID; a provider with no usable rows gets no entry
+/** The last observation before a reboot that cut off a subagent on the provider. */
+export type Cut = { provider: string; atMs: number }
 export type BurnInput = {
   readings: ReadingRow[]
   busy: BusyRow[]
+  cuts?: Cut[]
   now: number
   maxRunningMs: number
   seeds: { weekly: number; fiveHour: number }
@@ -37,11 +40,11 @@ const NET_FLOOR_SHARE = 0.25 // background correction never removes more than th
 type Kind = "weekly" | "fiveHour"
 const KIND_OF_WINDOW: Record<string, Kind> = { weekly: "weekly", "5-hour": "fiveHour" }
 
-type Span = { start: number; end: number; cut: boolean }
+type Span = { start: number; end: number }
 type Segment = { t0: number; t1: number; dUsed: number; dTH: number; B: number; planStale: boolean }
 
 export function calibrate(input: BurnInput): Calibration {
-  const { readings, busy, now, maxRunningMs, seeds, overrides } = input
+  const { readings, busy, cuts = [], now, maxRunningMs, seeds, overrides } = input
   const cut = now - BURN.CALIBRATION_LOOKBACK_DAYS * DAY
 
   // Usable rows only: inside the lookback, a pacing window (scoped caps and other window names
@@ -65,7 +68,7 @@ export function calibrate(input: BurnInput): Calibration {
     const end = Math.max(b.startMs, b.endMs ?? Math.min(now, b.startMs + maxRunningMs))
     let list = spans.get(b.provider)
     if (list === undefined) spans.set(b.provider, (list = []))
-    list.push({ start: b.startMs, end, cut: b.cut === true })
+    list.push({ start: b.startMs, end })
   }
 
   const out: Calibration = {}
@@ -74,7 +77,7 @@ export function calibrate(input: BurnInput): Calibration {
     const provider = key.slice(0, sep)
     const kind = key.slice(sep + 1) as Kind
     rows.sort((a, b) => a.readAtMs - b.readAtMs) // stable: equal timestamps keep their input order
-    const segments = formSegments(rows, spans.get(provider) ?? [], latestPlanChangeAt(rows))
+    const segments = formSegments(rows, spans.get(provider) ?? [], cuts.filter((c) => c.provider === provider), latestPlanChangeAt(rows))
     let entry = out[provider]
     if (entry === undefined) out[provider] = entry = {}
     entry[kind] = estimate(segments, kind, provider, now, seeds, overrides)
@@ -93,7 +96,7 @@ function latestPlanChangeAt(rows: ReadingRow[]): number | undefined {
   return at
 }
 
-function formSegments(rows: ReadingRow[], spans: Span[], changeAt: number | undefined): Segment[] {
+function formSegments(rows: ReadingRow[], spans: Span[], cuts: Cut[], changeAt: number | undefined): Segment[] {
   const segs: Segment[] = []
   for (let i = 0; i + 1 < rows.length; i++) {
     const a = rows[i]!
@@ -105,9 +108,9 @@ function formSegments(rows: ReadingRow[], spans: Span[], changeAt: number | unde
     if (!sameWindowInstance(a.resetsAtMs, b.resetsAtMs)) continue
     const t0 = a.readAtMs
     const t1 = b.readAtMs
-    // A subagent cut off by a reboot in here worked on for an unknown time after its recorded end:
-    // the use is real, the busy time is not on record, so the segment would teach a wrong rate.
-    if (spans.some((s) => s.cut && s.end >= t0 && s.end < t1)) continue
+    // A subagent cut off by a reboot in here worked on for an unknown time after the last
+    // observation: the use is real, the busy time is not on record, so it would teach a wrong rate.
+    if (cuts.some((c) => c.atMs >= t0 && c.atMs < t1)) continue
     segs.push({ t0, t1, dUsed, dTH: dT / HOUR, B: busyHours(spans, t0, t1), planStale: changeAt !== undefined && t1 < changeAt })
   }
   return segs

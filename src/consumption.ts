@@ -11,6 +11,7 @@ import { formatModel, isCloud, sameModel, type Entry, type Options, type Provide
 
 /** Under this share of a window elapsed, its pace says nothing yet. */
 const MIN_ELAPSED = 0.05
+const DAY = 86_400_000
 
 export type WindowNote = "projected" | "hits-full" | "just-reset" | "exhausted" | "unknown-length"
 export type WindowView = UsageWindow & {
@@ -72,14 +73,18 @@ const startOf = (w: UsageWindow): number | undefined =>
   w.resetsAt !== undefined && w.lengthMs !== undefined && w.lengthMs > 0 ? w.resetsAt - w.lengthMs : undefined
 
 /**
- * How a window's time is counted: the hours the machine is on, tonight included when the report runs
- * during the off-hours. A window without any such hour is counted on the wall clock.
- * `reaches` is when the use so far, continued at its average rate, comes to `limit`.
+ * How a window's time is counted: `past` and `left` are the hours the machine is on before and after
+ * now, tonight included when the report runs during the off-hours. In a window shorter than a day the
+ * past is the wall clock: its use so far came from work, whatever the hour, and must not look faster
+ * once 08:00 has passed. `reaches` is when that use, continued at its average rate, comes to `limit`.
  */
 function clockOf(start: number, resetsAt: number, now: number, off: string | undefined) {
-  const hours = activeMs(start, resetsAt, off, now) > 0 ? off : undefined
-  const span = (a: number, b: number): number => activeMs(a, b, hours, now)
-  return { span, reaches: (limit: number, usedPct: number): number => addActive(now, (limit / usedPct - 1) * span(start, now), hours, now) }
+  const past = resetsAt - start < DAY ? Math.max(0, now - start) : activeMs(start, now, off, now)
+  const left = activeMs(now, resetsAt, off, now)
+  return {
+    elapsed: past + left > 0 ? past / (past + left) : 0,
+    reaches: (limit: number, usedPct: number): number => addActive(now, (limit / usedPct - 1) * past, off, now),
+  }
 }
 
 /**
@@ -96,7 +101,7 @@ export function viewWindow(w: UsageWindow, now: number, off?: string): WindowVie
   const start = startOf(w)
   if (start === undefined) return view
   const clock = clockOf(start, w.resetsAt!, now, off)
-  const elapsed = Math.min(1, clock.span(start, now) / clock.span(start, w.resetsAt!))
+  const elapsed = clock.elapsed
   view.elapsed = elapsed
   if (elapsed < MIN_ELAPSED) return { ...view, note: "just-reset" }
   view.pace = w.usedPct / (elapsed * 100)

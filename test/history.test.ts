@@ -925,6 +925,8 @@ test("reboot: a new boot id closes what the last boot left open at the last obse
   expect(busyRow(p, "done")).toMatchObject({ end_ms: T0 + HOUR, end_reason: "idle" })
   expect(busyRow(p, "morning")).toMatchObject({ end_ms: null, end_reason: null })
   expect(bootIdOf(p)).toBe(BOOT_B)
+  // The cut itself, for calibration: the last observation, whatever the crash bound made of the ends.
+  expect(rowsOf(p, "events").filter((e) => e.kind === "reboot")).toEqual([{ ts_ms: T0 + 3 * HOUR, provider: "openai", kind: "reboot" }])
   h.close()
 })
 

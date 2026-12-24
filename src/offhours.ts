@@ -13,7 +13,7 @@ import { parseWindow } from "./quiet.ts"
 
 const DAY = 86_400_000
 const WIND_DOWN_MS = 60 * 60_000
-/** `addActive` walks night by night up to here; no usage window is longer, so beyond it the exact night does not matter. */
+/** Nights are walked one by one up to here. No usage window is longer; a reading with an absurd reset must not stall the process. */
 const MAX_WALK_MS = 60 * DAY
 
 type Span = { start: number; end: number }
@@ -27,14 +27,22 @@ function spanOn(day: Date, offset: number, w: { from: number; to: number }): Spa
   }
 }
 
-/** The off-hours windows ending after `from`, in order, without the one containing `awakeAt`. Endless. */
+/**
+ * The off-hours windows ending after `from`, in order, without the one containing `awakeAt`. Endless.
+ * They never overlap or run backwards: an end in the hour a clock change skips moves by that hour,
+ * so a window begins no earlier than the previous one ended, and one left without length is dropped.
+ */
 function* spansAfter(from: number, off: string | undefined, awakeAt?: number): Generator<Span> {
   const w = off === undefined ? undefined : parseWindow(off)
   if (w === undefined || !Number.isFinite(from)) return
   const day = new Date(from)
-  for (let i = -1; ; i++) {
+  let previousEnd = -Infinity
+  for (let i = -2; ; i++) {
     const s = spanOn(day, i, w)
-    if (Number.isNaN(s.start)) return // past the last representable date
+    if (Number.isNaN(s.start) || Number.isNaN(s.end)) return // past the last representable date
+    s.start = Math.max(s.start, previousEnd)
+    if (s.end <= s.start) continue
+    previousEnd = s.end
     if (s.end <= from) continue
     if (awakeAt !== undefined && s.start <= awakeAt && awakeAt < s.end) continue
     yield s
@@ -55,7 +63,7 @@ export function activeMs(a: number, b: number, off: string | undefined, awakeAt?
   if (!(b > a)) return 0
   let ms = b - a
   for (const s of spansAfter(a, off, awakeAt)) {
-    if (s.start >= b) break
+    if (s.start >= b || s.start - a > MAX_WALK_MS) break
     ms -= Math.min(b, s.end) - Math.max(a, s.start)
   }
   return ms
@@ -89,9 +97,8 @@ const hhmm = (ms: number): string => {
 
 /** The status line's advice from an hour before the off-hours and during them, else undefined. */
 export function windDownLine(at: number, off: string | undefined): string | undefined {
-  const now = spanAt(at, off)
-  const s = now ?? spanAt(at + WIND_DOWN_MS, off)
-  if (s === undefined) return undefined
-  const head = now === undefined ? `Off-hours start at ${hhmm(s.start)}` : `Off-hours since ${hhmm(s.start)}`
+  const s = spansAfter(at, off).next().value as Span | undefined // the one under way, else the next
+  if (s === undefined || s.start - at > WIND_DOWN_MS) return undefined
+  const head = s.start > at ? `Off-hours start at ${hhmm(s.start)}` : `Off-hours since ${hhmm(s.start)}`
   return `${head}: the machine is normally off until ${hhmm(s.end)}. Start only short tasks; leave the rest for after ${hhmm(s.end)}.`
 }

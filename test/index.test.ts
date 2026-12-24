@@ -1,6 +1,6 @@
 import { afterEach, afterAll, beforeEach, expect, mock, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
-import { mkdtemp, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
@@ -1037,6 +1037,11 @@ test("the history wiring: the board's hooks record a cloud-routed session; dispo
     // The readings prove the hooks reach the DB: the fresh cloud read during routing is recorded.
     const readings = DB_ROWS(join(dir, "h.sqlite"), "SELECT DISTINCT provider FROM readings")
     expect(readings.map((r) => r.provider)).toContain("openai")
+    // The machine's boot id is wired in: without it a reboot's cut-off intervals would never be closed.
+    if (process.platform === "linux") {
+      const id = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim()
+      expect(DB_ROWS(join(dir, "h.sqlite"), "SELECT value FROM meta WHERE key = 'boot_id'")).toEqual([{ value: id }])
+    }
   } finally {
     globalThis.fetch = realFetch
   }

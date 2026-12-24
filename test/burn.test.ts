@@ -240,15 +240,16 @@ test("calibrates providers independently", () => {
   expect(c["claude-agent"]!.fiveHour).toBeDefined()
   expect(c["claude-agent"]!.weekly).toBeUndefined()
 })
-test("a segment in which a reboot cut off a subagent teaches nothing: its burn has no known busy time", () => {
-  // Steady 2%/h with one subagent, then a cut at the last reading of the evening; the burn after it
-  // shows up in the next morning's reading, over a night with no busy time on record.
-  const base = [row(NOW - 14 * HOUR, 0), row(NOW - 13 * HOUR, 2), row(NOW - 12 * HOUR, 4)]
+test("the segment in which a reboot cut off a subagent teaches nothing, and no other segment is lost", () => {
+  // One subagent at 2%/h from -16h; last observation at -12h; the burn after it shows up in the
+  // morning's reading. The recorded end is the crash bound (-14h), not the cut.
+  const evening = [row(NOW - 16 * HOUR, 0), row(NOW - 15 * HOUR, 2), row(NOW - 14 * HOUR, 4), row(NOW - 12 * HOUR, 4)]
   const morning = [row(NOW - HOUR, 10), row(NOW, 10)]
-  const cut: BusyRow = { ...busy(NOW - 14 * HOUR, NOW - 12 * HOUR), cut: true }
-  const r = calibrate(inp([...base, ...morning], [cut]))["openai"]!.weekly!
+  const b = [busy(NOW - 16 * HOUR, NOW - 14 * HOUR)]
+  const r = calibrate(inp([...evening, ...morning], b, { cuts: [{ provider: "openai", atMs: NOW - 12 * HOUR }] }))["openai"]!.weekly!
   expect(r.backgroundPctH).toBe(0)
-  expect(r.pctPerSubagentH).toBeCloseTo((4 + 2 * 3) / (2 + 2), 1) // the evening's 4% over 2 h, shrunk toward the seed
-  const uncut = calibrate(inp([...base, ...morning], [{ ...cut, cut: false }]))["openai"]!.weekly!
-  expect(uncut.backgroundPctH).toBeGreaterThan(0.4) // what it would learn: the subagent's burn as background
+  expect(r.basisH).toBeCloseTo(1 + Math.pow(2, -0.1), 9) // both evening segments count
+  expect(calibrate(inp([...evening, ...morning], b))["openai"]!.weekly!.backgroundPctH).toBeGreaterThan(0.3)
+  const other = calibrate(inp([...evening, ...morning], b, { cuts: [{ provider: "claude-agent", atMs: NOW - 12 * HOUR }] }))
+  expect(other["openai"]!.weekly!.backgroundPctH).toBeGreaterThan(0.3) // a cut on another provider says nothing here
 })

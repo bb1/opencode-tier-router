@@ -12,7 +12,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync } f
 import { uptime } from "node:os"
 import { dirname } from "node:path"
 import { Database } from "bun:sqlite"
-import { BURN, calibrate, type BusyRow, type Calibration, type ReadingRow } from "./burn.ts"
+import { BURN, calibrate, type BusyRow, type Calibration, type Cut, type ReadingRow } from "./burn.ts"
 import { formatModel, isCloud, type ModelRef, type ProviderState } from "./types.ts"
 
 export type BusyEndReason = "idle" | "failed" | "moved" | "expired" | "unload" | "cloud_off"
@@ -21,6 +21,8 @@ export type RecordedEndReason = BusyEndReason | "reboot"
 /** The running kernel's identity and when it started. */
 export type Boot = { id: string; atMs: number }
 export type EventKind = "mark_set" | "mark_expired" | "mark_cleared" | "quota_error" | "contradiction_set" | "recovery_verified"
+/** "reboot", at the last observation before it, is written only by the sweep at open, never by a hook. */
+export type RecordedEventKind = EventKind | "reboot"
 
 export type HistoryHooks = {
   onReading(providerID: string, st: Omit<ProviderState, "running">, readAtMs: number): void
@@ -229,6 +231,9 @@ export function createHistory(deps: {
         const seen = d.query(`SELECT MAX(t) AS t FROM (
           SELECT MAX(ts_ms) AS t FROM readings WHERE ts_ms < ?1 UNION ALL SELECT MAX(ts_ms) FROM events WHERE ts_ms < ?1
           UNION ALL SELECT MAX(start_ms) FROM busy WHERE start_ms < ?1 UNION ALL SELECT MAX(end_ms) FROM busy WHERE end_ms < ?1)`).get(b.atMs) as { t: number | null }
+        // The cut itself, per provider with a subagent open: the ends below may be capped long before it.
+        d.query("INSERT INTO events(ts_ms, provider, kind) SELECT DISTINCT ?1, provider, 'reboot' FROM busy WHERE end_ms IS NULL AND role = 'subagent' AND start_ms < ?2")
+          .run(seen.t ?? 0, b.atMs)
         closed = Number(d.query("UPDATE busy SET end_ms = MIN(start_ms + ?1, MAX(start_ms, ?2)), end_reason = 'reboot' WHERE end_ms IS NULL AND start_ms < ?3")
           .run(maxRunningMs, seen.t ?? 0, b.atMs).changes)
       }
@@ -377,10 +382,11 @@ export function createHistory(deps: {
       usedPct: r.used_pct ?? undefined, resetsAtMs: r.resets_at_ms ?? undefined, state: r.state as ReadingRow["state"],
       planKey: r.plan_key ?? undefined,
     }))
-    const brows = db!.query("SELECT provider, role, start_ms, end_ms, end_reason FROM busy WHERE end_ms IS NULL OR end_ms >= ?")
-      .all(cut) as Array<{ provider: string; role: "subagent" | "primary"; start_ms: number; end_ms: number | null; end_reason: RecordedEndReason | null }>
-    const busy: BusyRow[] = brows.map((r) => ({ provider: r.provider, role: r.role, startMs: r.start_ms, endMs: r.end_ms ?? undefined, cut: r.end_reason === "reboot" }))
-    return calibrate({ readings, busy, now: at, maxRunningMs, seeds, overrides })
+    const brows = db!.query("SELECT provider, role, start_ms, end_ms FROM busy WHERE end_ms IS NULL OR end_ms >= ?")
+      .all(cut) as Array<{ provider: string; role: "subagent" | "primary"; start_ms: number; end_ms: number | null }>
+    const busy: BusyRow[] = brows.map((r) => ({ provider: r.provider, role: r.role, startMs: r.start_ms, endMs: r.end_ms ?? undefined }))
+    const cuts = db!.query("SELECT provider, ts_ms AS atMs FROM events WHERE kind = 'reboot' AND ts_ms >= ?").all(cut) as Cut[]
+    return calibrate({ readings, busy, cuts, now: at, maxRunningMs, seeds, overrides })
   }
 
   const logCalibrations = (cal: Calibration): void => {
