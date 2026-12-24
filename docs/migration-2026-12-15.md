@@ -152,3 +152,11 @@ New option `quietHours` (provider → `"HH:MM-HH:MM"` local time, may cross midn
 Verified live: a temporary window covering the clock showed corridor `down (quiet hours)`, no probe fired, every tier routed without corridor; restoring the real window returned corridor to `ok`. 461 tests, `tsc` clean. Architect consult was waived by the owner (Claude out of credits, ChatGPT at 100% until 22:51).
 
 Limitation: a turn already in flight when the window opens still reaches the host until it ends — the plugin's hook fires per prompt, not mid-turn.
+
+## v0.14.0, 2026-12-24: off-hours
+
+The dev machine (OpenCode and basalt) is normally off 22:30-08:00. New option `offHours`; live config: `"offHours": "22:30-08:00"` (backup `.bak-2026-12-24`). Pacing, slots and runway count only the hours the machine is on, `router_status` advises winding down from 21:30, and routing is unchanged. The first start after a reboot closes the busy intervals it cut off. See `docs/superpowers/specs/2026-12-24-off-hours-design.md`.
+
+Not pushed at release: the pinned copy fetched the tag from the working checkout, `git -C <pinned copy> fetch /home/bb1/code/opencode-tier-router tag v0.14.0`.
+
+Rollback: check out `v0.13.0` in the pinned copy; it ignores the option.

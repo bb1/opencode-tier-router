@@ -1,5 +1,7 @@
 # Off-hours: pacing around a machine that sleeps at night: design
 
+**Live window: `22:30-08:00`** (owner, 2026-12-24, at release). The examples below keep the 23:00 the design was worked out with.
+
 **Status.** Owner-approved in conversation, 2026-12-24 ("Let's implement it"). Three refinements after approval, marked **(R)** below. Architect gate 2026-12-24: approved with changes, folded in and marked **(A)**.
 
 ## Intent
