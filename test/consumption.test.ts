@@ -337,3 +337,9 @@ test("off-hours: a window that lies wholly in the night still gives finite numbe
   expect(stale.elapsed).toBe(1)
   expect(stale.pace).toBeCloseTo(0.3, 9)
 })
+
+test("off-hours: a reset later the same night is not announced as last usable in the past", () => {
+  const w = until("weekly", 90, local(29, 3), WEEK)
+  expect(viewWindow(w, local(28, 22), NIGHT).lastUsableAt).toBe(local(28, 23))
+  expect(viewWindow(w, local(29, 0, 30), NIGHT).lastUsableAt).toBeUndefined()
+})

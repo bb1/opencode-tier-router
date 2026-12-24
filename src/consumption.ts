@@ -20,7 +20,7 @@ export type WindowView = UsageWindow & {
   projectedPct?: number // usedPct at the reset at this pace, when ≤ 100
   fullAt?: number // when 100% is reached at this pace, when before the reset
   beforeResetMs?: number // resetsAt − fullAt
-  lastUsableAt?: number // when the off-hours before the reset start, when the reset falls inside them
+  lastUsableAt?: number // when the off-hours start, when the reset falls inside them and they are still ahead
   targetPct?: number // the pacing target for this window, when it is a pacing window
   mode?: PaceMode // the pacing mode for this window, when it is a pacing window
 }
@@ -90,7 +90,8 @@ function clockOf(start: number, resetsAt: number, now: number, off: string | und
  */
 export function viewWindow(w: UsageWindow, now: number, off?: string): WindowView {
   const view: WindowView = { ...w, note: "unknown-length" }
-  if (w.resetsAt !== undefined && lastUsable(w.resetsAt, off) < w.resetsAt) view.lastUsableAt = lastUsable(w.resetsAt, off)
+  const last = w.resetsAt === undefined ? undefined : lastUsable(w.resetsAt, off)
+  if (last !== undefined && last < w.resetsAt! && last > now) view.lastUsableAt = last
   if (w.usedPct >= 100) return { ...view, note: "exhausted" }
   const start = startOf(w)
   if (start === undefined) return view

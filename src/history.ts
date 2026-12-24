@@ -8,13 +8,18 @@
  * the pure `calibrate` (src/burn.ts) after a flush — at most every RECALIBRATE_MS — and cached;
  * `calibration()` returns the cache synchronously. Session ids never reach burn.ts (revision 3).
  */
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync } from "node:fs"
+import { uptime } from "node:os"
 import { dirname } from "node:path"
 import { Database } from "bun:sqlite"
 import { BURN, calibrate, type BusyRow, type Calibration, type ReadingRow } from "./burn.ts"
 import { formatModel, isCloud, type ModelRef, type ProviderState } from "./types.ts"
 
 export type BusyEndReason = "idle" | "failed" | "moved" | "expired" | "unload" | "cloud_off"
+/** What the DB records; "reboot" is written only by the sweep at open, never by a hook. */
+export type RecordedEndReason = BusyEndReason | "reboot"
+/** The running kernel's identity and when it started. */
+export type Boot = { id: string; atMs: number }
 export type EventKind = "mark_set" | "mark_expired" | "mark_cleared" | "quota_error" | "contradiction_set" | "recovery_verified"
 
 export type HistoryHooks = {
@@ -28,6 +33,7 @@ export type History = HistoryHooks & { flushSync(): void; close(): void }
 
 /** OpenCode session ids (revision 3): allowed in `busy.session_id` only; a non-match stores NULL. */
 export const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9]{1,64}$/
+const BOOT_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 export const PLAN_KEY_PATTERN = /^[a-z0-9_.-]{1,40}$/
 
 /** Window names allowed in `readings.window`: the canonical kinds a source may emit ("session" is
@@ -131,6 +137,15 @@ const errText = (err: unknown): string => (err instanceof Error ? err.message : 
 const isBusyErr = (err: unknown): boolean =>
   /SQLITE_BUSY|database is locked/i.test(`${errText(err)} ${(err as { code?: string }).code ?? ""}`)
 
+/** This machine's boot, or undefined where the kernel does not say (anything but Linux). */
+export function linuxBoot(): Boot | undefined {
+  try {
+    return { id: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(), atMs: Date.now() - uptime() * 1000 }
+  } catch {
+    return undefined
+  }
+}
+
 export function createHistory(deps: {
   path: string
   cloudOn: () => boolean
@@ -140,8 +155,10 @@ export function createHistory(deps: {
   seeds: { weekly: number; fiveHour: number }
   overrides?: { weekly?: Record<string, number>; fiveHour?: Record<string, number> }
   log: (line: string) => void
+  /** The machine's boot (`linuxBoot`); absent or undefined, intervals cut off by a reboot keep the crash bound. */
+  boot?: () => Boot | undefined
 }): History {
-  const { path, cloudOn, now, instanceId, maxRunningMs, seeds, overrides, log } = deps
+  const { path, cloudOn, now, instanceId, maxRunningMs, seeds, overrides, log, boot } = deps
 
   let db: Database | null = null
   let openFailed = false
@@ -192,6 +209,39 @@ export function createHistory(deps: {
   }
 
   /**
+   * Intervals still open from before this boot belong to turns the machine going off cut short. On
+   * the first open after a boot they end at the last observation from before it, never past the
+   * crash bound. The id is compared and stored under the write lock, before the handle is
+   * published, so of several instances exactly one sweeps; rows written since the boot (another
+   * instance, an older build) are neither closed nor taken as evidence. Without a stored id (first
+   * run) nothing says which boot the open rows are from: only the id is stored.
+   */
+  const sweepReboot = (d: Database): void => {
+    const b = boot?.()
+    if (b === undefined || !BOOT_ID_PATTERN.test(b.id) || !Number.isFinite(b.atMs)) return
+    const stored = (): string | undefined => (d.query("SELECT value FROM meta WHERE key='boot_id'").get() as { value: string } | null)?.value
+    if (stored() === b.id) return
+    d.exec("BEGIN IMMEDIATE")
+    let closed = 0
+    try {
+      const last = stored() // again under the lock: a racing instance may have swept
+      if (last !== undefined && last !== b.id) {
+        const seen = d.query(`SELECT MAX(t) AS t FROM (
+          SELECT MAX(ts_ms) AS t FROM readings WHERE ts_ms < ?1 UNION ALL SELECT MAX(ts_ms) FROM events WHERE ts_ms < ?1
+          UNION ALL SELECT MAX(start_ms) FROM busy WHERE start_ms < ?1 UNION ALL SELECT MAX(end_ms) FROM busy WHERE end_ms < ?1)`).get(b.atMs) as { t: number | null }
+        closed = Number(d.query("UPDATE busy SET end_ms = MIN(start_ms + ?1, MAX(start_ms, ?2)), end_reason = 'reboot' WHERE end_ms IS NULL AND start_ms < ?3")
+          .run(maxRunningMs, seen.t ?? 0, b.atMs).changes)
+      }
+      if (last !== b.id) d.query("INSERT OR REPLACE INTO meta(key, value) VALUES('boot_id', ?)").run(b.id)
+      d.exec("COMMIT")
+    } catch (err) {
+      try { d.exec("ROLLBACK") } catch { /* a failed BEGIN needs no rollback */ }
+      throw err // open()'s catch classifies it, as for the model column
+    }
+    if (closed > 0) log(`${LOG} consumption history: closed ${closed} busy interval(s) cut off by a reboot`)
+  }
+
+  /**
    * Open (or reuse) the database. "retry" means a transient lock another writer holds: the queue
    * stays intact and a deferred retry is scheduled — a busy startup must NOT disable the recorder
    * for the generation (DB-layer review, 2026-12-21). "failed" means permanent (schema newer than
@@ -232,6 +282,7 @@ export function createHistory(deps: {
       d.exec(SCHEMA)
       d.query("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '1')").run()
       ensureModelColumn(d) // revision 4: additive v1 migration, before the handle is published
+      sweepReboot(d)
       db = d
       d = null
       try { chmodSync(path, 0o600) } catch { /* best effort */ }
@@ -326,9 +377,9 @@ export function createHistory(deps: {
       usedPct: r.used_pct ?? undefined, resetsAtMs: r.resets_at_ms ?? undefined, state: r.state as ReadingRow["state"],
       planKey: r.plan_key ?? undefined,
     }))
-    const brows = db!.query("SELECT provider, role, start_ms, end_ms FROM busy WHERE end_ms IS NULL OR end_ms >= ?")
-      .all(cut) as Array<{ provider: string; role: "subagent" | "primary"; start_ms: number; end_ms: number | null }>
-    const busy: BusyRow[] = brows.map((r) => ({ provider: r.provider, role: r.role, startMs: r.start_ms, endMs: r.end_ms ?? undefined }))
+    const brows = db!.query("SELECT provider, role, start_ms, end_ms, end_reason FROM busy WHERE end_ms IS NULL OR end_ms >= ?")
+      .all(cut) as Array<{ provider: string; role: "subagent" | "primary"; start_ms: number; end_ms: number | null; end_reason: RecordedEndReason | null }>
+    const busy: BusyRow[] = brows.map((r) => ({ provider: r.provider, role: r.role, startMs: r.start_ms, endMs: r.end_ms ?? undefined, cut: r.end_reason === "reboot" }))
     return calibrate({ readings, busy, now: at, maxRunningMs, seeds, overrides })
   }
 

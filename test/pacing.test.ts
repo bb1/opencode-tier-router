@@ -635,3 +635,10 @@ test("off-hours simulation: a week with the nights off lands at the last usable 
     if (s.exhaustedAt !== undefined) expect(s.exhaustedAt).toBeGreaterThanOrEqual(local(28, 22))
   }
 })
+
+test("off-hours: between the last usable hour and the reset, late work spends the rest over the real time left", () => {
+  // Tue 00:30, reset 03:00, 90% used, Q = 2: over the next hour floor(10 / (2 × 1)) = 5, not 10 on the half-hour floor.
+  const at = local(29, 0, 30)
+  const r = nightly("openai", { usedPct: 90, burn: burnOf(2, 0.2), windows: [fiveTo(0, at + 5 * HOUR), weeklyTo(90, TUE_3)] }, at)
+  expect(r.slots["openai"]).toBe(5)
+})

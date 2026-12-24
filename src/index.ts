@@ -18,7 +18,7 @@ import { bounded, TIMEOUT } from "./sources/bounded.ts"
 import { localProbe } from "./sources/local.ts"
 import { hostStatusSource, type HostStatusSource } from "./hoststatus.ts"
 import { eventStream, type EventStream } from "./eventstream.ts"
-import { createHistory } from "./history.ts"
+import { createHistory, linuxBoot } from "./history.ts"
 import { DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H, DEFAULT_PCT_PER_SLOT_H, FIVE_HOUR_PCT_PER_SLOT_H, WEEKLY_PCT_PER_SLOT_H } from "./pacing.ts"
 import { openaiSource } from "./sources/openai.ts"
 import { openRouterSource } from "./sources/openrouter.ts"
@@ -216,6 +216,7 @@ export default Plugin.define({
       seeds: { weekly: DEFAULT_PCT_PER_SLOT_H, fiveHour: DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H },
       overrides: { weekly: WEEKLY_PCT_PER_SLOT_H, fiveHour: FIVE_HOUR_PCT_PER_SLOT_H },
       log: (line) => console.error(line),
+      boot: linuxBoot,
     })
 
     // OpenCode's own record of running sessions, read last on every snapshot; the placements bridge

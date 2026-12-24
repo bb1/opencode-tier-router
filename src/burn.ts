@@ -6,7 +6,7 @@
  */
 
 export type ReadingRow = { readAtMs: number; provider: string; window: string; usedPct?: number; resetsAtMs?: number; state: "ok" | "exhausted" | "unknown"; planKey?: string }
-export type BusyRow = { provider: string; role: "subagent" | "primary"; startMs: number; endMs?: number } // endMs undefined = open
+export type BusyRow = { provider: string; role: "subagent" | "primary"; startMs: number; endMs?: number; cut?: boolean } // endMs undefined = open; cut = a reboot ended it, its real end is unknown
 export type BurnEstimate = { pctPerSubagentH: number; basisH: number; backgroundPctH: number; source: "measured" | "seed" | "override" }
 export type Calibration = Record<string, { weekly?: BurnEstimate; fiveHour?: BurnEstimate }> // keyed by providerID; a provider with no usable rows gets no entry
 export type BurnInput = {
@@ -37,7 +37,7 @@ const NET_FLOOR_SHARE = 0.25 // background correction never removes more than th
 type Kind = "weekly" | "fiveHour"
 const KIND_OF_WINDOW: Record<string, Kind> = { weekly: "weekly", "5-hour": "fiveHour" }
 
-type Span = { start: number; end: number }
+type Span = { start: number; end: number; cut: boolean }
 type Segment = { t0: number; t1: number; dUsed: number; dTH: number; B: number; planStale: boolean }
 
 export function calibrate(input: BurnInput): Calibration {
@@ -65,7 +65,7 @@ export function calibrate(input: BurnInput): Calibration {
     const end = Math.max(b.startMs, b.endMs ?? Math.min(now, b.startMs + maxRunningMs))
     let list = spans.get(b.provider)
     if (list === undefined) spans.set(b.provider, (list = []))
-    list.push({ start: b.startMs, end })
+    list.push({ start: b.startMs, end, cut: b.cut === true })
   }
 
   const out: Calibration = {}
@@ -105,6 +105,9 @@ function formSegments(rows: ReadingRow[], spans: Span[], changeAt: number | unde
     if (!sameWindowInstance(a.resetsAtMs, b.resetsAtMs)) continue
     const t0 = a.readAtMs
     const t1 = b.readAtMs
+    // A subagent cut off by a reboot in here worked on for an unknown time after its recorded end:
+    // the use is real, the busy time is not on record, so the segment would teach a wrong rate.
+    if (spans.some((s) => s.cut && s.end >= t0 && s.end < t1)) continue
     segs.push({ t0, t1, dUsed, dTH: dT / HOUR, B: busyHours(spans, t0, t1), planStale: changeAt !== undefined && t1 < changeAt })
   }
   return segs

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeF
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
-import { createHistory, type History } from "../src/history.ts"
+import { createHistory, linuxBoot, type History } from "../src/history.ts"
 import type { ModelRef, ProviderState } from "../src/types.ts"
 
 const HOUR = 3_600_000
@@ -882,4 +882,96 @@ test("concurrent recorders on one legacy file migrate it once and keep every row
   const check = new Database(p, { readonly: true })
   expect((check.query("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check).toBe("ok")
   check.close()
+})
+
+// ---- a reboot cuts intervals off (docs/superpowers/specs/2026-12-24-off-hours-design.md) ----
+
+const BOOT_A = "11111111-1111-4111-8111-111111111111"
+const BOOT_B = "22222222-2222-4222-8222-222222222222"
+const mkBoot = (p: string, boot: { id: string; atMs: number } | undefined, instanceId = "inst0000000000001"): History =>
+  createHistory({ path: p, cloudOn: () => true, now: clock, instanceId, maxRunningMs: 2 * HOUR, seeds: { weekly: 3, fiveHour: 8 }, log: () => {}, boot: () => boot })
+const openBusy = (h: History, id: string, atMs: number) =>
+  h.onBusy({ kind: "open", id, sessionID: "ses_abc", providerID: "openai", role: "subagent", atMs })
+const reading = (h: History, usedPct: number, atMs: number) => {
+  nowMs = atMs
+  h.onReading("openai", cloudState({ usedPct, windows: [weeklyWin(usedPct, T0 + 3 * DAY)] }), atMs)
+}
+const busyRow = (p: string, id: string) => rowsOf(p, "busy").find((r) => r.id === id)!
+const bootIdOf = (p: string) => rowsOf(p, "meta").find((r) => r.key === "boot_id")?.value
+
+/** An evening that ends with the machine going off: "early" runs past the crash bound, "late" is cut off. */
+const evening = (p: string, boot: { id: string; atMs: number } | undefined): void => {
+  nowMs = T0
+  const h = mkBoot(p, boot)
+  openBusy(h, "early", T0)
+  openBusy(h, "done", T0)
+  h.onBusy({ kind: "close", id: "done", atMs: T0 + HOUR, reason: "idle" })
+  reading(h, 10, T0 + 3 * HOUR)
+  openBusy(h, "late", T0 + 2.5 * HOUR)
+  h.flushSync() // no close(): the machine just goes off
+}
+
+test("reboot: a new boot id closes what the last boot left open at the last observation, within the crash bound", () => {
+  const p = tmpPath()
+  evening(p, { id: BOOT_A, atMs: T0 - HOUR })
+  expect(bootIdOf(p)).toBe(BOOT_A)
+  const boot = { id: BOOT_B, atMs: T0 + 12 * HOUR }
+  const h = mkBoot(p, boot)
+  nowMs = T0 + 13 * HOUR
+  openBusy(h, "morning", nowMs)
+  h.flushSync()
+  expect(busyRow(p, "late")).toMatchObject({ end_ms: T0 + 3 * HOUR, end_reason: "reboot" })
+  expect(busyRow(p, "early")).toMatchObject({ end_ms: T0 + 2 * HOUR, end_reason: "reboot" }) // start + maxRunning
+  expect(busyRow(p, "done")).toMatchObject({ end_ms: T0 + HOUR, end_reason: "idle" })
+  expect(busyRow(p, "morning")).toMatchObject({ end_ms: null, end_reason: null })
+  expect(bootIdOf(p)).toBe(BOOT_B)
+  h.close()
+})
+
+test("reboot: rows another instance wrote after the boot stay open and are no evidence of the evening", () => {
+  const p = tmpPath()
+  evening(p, { id: BOOT_A, atMs: T0 - HOUR })
+  const old = mkBoot(p, undefined, "inst0000000000002") // an older build: it knows no boot id
+  nowMs = T0 + 12.5 * HOUR
+  openBusy(old, "live", nowMs)
+  reading(old, 12, T0 + 12.6 * HOUR)
+  old.flushSync()
+  const h = mkBoot(p, { id: BOOT_B, atMs: T0 + 12 * HOUR })
+  reading(h, 13, T0 + 13 * HOUR)
+  h.flushSync()
+  expect(busyRow(p, "live")).toMatchObject({ end_ms: null })
+  expect(busyRow(p, "late")).toMatchObject({ end_ms: T0 + 3 * HOUR, end_reason: "reboot" })
+  h.close(); old.close()
+})
+
+test("reboot: a second instance of the same boot closes nothing", () => {
+  const p = tmpPath()
+  const boot = { id: BOOT_A, atMs: T0 - HOUR }
+  evening(p, boot)
+  const h = mkBoot(p, boot, "inst0000000000002")
+  reading(h, 20, T0 + 4 * HOUR)
+  h.flushSync()
+  expect(busyRow(p, "late")).toMatchObject({ end_ms: null })
+  h.close()
+})
+
+test("reboot: the first run only stores the id; an unreadable or malformed one does nothing", () => {
+  const p = tmpPath()
+  evening(p, undefined)
+  expect(bootIdOf(p)).toBeUndefined()
+  for (const boot of [undefined, { id: "not a boot id", atMs: T0 + 12 * HOUR }, { id: BOOT_B, atMs: T0 + 12 * HOUR }]) {
+    const h = mkBoot(p, boot)
+    reading(h, 30, nowMs + HOUR)
+    h.flushSync()
+    h.close()
+    expect(busyRow(p, "late")).toMatchObject({ end_ms: null })
+  }
+  expect(bootIdOf(p)).toBe(BOOT_B)
+})
+
+test("reboot: the machine's own boot is readable here", () => {
+  const boot = linuxBoot()
+  if (process.platform !== "linux") return expect(boot).toBeUndefined()
+  expect(boot!.id).toMatch(/^[0-9a-f-]{36}$/)
+  expect(boot!.atMs).toBeLessThanOrEqual(Date.now())
 })

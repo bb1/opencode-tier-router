@@ -258,8 +258,8 @@ export function calibrationAt(
   const bClauses = [...(bw.sql === "" ? [] : [bw.sql.replace("WHERE ", "")]), "start_ms <= ?"]
   const bParams = [...bw.params, opts.at]
   const busy = db
-    .query(`SELECT provider, role, start_ms, end_ms FROM busy ${bClauses.length ? "WHERE " + bClauses.join(" AND ") : ""} ORDER BY start_ms`)
-    .all(...bParams) as Array<{ provider: string; role: string; start_ms: number; end_ms: number | null }>
+    .query(`SELECT provider, role, start_ms, end_ms, end_reason FROM busy ${bClauses.length ? "WHERE " + bClauses.join(" AND ") : ""} ORDER BY start_ms`)
+    .all(...bParams) as Array<{ provider: string; role: string; start_ms: number; end_ms: number | null; end_reason: string | null }>
   return calibrate({
     readings: readings.map(
       (r): ReadingRow => ({
@@ -272,7 +272,7 @@ export function calibrationAt(
         ...(r.plan_key === null ? {} : { planKey: r.plan_key }),
       }),
     ),
-    busy: busy.map((r): BusyRow => ({ provider: r.provider, role: r.role as BusyRow["role"], startMs: r.start_ms, ...(r.end_ms === null || r.end_ms > opts.at ? {} : { endMs: r.end_ms }) })),
+    busy: busy.map((r): BusyRow => ({ provider: r.provider, role: r.role as BusyRow["role"], startMs: r.start_ms, ...(r.end_ms === null || r.end_ms > opts.at ? {} : { endMs: r.end_ms, ...(r.end_reason === "reboot" ? { cut: true } : {}) }) })),
     now: opts.at,
     maxRunningMs: opts.maxRunningMs,
     seeds: { weekly: DEFAULT_PCT_PER_SLOT_H, fiveHour: DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H },

@@ -419,3 +419,37 @@ test("a pre-migration v1 file renders all-NULL models without migrating it", () 
   check.close()
   expect(cols).toHaveLength(0)
 })
+
+test("--calibration replays a reboot cut exactly as the recorder used it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tier-router-reboot-"))
+  dirs.push(dir)
+  const path = join(dir, "c.sqlite")
+  let at = T0
+  const make = (id: string, bootAt: number) => createHistory({
+    path, cloudOn: () => true, now: () => at, instanceId: "i", maxRunningMs: 2 * HOUR, log: () => {},
+    seeds: { weekly: DEFAULT_PCT_PER_SLOT_H, fiveHour: DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H }, boot: () => ({ id, atMs: bootAt }),
+  })
+  const read = (h: ReturnType<typeof make>, usedPct: number, t: number) => {
+    at = t
+    h.onReading("openai", { kind: "cloud", state: "ok", hasLogin: true, detail: "", windows: [{ name: "weekly", usedPct, resetsAt: T0 + 72 * HOUR }] }, t)
+  }
+  const evening = make("11111111-1111-4111-8111-111111111111", T0 - HOUR)
+  read(evening, 0, T0)
+  evening.onBusy({ kind: "open", id: "x", sessionID: "ses_x", providerID: "openai", role: "subagent", atMs: T0 })
+  read(evening, 4, T0 + HOUR)
+  evening.flushSync()
+  const morning = make("22222222-2222-4222-8222-222222222222", T0 + 10 * HOUR)
+  read(morning, 9, T0 + 11 * HOUR)
+  morning.flushSync()
+  const used = morning.calibration()!["openai"]!.weekly!
+  morning.close()
+  const db = new Database(path, { readonly: true })
+  try {
+    const replay = calibrationAt(db, { at, maxRunningMs: 2 * HOUR })["openai"]!.weekly!
+    expect(replay).toEqual(used)
+    expect(replay.backgroundPctH).toBe(0) // the night taught nothing
+    expect(replay.pctPerSubagentH).toBeCloseTo((4 + 2 * 3) / (1 + 2), 9)
+  } finally {
+    db.close()
+  }
+})

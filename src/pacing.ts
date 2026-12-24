@@ -226,11 +226,14 @@ function landingLine(weekly: WindowPace, providerID: string, hoursLeftNow: numbe
 /**
  * A_W (§2.2): the weekly allowance — the whole slots whose burn puts the provider back on its
  * landing line over the next wave (h clamped to [0.5, PACE_WAVE_H]; mid-week it is the ramp slope
- * plus any deficit, inside the last hour it is exactly "what is left ÷ the time left").
+ * plus any deficit, inside the last hour it is exactly "what is left ÷ the time left"). Work after
+ * the last usable instant but before the reset has the real time to the reset. The wave ends on the
+ * wall clock: a wave that runs into the off-hours does not open the next day's budget.
  */
 function weeklyAllowance(weekly: WindowPace, st: ProviderState, providerID: string, at: number, off: string | undefined): number {
   const hoursLeft = activeMs(at, lastUsable(weekly.resetsAt!, off), off) / HOUR
-  const h = Math.min(Math.max(hoursLeft, LANDING_TOLERANCE_H), PACE_WAVE_H)
+  const waveRoomH = hoursLeft > 0 ? hoursLeft : (weekly.resetsAt! - at) / HOUR
+  const h = Math.min(Math.max(waveRoomH, LANDING_TOLERANCE_H), PACE_WAVE_H)
   const line = landingLine(weekly, providerID, hoursLeft, at + h * HOUR, off)
   return Math.floor(Math.max(0, line - weekly.usedPct) / (weeklyQ(providerID, st) * h))
 }
