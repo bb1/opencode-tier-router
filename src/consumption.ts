@@ -4,6 +4,7 @@
  * this pace. Pure: a snapshot (with each provider's windows) and the options come in, a report comes
  * out. The only time input is `snap.at`. Eligibility is never reimplemented: `choose` decides.
  */
+import { activeMs, addActive, lastUsable } from "./offhours.ts"
 import { BUFFER_RELEASE_MS, choose, fiveHourBuffer, formatReset, scopeApplies } from "./policy.ts"
 import { windowPace, type PaceMode } from "./pacing.ts"
 import { formatModel, isCloud, sameModel, type Entry, type Options, type ProviderState, type Snapshot, type Tier, type UsageWindow } from "./types.ts"
@@ -19,6 +20,7 @@ export type WindowView = UsageWindow & {
   projectedPct?: number // usedPct at the reset at this pace, when ≤ 100
   fullAt?: number // when 100% is reached at this pace, when before the reset
   beforeResetMs?: number // resetsAt − fullAt
+  lastUsableAt?: number // when the off-hours before the reset start, when the reset falls inside them
   targetPct?: number // the pacing target for this window, when it is a pacing window
   mode?: PaceMode // the pacing mode for this window, when it is a pacing window
 }
@@ -70,22 +72,36 @@ const startOf = (w: UsageWindow): number | undefined =>
   w.resetsAt !== undefined && w.lengthMs !== undefined && w.lengthMs > 0 ? w.resetsAt - w.lengthMs : undefined
 
 /**
+ * How a window's time is counted: the hours the machine is on, tonight included when the report runs
+ * during the off-hours. A window without any such hour is counted on the wall clock.
+ * `reaches` is when the use so far, continued at its average rate, comes to `limit`.
+ */
+function clockOf(start: number, resetsAt: number, now: number, off: string | undefined) {
+  const hours = activeMs(start, resetsAt, off, now) > 0 ? off : undefined
+  const span = (a: number, b: number): number => activeMs(a, b, hours, now)
+  return { span, reaches: (limit: number, usedPct: number): number => addActive(now, (limit / usedPct - 1) * span(start, now), hours, now) }
+}
+
+/**
  * elapsed = (now − start) / length; pace = usedPct / (elapsed × 100); projected at reset = usedPct / elapsed.
  * At 100% the window is exhausted; without length or reset it is unknown; under 5% elapsed the pace
  * is not meaningful. A projection over 100% gives the time 100% is reached and how long before the reset.
+ * With off-hours every span is active time (see `clockOf`).
  */
-export function viewWindow(w: UsageWindow, now: number): WindowView {
+export function viewWindow(w: UsageWindow, now: number, off?: string): WindowView {
   const view: WindowView = { ...w, note: "unknown-length" }
+  if (w.resetsAt !== undefined && lastUsable(w.resetsAt, off) < w.resetsAt) view.lastUsableAt = lastUsable(w.resetsAt, off)
   if (w.usedPct >= 100) return { ...view, note: "exhausted" }
   const start = startOf(w)
   if (start === undefined) return view
-  const elapsed = Math.min(1, Math.max(0, (now - start) / w.lengthMs!))
+  const clock = clockOf(start, w.resetsAt!, now, off)
+  const elapsed = Math.min(1, clock.span(start, now) / clock.span(start, w.resetsAt!))
   view.elapsed = elapsed
   if (elapsed < MIN_ELAPSED) return { ...view, note: "just-reset" }
   view.pace = w.usedPct / (elapsed * 100)
   const projected = w.usedPct / elapsed
   if (projected <= 100) return { ...view, note: "projected", projectedPct: projected }
-  const fullAt = start + (100 / w.usedPct) * (now - start)
+  const fullAt = clock.reaches(100, w.usedPct)
   return { ...view, note: "hits-full", fullAt, beforeResetMs: w.resetsAt! - fullAt }
 }
 
@@ -172,12 +188,12 @@ function tierView(tier: Tier, snap: Snapshot, opts: Options): TierView {
   const crossings: Crossing[] = []
   let paced = 0
   for (const w of applicable(st, d.model.id)) {
-    const v = viewWindow(w, now)
+    const v = viewWindow(w, now, opts.offHours)
     if (v.pace === undefined) continue
     paced++
     if (w.usedPct <= 0) continue
     const start = startOf(w)!
-    const at = start + (limit / w.usedPct) * (now - start)
+    const at = clockOf(start, w.resetsAt!, now, opts.offHours).reaches(limit, w.usedPct)
     crossings.push({ w, at, beforeReset: at < w.resetsAt! })
   }
   const view: TierView = { name: tier.name, status: "cloud", model, text: "" }
@@ -210,8 +226,8 @@ function tierView(tier: Tier, snap: Snapshot, opts: Options): TierView {
 export function buildReport(snap: Snapshot, opts: Options): ConsumptionReport {
   const providers: ProviderView[] = Object.entries(snap.providers).map(([id, st]) => {
     const view: ProviderView = { id, kind: st.kind, state: st.state, detail: st.detail, hasLogin: st.hasLogin, windows: (st.windows ?? []).map((w) => {
-      const v = viewWindow(w, snap.at)
-      const pace = windowPace(w, st, snap.at, id)
+      const v = viewWindow(w, snap.at, opts.offHours)
+      const pace = windowPace(w, st, snap.at, id, opts.offHours)
       return pace === undefined ? v : { ...v, targetPct: pace.targetPct, mode: pace.mode }
     }) }
     if (st.usedPct !== undefined) view.usedPct = st.usedPct
@@ -226,7 +242,7 @@ export function buildReport(snap: Snapshot, opts: Options): ConsumptionReport {
   })
   const tierOpts = { ...opts, cloud: snap.cloud }
   const tiers = Object.values(opts.tiers).map((t) => tierView(t, snap, tierOpts))
-  return { at: snap.at, cloud: snap.cloud, providers, tiers, notes: [...NOTES] }
+  return { at: snap.at, cloud: snap.cloud, providers, tiers, notes: opts.offHours === undefined ? [...NOTES] : [...NOTES, `Pace and runway leave out the off-hours ${opts.offHours}, when the machine is normally off.`] }
 }
 
 const pct = (n: number): string => `${Math.round(n)}%`
@@ -235,7 +251,7 @@ const paceText = (p: number): string => `${Number(p.toPrecision(2))}x`
 
 function windowCells(w: WindowView, now: number): string[] {
   const cells = [`${pct(w.usedPct)} used`]
-  if (w.resetsAt !== undefined) cells.push(`resets ${formatReset(w.resetsAt, now)} (in ${formatDuration(w.resetsAt - now)})`)
+  if (w.resetsAt !== undefined) cells.push(`resets ${formatReset(w.resetsAt, now)} (in ${formatDuration(w.resetsAt - now)}${w.lastUsableAt === undefined ? "" : `, last usable ${formatReset(w.lastUsableAt, now)}`})`)
   switch (w.note) {
     case "exhausted":
       cells.push(w.resetsAt !== undefined ? `exhausted until ${formatReset(w.resetsAt, now)}` : "exhausted")

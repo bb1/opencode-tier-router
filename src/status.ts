@@ -1,3 +1,4 @@
+import { windDownLine } from "./offhours.ts"
 import { pacingReport, pacingText } from "./pacing.ts"
 import { choose, formatReset } from "./policy.ts"
 import { formatModel, slotsOf, type Options, type ProviderState, type Snapshot } from "./types.ts"
@@ -60,8 +61,11 @@ function providerParts(name: string, st: ProviderState, at: number, opts: Option
   return parts
 }
 
-/** The status with the PACE block appended; untouched when cloud is off (no pacing without cloud). */
+/**
+ * The status with the PACE block appended (none when cloud is off: no pacing without cloud), then the
+ * wind-down line near and during the off-hours, cloud or not: local work stops with the machine too.
+ */
 export function withPacing(status: string, snap: Snapshot, opts: Options): string {
-  if (!snap.cloud) return status
-  return `${status}\n${pacingText(pacingReport(snap, opts), snap)}`
+  const windDown = windDownLine(snap.at, opts.offHours)
+  return [status, ...(snap.cloud ? [pacingText(pacingReport(snap, opts), snap)] : []), ...(windDown === undefined ? [] : [windDown])].join("\n")
 }

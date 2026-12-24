@@ -290,3 +290,50 @@ test("attribution: running and stream counts stay out of the consumption report"
   })
   expect(formatReport(buildReport(attributed, opts))).toBe(formatReport(buildReport(plain, opts)))
 })
+
+// ---- off-hours: the machine is off 23:00-08:00 ----
+
+const NIGHT = "23:00-08:00"
+const local = (day: number, h: number, m = 0): number => new Date(2026, 11, day, h, m).getTime()
+const until = (name: string, usedPct: number, resetsAt: number, lengthMs: number): UsageWindow => ({ name, usedPct, resetsAt, lengthMs })
+
+test("off-hours: elapsed, pace and the crossing count the hours the machine is on (measured 2026-12-23)", () => {
+  // Claude weekly 46.2% at Wed 19:40, window Tue 03:00 to Tue 03:00: 26h40 of 105 usable hours gone.
+  const w = until("weekly", 46.2, local(29, 3), WEEK)
+  const v = viewWindow(w, local(23, 19, 40), NIGHT)
+  expect(v.elapsed).toBeCloseTo((26 + 2 / 3) / 105, 9)
+  expect(v.note).toBe("hits-full")
+  expect(new Date(v.fullAt!).getHours()).toBeGreaterThanOrEqual(8)
+  expect(new Date(v.fullAt!).getHours()).toBeLessThan(23)
+  expect(v.lastUsableAt).toBe(local(28, 23))
+  expect(viewWindow(w, local(23, 19, 40)).lastUsableAt).toBeUndefined()
+
+  const at = local(23, 19, 40)
+  const tiers = { orchestrator: { models: [{ model: "claude-agent/opus#high", ceiling: 80 }], fallback: ["basalt/q"] } }
+  const s = (): Snapshot => ({ at, cloud: true, providers: { "claude-agent": cloud([w]), basalt: p("local", "ok") } })
+  const asleep = tierOf(buildReport(s(), options(tiers, { offHours: NIGHT })), "orchestrator")
+  expect(asleep.crossesAt!).toBeGreaterThan(local(25, 9))
+  expect(asleep.crossesAt!).toBeLessThan(local(25, 9, 20))
+  const always = tierOf(buildReport(s(), options(tiers)), "orchestrator")
+  expect(always.crossesAt!).toBeLessThan(local(25, 2)) // what it said before: the middle of the night
+})
+
+test("off-hours: the report names the last usable hour of a night reset and what the pace counts", () => {
+  const at = local(24, 12)
+  const s: Snapshot = { at, cloud: true, providers: { "claude-agent": cloud([until("weekly", 20, local(29, 3), WEEK)]), openai: cloud([until("weekly", 20, local(28, 12), WEEK)]) } }
+  const out = formatReport(buildReport(s, options({}, { offHours: NIGHT })))
+  expect(out).toMatch(/claude-agent .*resets Tue 03:00 \(in 4d 15h, last usable Mon 23:00\)/)
+  expect(out).toMatch(/openai .*resets Mon 12:00 \(in 4d 0h\)/)
+  expect(out).toContain("Pace and runway leave out the off-hours 23:00-08:00")
+  expect(formatReport(buildReport(s, options({})))).not.toContain("off-hours")
+})
+
+test("off-hours: a window that lies wholly in the night still gives finite numbers", () => {
+  const w = until("5-hour", 30, local(25, 5, 30), H5) // 00:30-05:30
+  const during = viewWindow(w, local(25, 2), NIGHT) // working late: the machine is on, so the wall clock counts
+  expect(during.elapsed).toBeCloseTo(0.3, 9)
+  expect(during.projectedPct).toBeCloseTo(100, 6)
+  const stale = viewWindow(w, local(25, 8, 30), NIGHT) // read before its refresh the next morning
+  expect(stale.elapsed).toBe(1)
+  expect(stale.pace).toBeCloseTo(0.3, 9)
+})

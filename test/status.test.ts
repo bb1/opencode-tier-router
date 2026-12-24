@@ -186,3 +186,14 @@ test("attribution: without stream counts the existing rendering is unchanged", (
   const out = formatStatus(s, o, [], 0)
   expect(out).toMatch(/^basalt\s+ok\s+running 2\/2 \(host\)$/m)
 })
+
+test("withPacing ends with the wind-down line near and during the off-hours, cloud on or off", () => {
+  const { options: o } = parseOptions({ offHours: "23:00-08:00", tiers: {} })
+  const local = (h: number, m = 0): number => new Date(2026, 11, 28, h, m).getTime()
+  for (const cloud of [true, false]) {
+    const last = (at: number) => withPacing("status", { at, cloud, providers: {} }, o).split("\n").at(-1)!
+    expect(last(local(21, 59))).not.toContain("Off-hours")
+    expect(last(local(22))).toStartWith("Off-hours start at 23:00")
+    expect(last(local(23, 30))).toStartWith("Off-hours since 23:00")
+  }
+})

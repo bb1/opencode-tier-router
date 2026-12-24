@@ -99,6 +99,7 @@ const ORCHESTRATOR_PROTOCOL =
   "a local slot with room (its running count below its M), or cloud-bound work up to the total cloud slots the PACE block states — that total is your whole cloud signal; you do not choose or reason about providers, the router places each cloud subagent for you. " +
   "When capacity is exhausted, wait for the next completion before dispatching more; when the plan has nothing left to delegate, stop and report. " +
   "CONSERVE never means stop: local lanes keep running — dispatch local subagents while their slots have room — and only optional cloud-bound work is deferred. Never drop a required gate or downgrade required expertise. " +
+  "When `router_status` says off-hours are near or have begun, dispatch only short tasks; list what is left for the user instead of starting it, unless they ask you to go on. " +
   "You make no budget calculations yourself."
 
 /**
