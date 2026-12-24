@@ -534,3 +534,104 @@ test("pacingText contains the PACE header, one line per provider, and the concur
   expect(text).toContain("Recheck")
   expect(text).not.toContain("basalt:") // local providers are not consumption lines
 })
+
+// ---- off-hours: the machine is off 23:00-08:00 (docs/superpowers/specs/2026-12-24-off-hours-design.md) ----
+
+const nightOpts = parseOptions({ offHours: "23:00-08:00", tiers: {} }).options
+/** Local time in December 2026; the 29th is a Tuesday. */
+const local = (day: number, h: number, m = 0): number => new Date(2026, 11, day, h, m).getTime()
+const TUE_3 = local(29, 3) // Claude's real weekly reset: Tue 03:00, last usable Mon 23:00
+const weeklyTo = (usedPct: number, resetsAt: number): UsageWindow => ({ name: "weekly", usedPct, resetsAt, lengthMs: WEEK })
+const fiveTo = (usedPct: number, resetsAt: number): UsageWindow => ({ name: "5-hour", usedPct, resetsAt, lengthMs: 5 * HOUR })
+const nightly = (id: string, st: Partial<ProviderState>, at: number, opts: Options = nightOpts) =>
+  pacingReport(snap({ [id]: cloud({ readAtMs: at, ...st }) }, { at }), opts)
+const weeklyOf = (r: PacingReport, id: string) => {
+  const p = r.providers[id]!
+  return p.status === "paced" ? p.windows.find((w) => w.name === "weekly")! : fail()
+}
+
+test("off-hours: the weekly target is flat overnight, 80 a day before the last usable hour and 100 there", () => {
+  const target = (at: number) => weeklyOf(nightly("openai", { windows: [weeklyTo(0, TUE_3)] }, at), "openai").targetPct
+  expect(target(local(24, 23))).toBeCloseTo(target(local(25, 8)), 9)
+  expect(target(local(25, 3))).toBeCloseTo(target(local(25, 8)), 9)
+  expect(target(local(27, 23))).toBeCloseTo(80, 9)
+  expect(target(local(28, 8))).toBeCloseTo(80, 9)
+  expect(target(local(28, 15, 30))).toBeCloseTo(90, 9) // half of the final day's 15 hours
+  expect(target(local(28, 23))).toBe(100)
+  expect(target(local(29, 1))).toBe(100)
+  // Mid-ramp: S = Tue 22nd 03:00; 5 active days and 15 h to Sun 27th 23:00 = 90 active hours.
+  expect(target(local(24, 8))).toBeCloseTo((80 * 30) / 90, 9)
+})
+
+test("off-hours: daysLeft and burst follow the last usable hour, not the reset", () => {
+  const w = (at: number) => weeklyOf(nightly("openai", { windows: [weeklyTo(50, TUE_3)] }, at), "openai")
+  expect(w(local(27, 22)).daysLeft).toBe(2)
+  expect(w(local(27, 22)).mode).toBe("normal")
+  expect(w(local(27, 23, 30)).daysLeft).toBe(1) // 27.5 h to the reset, but the last day has begun
+  expect(w(local(27, 23, 30)).mode).toBe("burst")
+  expect(w(local(28, 8)).daysLeft).toBe(1)
+  expect(w(local(28, 8)).mode).toBe("burst")
+})
+
+test("off-hours: claude's reserve releases in the last 3 usable hours, not at 00:00 with the machine off", () => {
+  // Q = 1 and a tiny Q5, so the weekly allowance alone sets the slots; 79% used, landing limit 80.
+  const slots = (at: number, opts: Options) =>
+    nightly("claude-agent", { usedPct: 79, burn: burnOf(1, 0.2), windows: [fiveTo(0, at + 5 * HOUR), weeklyTo(79, TUE_3)] }, at, opts).slots["claude-agent"]
+  expect(slots(local(28, 19, 59), nightOpts)).toBe(1) // (80 − 79) / 1
+  expect(slots(local(28, 20), nightOpts)).toBeGreaterThan(10)
+  expect(slots(local(28, 20), baseOpts)).toBe(1) // today: still 7 hours to the reset
+})
+
+test("off-hours: a 5-hour window that runs into the night spends its room in the hours left", () => {
+  // claude cap 80, Q5 = 20, fresh window 22:20-03:20: 40 usable minutes → floor(80 / (20 × 2/3)) = 6; on the wall clock 0 → 1.
+  const at = local(28, 22, 20)
+  const st = { usedPct: 0, burn: burnOf(0.01, 20), windows: [fiveTo(0, local(29, 3, 20)), weeklyTo(0, TUE_3)] }
+  expect(nightly("claude-agent", st, at).slots["claude-agent"]).toBe(6)
+  expect(nightly("claude-agent", st, at, baseOpts).slots["claude-agent"]).toBe(1)
+  // Without an active window one would start now: at 21:00 only 2 of its 5 hours are usable → floor(80 / 40) = 2.
+  const none = { usedPct: 0, burn: burnOf(0.01, 20), windows: [weeklyTo(0, TUE_3)] }
+  expect(nightly("claude-agent", none, local(28, 21)).slots["claude-agent"]).toBe(2)
+})
+
+test("off-hours: the 5-hour projection looks no further than the usable hours", () => {
+  // 40% at 21:00 rising 20%/h, reset 01:00: 4 h → 110 (conserve); only 2 h are usable → 70.
+  const at = local(24, 21)
+  const st = { usedPct: 40, windows: [fiveTo(40, local(25, 1))], windowBaselines: { "5-hour": { usedPct: 30, readAtMs: at - HOUR / 2, resetsAt: local(25, 1) } } }
+  const mode = (opts: Options) => { const p = nightly("openai", st, at, opts).providers["openai"]!; return p.status === "paced" ? p.mode : fail() }
+  expect(mode(baseOpts)).toBe("conserve")
+  expect(mode(nightOpts)).toBe("normal")
+})
+
+test("off-hours: late work is paced as before, never blocked and never handed the whole window at once", () => {
+  // 23:30, window 22:20-03:20: the machine is evidently on, so C5 uses the 3h50 to the reset: floor(80 / (4 × 3.83)) = 5.
+  const at = local(24, 23, 30)
+  const st = (weeklyUsed: number) => ({ usedPct: weeklyUsed, burn: burnOf(0.01, 4), windows: [fiveTo(0, local(25, 3, 20)), weeklyTo(weeklyUsed, TUE_3)] })
+  expect(nightly("claude-agent", st(0), at).slots["claude-agent"]).toBe(5)
+  for (const used of [0, 20, 40, 60, 79]) {
+    for (let h = 0; h <= 9; h += 0.25) {
+      expect(nightly("claude-agent", st(used), local(24, 23) + h * HOUR).slots["claude-agent"]).toBeGreaterThanOrEqual(1)
+    }
+  }
+})
+
+test("off-hours simulation: a week with the nights off lands at the last usable hour", () => {
+  // openai (landing 100), resetting Tue 03:00. 10-minute steps, burning only while the machine is on.
+  const STEP = 10 * 60_000
+  const simulate = (q: number) => {
+    let used = 0
+    let exhaustedAt: number | undefined
+    for (let at = local(22, 8); at < local(28, 23); at += STEP) {
+      const h = new Date(at).getHours()
+      if (h >= 23 || h < 8) continue
+      const r = nightly("openai", { usedPct: used, burn: burnOf(q, 0.2), windows: [fiveTo(0, at + 5 * HOUR), weeklyTo(used, TUE_3)] }, at)
+      if (weeklyOf(r, "openai").mode !== "conserve") used = Math.min(100, used + r.slots["openai"]! * q * (STEP / HOUR))
+      if (used >= 100 && exhaustedAt === undefined) exhaustedAt = at
+    }
+    return { used, exhaustedAt }
+  }
+  for (const q of [0.25, 1, 3]) {
+    const s = simulate(q)
+    expect(s.used).toBeGreaterThanOrEqual(98)
+    if (s.exhaustedAt !== undefined) expect(s.exhaustedAt).toBeGreaterThanOrEqual(local(28, 22))
+  }
+})
