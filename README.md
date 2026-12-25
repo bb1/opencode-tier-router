@@ -4,6 +4,8 @@
 
 An [OpenCode](https://opencode.ai) plugin that adds models such as `tier/junior`, `tier/mid` and `tier/senior`. For each prompt it reads your providers' live limits and hands the session to a real model that has room.
 
+Tier names are your own: every key under `tiers` becomes a `tier/<name>` model. The names here are only examples.
+
 ```mermaid
 flowchart LR
     A["Agent on<br/>tier/senior"] --> R{"Tier router<br/>reads live limits"}
