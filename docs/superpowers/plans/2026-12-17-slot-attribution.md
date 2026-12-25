@@ -209,7 +209,7 @@ export function eventStream(deps: {
 **Interfaces:**
 - Consumes: everything above. Produces: the evidence record.
 
-- [ ] **Step 1: Verify against the real host** — outside the corridor quiet window (22:50–01:00 Europe/Berlin; check the clock first): a throwaway Bun script in `/tmp/opencode/` that builds an `eventStream` pointed at `http://192.168.0.101:18020/api/events` with `providerID: "corridor-inference"` and prints `counts()` every second for ~20 s while a request is made to the host through the llama-swap port with a plain `curl` (UA `curl/...` → must NOT count as ours) — then confirm `ours` stays 0 for the curl request and `total` rises while it runs. (The OpenCode-traffic case is already proven by the live logs' `opencode/latest/2.5.1/cli` UA; a real OpenCode request during the window would show `ours ≥ 1`.)
+- [ ] **Step 1: Verify against the real host** — outside the corridor quiet window (22:50–01:00 local time; check the clock first): a throwaway Bun script in `/tmp/opencode/` that builds an `eventStream` pointed at `http://192.168.1.20:18020/api/events` with `providerID: "corridor-inference"` and prints `counts()` every second for ~20 s while a request is made to the host through the llama-swap port with a plain `curl` (UA `curl/...` → must NOT count as ours) — then confirm `ours` stays 0 for the curl request and `total` rises while it runs. (The OpenCode-traffic case is already proven by the live logs' `opencode/latest/2.5.1/cli` UA; a real OpenCode request during the window would show `ours ≥ 1`.)
 - [ ] **Step 2: Run `scripts/consumption.ts` live** (from the working tree) and confirm the report's numbers are sane and unchanged in shape (cloud windows, pace, targets) — the owner's "correct numbers" check.
 - [ ] **Step 3: Also verify** the quiet-gate code path against the real host only if the current time is within ~2 minutes of the window start — otherwise rely on the unit tests (never manufacture a request inside the window).
 - [ ] **Step 4: Record** the findings in `test/live/README.md` under a new "Slot attribution, 2026-12-17" section: endpoint, observed frames, curl-vs-opencode classification result, consumption-script output, cleanup confirmed.
@@ -219,7 +219,7 @@ export function eventStream(deps: {
 
 ## Release (separate, owner-triggered — NOT part of this plan's tasks)
 
-Merge to main, tag (v0.8.0 candidate), push, move the pinned copy, then the owner-timed config switch: corridor `slots` 1 → 2 and `hostStatus.corridor-inference` → `{ "url": "http://192.168.0.101:18020/api/events", "kind": "events" }`.
+Merge to main, tag (v0.8.0 candidate), push, move the pinned copy, then the owner-timed config switch: corridor `slots` 1 → 2 and `hostStatus.corridor-inference` → `{ "url": "http://192.168.1.20:18020/api/events", "kind": "events" }`.
 ---
 
 ## Addendum — Task 8 (post-plan, owner-reported): config propagation

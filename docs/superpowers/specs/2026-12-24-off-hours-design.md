@@ -1,12 +1,10 @@
 # Off-hours: pacing around a machine that sleeps at night: design
 
-**Live window: `22:30-08:00`** (owner, 2026-12-24, at release). The examples below keep the 23:00 the design was worked out with.
-
 **Status.** Owner-approved in conversation, 2026-12-24 ("Let's implement it"). Three refinements after approval, marked **(R)** below. Architect gate 2026-12-24: approved with changes, folded in and marked **(A)**.
 
 ## Intent
 
-The dev machine (which also hosts basalt) is off about 23:00-08:00. All OpenCode work stops then, cloud work included. The forecast assumed a machine that runs 24/7. Owner: "It should not be hard enforced but we may have to plan around it."
+The dev machine (which also hosts basalt) is off overnight; the examples use 23:00-08:00. All OpenCode work stops then, cloud work included. The forecast assumed a machine that runs 24/7. Owner: "It should not be hard enforced but we may have to plan around it."
 
 What was wrong, measured 2026-12-23:
 - Claude's weekly window resets Tue 03:00, so its reserve release (80→100% in the last 3 hours) opened at 00:00, with the machine off.

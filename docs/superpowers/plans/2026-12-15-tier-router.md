@@ -524,7 +524,7 @@ Go-ahead given by the user on 2026-12-15 with two conditions: it must be reversi
 
 **Files:**
 - Modify: `~/.config/opencode/opencode.jsonc` (`plugins`, `agents`, the agent comment block)
-- Create: `docs/migration-2026-12-15.md` in the repo (what changed, how to roll back)
+- Create: the migration log, not in this repo (what changed, how to roll back)
 
 Tier lists as configured:
 
@@ -555,7 +555,7 @@ orchestrator: claude-agent/opus#high (ceiling 90), openai/gpt-6.3-astra#medium (
 - [x] **Step 3: Validate** as in phase 1.
 - [x] **Step 4: Live check.** In a fresh session: one dispatch each to `junior`, `mid`, `senior`, `principal`, `architect`, `qa`; record the six routing lines. Check the server log for plugin errors and that sessions already running kept their models.
 - [x] **Step 5: Remove** the `tier-canary` agent.
-- [x] **Step 6: Write** `docs/migration-2026-12-15.md` (before and after agent lists, the inventory hits, what each phase changed, rollback: restore the backup). Commit and push.
+- [x] **Step 6: Write** the migration log (not in this repo) (before and after agent lists, the inventory hits, what each phase changed, rollback: restore the backup). Commit and push.
 
 #### Phase 3: clean up (on the user's word, when nothing is running)
 

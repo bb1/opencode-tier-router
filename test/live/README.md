@@ -288,14 +288,14 @@ The `hostStatus` wiring in `index.ts` (one source per local provider that sets `
 
 **Real-host verification (same day, 13:35 CET — outside the corridor quiet window).** The plugin's `hostStatusSource` was pointed at the live endpoints and its busy count compared with the raw body, one fetch per host so nothing races:
 
-- basalt `http://100.116.4.29:18080/slots` (kind `slots`): the plugin reads **4**, matching the raw array (6 slots, 4 with `is_processing: true` — a genuinely busy host, this very session among them).
-- corridor-inference `http://192.168.0.101:5805/health` (kind `queue`): the plugin reads **0**, matching the raw `{"waiting":0,"running":false,"max_queue":4}` (idle at check time).
+- basalt `http://192.168.1.10:18080/slots` (kind `slots`): the plugin reads **4**, matching the raw array (6 slots, 4 with `is_processing: true` — a genuinely busy host, this very session among them).
+- corridor-inference `http://192.168.1.20:5805/health` (kind `queue`): the plugin reads **0**, matching the raw `{"waiting":0,"running":false,"max_queue":4}` (idle at check time).
 
 So the `slots` kind is confirmed against a real non-zero reading and the `queue` kind against the real idle shape; the non-zero `queue` path is covered by the unit and sink checks above. Putting `hostStatus` into `~/.config/opencode/opencode.jsonc` — and seeing `(host)` in the live `router_status` — is a release-time step the controller does; the plugin side is verified here.
 
 ## Slot attribution, 2026-12-18
 
-The event-stream attribution was verified end to end against the live llama-swap on gpu-101 (`http://192.168.0.101:18020/api/events`), with a throwaway script driving the real `eventStream` from the working tree. (gpu-101 had been unreachable overnight — ping, `:18020` and `:5805` all dead, tailnet peer down — and was back up by 07:45 CET, outside the quiet window.)
+The event-stream attribution was verified end to end against the live llama-swap on the corridor host (`http://192.168.1.20:18020/api/events`), with a throwaway script driving the real `eventStream` from the working tree. (the corridor host had been unreachable overnight — ping, `:18020` and `:5805` all dead — and was back up by 07:45 CET, outside the quiet window.)
 
 - **Connect + baseline**: the stream connected and reported `{"ours": 0, "total": 1}` — a real snapshot from the host.
 - **Phase 1, curl**: a small chat completion through llama-swap with `curl` (UA `curl/*`, model `qwen4-35B-A3B-1M` picked from the six listed models) showed up as **total rising (1 → 2 → 3) while `ours` stayed 0** — other clients' traffic never counts against the router's budget.
@@ -310,7 +310,7 @@ The quiet-window close/reconnect was not exercised live (verified at 07:45, far 
 
 After the release (merge → tag v0.8.0 → push → pin moved to `8d1600f`) and the config
 switch (corridor `slots` 1 → 2, `hostStatus["corridor-inference"]` →
-`http://192.168.0.101:18020/api/events` `kind: "events"`; backup
+`http://192.168.1.20:18020/api/events` `kind: "events"`; backup
 `opencode.jsonc.bak-2026-12-18`):
 
 - The config edit triggered the generation swap at 09:01:24Z ("loading plugin" lines in the
@@ -343,8 +343,7 @@ hosts, and each instance opens its own event stream.** Evidence:
   corridor) — so stream count = setup-call count.
 - Every reload burst logs one "loading plugin" line per location instance: 3 lines at 08:30Z,
   4 at 09:00:49Z, 4 at 09:01:24Z — matching the socket count (4) observed minutes later.
-- Log forensics show the service hosts many directories (stromvertrag.deals, /home/bb1,
-  /mnt/g/Apps/basalt, a Baldur's Gate install, /tmp/opencode, scratchpads); the global config
+- Log forensics show the service hosts many directories (projects, the home directory, scratchpads); the global config
   loads the plugin for each.
 - If locations shared one module instance, the `activeStreams` registry (keyed provider+url)
   would have deduplicated overlapping streams — the four coexisting streams prove separate

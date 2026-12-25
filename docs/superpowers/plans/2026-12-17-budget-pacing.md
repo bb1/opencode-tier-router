@@ -176,4 +176,4 @@ Using the established isolated-instance pattern (fake limit-source plugin copy o
 
 ### Task 8: Release and verify (controller — not an implementer)
 
-Merge `feat/budget-pacing` (fast-forward) into `main`, run `bun test`, tag `v0.4.0`, move the pinned copy (`git checkout --detach v0.4.0`, `bun install --production`), confirm `router_status` shows the PACE block against the live readings, confirm no plugin errors in the log, and record in `docs/migration-2026-12-15.md` (no config change ships with this release; note the buffer gate's effect on the existing ceilings).
+Merge `feat/budget-pacing` (fast-forward) into `main`, run `bun test`, tag `v0.4.0`, move the pinned copy (`git checkout --detach v0.4.0`, `bun install --production`), confirm `router_status` shows the PACE block against the live readings, confirm no plugin errors in the log, and record in the migration log (not in this repo) (no config change ships with this release; note the buffer gate's effect on the existing ceilings).

@@ -208,24 +208,24 @@ test("hostStatus: default is {}", () => {
 
 test("hostStatus: valid { url, kind } entries are kept", () => {
   const { options, errors } = parseOptions({
-    hostStatus: { basalt: { url: "http://100.116.4.29:18080/slots", kind: "slots" }, "corridor-inference": { url: "https://h:5805/health", kind: "queue" } },
+    hostStatus: { basalt: { url: "http://192.168.1.10:18080/slots", kind: "slots" }, "corridor-inference": { url: "https://h:5805/health", kind: "queue" } },
     tiers: {},
   })
   expect(errors).toEqual([])
   expect(options.hostStatus).toEqual({
-    basalt: { url: "http://100.116.4.29:18080/slots", kind: "slots" },
+    basalt: { url: "http://192.168.1.10:18080/slots", kind: "slots" },
     "corridor-inference": { url: "https://h:5805/health", kind: "queue" },
   })
 })
 
 test("hostStatus: kind events is kept (the llama-swap in-flight event stream)", () => {
   const { options, errors } = parseOptions({
-    hostStatus: { "corridor-inference": { url: "http://192.168.0.101:18020/api/events", kind: "events" } },
+    hostStatus: { "corridor-inference": { url: "http://192.168.1.20:18020/api/events", kind: "events" } },
     tiers: {},
   })
   expect(errors).toEqual([])
   expect(options.hostStatus).toEqual({
-    "corridor-inference": { url: "http://192.168.0.101:18020/api/events", kind: "events" },
+    "corridor-inference": { url: "http://192.168.1.20:18020/api/events", kind: "events" },
   })
   // and an unknown kind names all three
   const { errors: unknownErrors } = parseOptions({ hostStatus: { basalt: { url: "http://h/s", kind: "nope" } }, tiers: {} })

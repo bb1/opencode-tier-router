@@ -24,7 +24,7 @@
 - Corridor `slots` stays **1** (already done, 2026-12-21). The Hermes/external-client headroom **is** the existing undercounting of "our" slots via the events endpoint — no new pacing/hoststatus code.
 - Orchestrator does not reason about providers: it dispatches to the slot count the PACE block states; the router places each subagent by headroom.
 - Code style: double-quoted strings, no semicolons, ` + ` string concatenation (see `src/pacing.ts`, `src/wiring.ts`).
-- Verification is `bun test` and `bunx tsc --noEmit` only. **Do not restart the OpenCode service**; the live svd orchestrator runs against the current instance.
+- Verification is `bun test` and `bunx tsc --noEmit` only. **Do not restart the OpenCode service**; a live orchestrator runs against the current instance.
 - Config edits live outside the repo: back up `~/.config/opencode/opencode.jsonc` before editing and do not `git` them.
 
 ## Review Focus

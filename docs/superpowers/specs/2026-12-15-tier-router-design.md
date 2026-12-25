@@ -117,7 +117,7 @@ this session".
   "qa-deep":   { "mode": "subagent", "model": "tier/principal" }
 },
 "plugins": [{
-  "package": "/home/bb1/code/opencode-tier-router",
+  "package": "/path/to/opencode-tier-router",
   "options": {
     "cloud": true,
     "overflow": { "provider": "openrouter", "dailyCapUSD": 10 },

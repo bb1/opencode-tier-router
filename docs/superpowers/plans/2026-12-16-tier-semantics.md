@@ -113,4 +113,4 @@
 
 ### Task 6: Release and migrate (controller)
 
-Done by the controller, not an implementer: merge `feat/tier-semantics` (fast-forward) into `main`, run `bun test`, tag `v0.3.0`, move the pinned copy, back up `opencode.jsonc` (`.bak-2026-12-16-5`), rewrite `options.tiers` to the target table in the spec addendum, `check-tiers` must end `RESULT: valid`, `router_status` shows every tier resolving, one dispatch per tier, no plugin ERROR in the log. Record in `docs/migration-2026-12-15.md`.
+Done by the controller, not an implementer: merge `feat/tier-semantics` (fast-forward) into `main`, run `bun test`, tag `v0.3.0`, move the pinned copy, back up `opencode.jsonc` (`.bak-2026-12-16-5`), rewrite `options.tiers` to the target table in the spec addendum, `check-tiers` must end `RESULT: valid`, `router_status` shows every tier resolving, one dispatch per tier, no plugin ERROR in the log. Record in the migration log (not in this repo).

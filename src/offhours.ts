@@ -1,6 +1,6 @@
 /**
  * Off-hours: the daily local-time window in which the dev machine is normally off (owner,
- * 2026-12-24: 22:30-08:00, "not hard enforced"). Nothing runs then, cloud work included, so
+ * 2026-12-24: "not hard enforced"). Nothing runs then, cloud work included, so
  * a forecast must count the hours the machine is on. Advisory only: pacing, the runway report and
  * the wind-down line read it, routing never does. Unlike `quietHours` (src/quiet.ts, a hard "never
  * touch this host"), an unreadable window means no off-hours.

@@ -1,6 +1,6 @@
 # Orchestrator delegation enforcement and the backlog loop: design
 
-Status: approved by the owner ("Do that", 2026-12-19). Source: the owner's observation of the svd-orchestrator session on 2026-12-19 — the orchestrator explored the codebase itself (42.8M input tokens by 07:22 UTC) while child capacity sat idle between dispatch waves, and delegation stopped between waves even though local slots were free.
+Status: approved by the owner ("Do that", 2026-12-19). Source: the owner's observation of an orchestrator session on 2026-12-19 — the orchestrator explored the codebase itself (42.8M input tokens by 07:22 UTC) while child capacity sat idle between dispatch waves, and delegation stopped between waves even though local slots were free.
 
 ## Intent
 
@@ -60,7 +60,7 @@ Exact wording (concise, imperative, the existing protocol's voice) and test asse
 
 ## Addendum 2026-12-19: CONSERVE keeps local lanes running
 
-Owner clarification after the first live run: the svd orchestrator read the protocol's CONSERVE
+Owner clarification after the first live run: the orchestrator read the protocol's CONSERVE
 sentence ("In CONSERVE, defer optional work even when capacity is free") as a stop sign and idled
 the local board. CONSERVE never means stop: it means local lanes keep running — the owner's working
 level is 3-4 local subagents on the qwen lanes — and only optional cloud-bound work is deferred.

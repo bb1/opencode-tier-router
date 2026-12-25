@@ -15,7 +15,7 @@
 - Non-orchestrator context-entry text stays byte-identical: the exact-match tests at `test/wiring.test.ts:131-150` and `:175-181` must keep passing untouched.
 - The protocol text is static guidance: no budget figures, no provider-specific data, no invented signals. Every signal it names must exist: `router_status` prints `running N/M` per provider with slots (`src/status.ts:45-53`) and the PACE block states the cloud concurrency (`src/pacing.ts:158-161`).
 - Code style of `src/wiring.ts`: double-quoted strings, no semicolons, ` + ` concatenation across lines.
-- Verification is `bun test` and `bunx tsc --noEmit` only. **Do not restart the OpenCode service**: svd orchestrator sessions are running against the live instance; the new text reaches sessions only at the next plugin load / routing, which is fine.
+- Verification is `bun test` and `bunx tsc --noEmit` only. **Do not restart the OpenCode service**: orchestrator sessions are running against the live instance; the new text reaches sessions only at the next plugin load / routing, which is fine.
 - Do the work in a git worktree created via the `superpowers:using-git-worktrees` skill.
 
 ## Review Focus

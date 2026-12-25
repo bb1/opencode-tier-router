@@ -10,10 +10,10 @@ The router's slot counts only see sessions it routed. Sessions opened directly o
 
 | Host | Endpoint | Busy signal |
 |---|---|---|
-| basalt (`100.116.4.29:18080`) | `GET /slots` | array of 6 slots; busy = count of `is_processing === true`. `GET /metrics` also carries `running`/`preempted`. |
-| corridor-inference (`192.168.0.101:5805`, seppia direct, bypasses llama-swap `:18020`) | `GET /health` (no auth) | `{"waiting": n, "running": bool, "max_queue": 4}`; busy = `(running ? 1 : 0) + waiting` — with the cap at 1, any activity means busy. |
+| basalt (`192.168.1.10:18080`) | `GET /slots` | array of 6 slots; busy = count of `is_processing === true`. `GET /metrics` also carries `running`/`preempted`. |
+| corridor-inference (`192.168.1.20:5805`, seppia direct, bypasses llama-swap `:18020`) | `GET /health` (no auth) | `{"waiting": n, "running": bool, "max_queue": 4}`; busy = `(running ? 1 : 0) + waiting` — with the cap at 1, any activity means busy. |
 
-Corridor's `:5805` is the seppia engine port (infra-inventory `hosts/gpu-101/llama-swap.md`, "LAN bind for metrics" 2026-12-13). The llama-swap port `:18020` stays the liveness probe target; `:5805` is only read for status.
+Corridor's `:5805` is the seppia engine port. The llama-swap port `:18020` stays the liveness probe target; `:5805` is only read for status.
 
 ## Design
 

@@ -6,10 +6,10 @@ Status: short design, pending owner approval. Agreed in conversation 2026-12-17:
 
 `slots` is the router's budget for its own sessions. Today the cap counts everything the host reports busy — so one hermes session on corridor (cap 1) blocks all dev sessions, which is not what the owner wants: "If there is 1 hermes session I would still allow a dev session. But I want to keep the max to 2 sessions and always need room for hermes." The router needs to know which host-busy sessions are *its own* (OpenCode traffic) and which are someone else's (hermes, curl, other clients), and cap only its own.
 
-## What makes attribution possible (verified on gpu-101, 2026-12-17)
+## What makes attribution possible (verified on the corridor host, 2026-12-17)
 
 - **OpenCode self-identifies.** Custom providers cannot override the User-Agent: OpenCode hardcodes its UA on every model request (upstream issues #22608, #24594). Live llama-swap logs confirm it: corridor requests arrive as `"opencode/latest/2.5.1/cli"` — the `opencode/` prefix is the match key, stable across versions. No client-side change is needed anywhere.
-- **hermes sends its own UA** (hermes-oom-breaker already supports UA profiles); manual clients send `curl/*` etc. Neither needs identification beyond "not `opencode/`".
+- **hermes sends its own UA**; manual clients send `curl/*` etc. Neither needs identification beyond "not `opencode/`".
 - **llama-swap already tracks and publishes it — no patch needed.** The in-flight tracker (`internal/server/inflight.go`) records every dispatched request with its full request headers (`ReqHeaders`, User-Agent included), elapsed time, model and path, and `GET /api/events` (SSE) streams them: a new subscriber receives the full current snapshot immediately (`apigroup.go`: `sendInFlight(s.inflight.Current())`), then per-request upserts (`operation: "upsert"`) and removes (`operation: "remove"`), message type `"inflight"`. The web UI's Activity page is fed by this same stream. Verified in the owner's build (`~/llama-swap-src` @ 8a32e05) and against the live server 2026-12-17.
 - **In-flight semantics fit the engine.** In-flight requests = what the engine is processing right now — the true load signal. A session idle between turns has nothing in flight; that is correct, the engine has nothing to serve. *(Superseded 2026-12-23 by `2026-12-23-slot-count-design.md`: a session idle between turns still holds its slot — it is running — so the cap counts sessions, not in-flight requests.)*
 - SQLite is **not** needed for attribution (the host's counts are authoritative and survive router restarts). It stays the planned consumption-history store.
@@ -23,7 +23,7 @@ Status: short design, pending owner approval. Agreed in conversation 2026-12-17:
 
 ### Host side
 
-Nothing. The stream at `http://192.168.0.101:18020/api/events` already carries everything.
+Nothing. The stream at `http://192.168.1.20:18020/api/events` already carries everything.
 
 ### Router side
 
@@ -42,8 +42,8 @@ Nothing. The stream at `http://192.168.0.101:18020/api/events` already carries e
 ```jsonc
 "slots": { "basalt": 3, "corridor-inference": 2 },
 "hostStatus": {
-  "basalt": { "url": "http://100.116.4.29:18080/slots", "kind": "slots" },
-  "corridor-inference": { "url": "http://192.168.0.101:18020/api/events", "kind": "events" }
+  "basalt": { "url": "http://192.168.1.10:18080/slots", "kind": "slots" },
+  "corridor-inference": { "url": "http://192.168.1.20:18020/api/events", "kind": "events" }
 }
 ```
 

@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "OpenCode plugin: tiers as models, routed to providers by live limits",
   "type": "module",
+  "license": "MIT",
   "private": true,
   "exports": { ".": "./src/index.ts" },
   "scripts": { "test": "bun test", "typecheck": "tsc --noEmit" },
