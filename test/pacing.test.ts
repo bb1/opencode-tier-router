@@ -179,7 +179,7 @@ test("unknown never recommends acceleration", () => {
 // Slots = clamp(min(C5, A_W), 1, 15): the 5-hour capacity the window can carry (C5, the burn that
 // spends the 5-hour room evenly up to its reset) limited by the weekly pace allowance (A_W, the
 // burn that puts the weekly budget back on its landing curve), gated by the mode — seeds Q = 3,
-// Q5 = 8; a fixture's `burn` overrides them. See docs/superpowers/specs/2026-12-21-capacity-scaling-design.md §2.
+// Q5 = 8; a fixture's `burn` overrides them.
 const burnOf = (q: number, q5: number) => ({
   weekly: { pctPerSubagentH: q, basisH: 24, backgroundPctH: 0, source: "measured" as const },
   fiveHour: { pctPerSubagentH: q5, basisH: 24, backgroundPctH: 0, source: "measured" as const },
@@ -535,7 +535,7 @@ test("pacingText contains the PACE header, one line per provider, and the concur
   expect(text).not.toContain("basalt:") // local providers are not consumption lines
 })
 
-// ---- off-hours: the machine is off 23:00-08:00 (docs/superpowers/specs/2026-12-24-off-hours-design.md) ----
+// ---- off-hours: the machine is off 23:00-08:00 ----
 
 const nightOpts = parseOptions({ offHours: "23:00-08:00", tiers: {} }).options
 /** Local time in December 2026; the 29th is a Tuesday. */

@@ -342,8 +342,8 @@ cloud-dispatch signal: it dispatches up to that total and never reasons about pr
 router places each cloud subagent on the provider with the most headroom.
 
 A provider's slot count is **clamp(min(C5, A_W), 1, 15)** — the capacity the windows can carry,
-limited by the pace allowance and gated by the mode (see
-`docs/superpowers/specs/2026-12-21-capacity-scaling-design.md`). **C5**, the 5-hour capacity, spends
+limited by the pace allowance and gated by the mode.
+**C5**, the 5-hour capacity, spends
 the room to the provider's 5-hour cap evenly up to the window's reset. **A_W**, the weekly allowance,
 is the burn that puts the weekly budget back on its landing curve — capped at the provider's landing
 limit (claude's 80% architect reserve releases to 100% in the weekly window's last 3 hours; others
@@ -373,7 +373,7 @@ weekly target stands still overnight and lands at the last usable hour before th
 reserve releases in the last 3 hours the machine is on, so a reset at Tue 03:00 is treated as Mon
 23:00; the 5-hour room is spread over the usable hours, which gives more slots late in the evening.
 From an hour before the off-hours and during them the status ends with a line advising short tasks
-only. See `docs/superpowers/specs/2026-12-24-off-hours-design.md`.
+only.
 
 Pacing and the slot counts are advisory: they never change which model a session is served. Ceilings,
 local slots and quota marks still enforce the limits.

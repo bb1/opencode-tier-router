@@ -7,7 +7,6 @@
  *
  * Pure: every instant is a parameter (epoch ms, read as machine-local time). Windows are built from
  * local dates, so a night with a clock change has its real length.
- * See docs/superpowers/specs/2026-12-24-off-hours-design.md.
  */
 import { parseWindow } from "./quiet.ts"
 

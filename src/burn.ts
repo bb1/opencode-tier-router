@@ -2,7 +2,6 @@
  * Burn calibration: Q (weekly) and Q5 (5-hour) as percentage points per subagent-busy-hour,
  * computed from the recorded consumption rows. Pure — no I/O, no clock reads; `now` is always
  * passed in. Session ids never reach this module (revision 3): busy time is provider + role only.
- * See docs/superpowers/specs/2026-12-21-capacity-scaling-design.md §1.6.
  */
 
 export type ReadingRow = { readAtMs: number; provider: string; window: string; usedPct?: number; resetsAtMs?: number; state: "ok" | "exhausted" | "unknown"; planKey?: string }

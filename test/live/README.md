@@ -360,8 +360,8 @@ outside the plugin's per-location lifecycle; not worth it.
 
 > **Correction (2026-12-23):** "no cross-location over-commit is possible" was wrong. QA put five
 > sessions on basalt's three slots with two locations: the slot caps counted per location, so two
-> launches in different locations both passed the gate. Fixed by branch `fix/slot-count` (spec
-> `2026-12-23-slot-count-design.md`): the caps count OpenCode's own session record, which is
+> launches in different locations both passed the gate. Fixed by branch `fix/slot-count` (slot-count
+> design): the caps count OpenCode's own session record, which is
 > location-global, plus placements shared process-wide.
 
 ## Capacity-scaling live check (after the next deploy)
@@ -424,8 +424,7 @@ On the real instance, after a few subagent-hours:
    `--busy --by-model` shows non-NULL models with plausible hours (revision 4).
 5. **Landing is measurable.** After the first weekly reset,
    `bun scripts/consumption-history.ts --landing` answers "did it land at ±30m?" per window
-   instance. Record the first measured Q/Q5 and the landing verdicts in
-   `docs/superpowers/specs/2026-12-21-capacity-scaling-design.md` — the owner's acceptance test for
+   instance. Record the first measured Q/Q5 and the landing verdicts — the owner's acceptance test for
    the capacity model is the post-facto landing, not the seeds.
 
 ## Mid-turn fallback, 2026-12-22
@@ -526,7 +525,7 @@ spec): a direct API prompt answers HTTP 500 `UnknownError` with a `ref`, and the
 `RouterRefusal` text is in the isolated server's log under that ref — the evidence below quotes that
 text. A subagent launch gets the same text as a tool error (the wrapper).
 
-### Slot checks (spec `2026-12-23-slot-count-design.md`, live table; 9–11 from the task brief)
+### Slot checks (slot-count design, live table; 9–11 from the task brief)
 
 | # | Case | How | Observed | Result |
 |---|---|---|---|---|

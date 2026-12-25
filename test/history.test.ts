@@ -884,7 +884,7 @@ test("concurrent recorders on one legacy file migrate it once and keep every row
   check.close()
 })
 
-// ---- a reboot cuts intervals off (docs/superpowers/specs/2026-12-24-off-hours-design.md) ----
+// ---- a reboot cuts intervals off ----
 
 const BOOT_A = "11111111-1111-4111-8111-111111111111"
 const BOOT_B = "22222222-2222-4222-8222-222222222222"

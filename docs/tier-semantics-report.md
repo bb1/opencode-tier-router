@@ -1,6 +1,6 @@
 # Tier semantics: implementation report (Tasks 1–5)
 
-Plan: `docs/superpowers/plans/2026-12-16-tier-semantics.md`. Spec: `docs/superpowers/specs/2026-12-16-budget-pacing-design.md`, "Addendum 2026-12-16: tier list semantics". Branch `feat/tier-semantics`, not pushed. Task 6 (release, config migration) was not done; it belongs to the controller.
+Branch `feat/tier-semantics`, not pushed. Task 6 (release, config migration) was not done; it belongs to the controller.
 
 ## Commits
 

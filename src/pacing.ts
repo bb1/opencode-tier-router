@@ -15,12 +15,10 @@
  * back on its landing curve. A capped landing limit (claude's 80 reserve) releases to 100% in the
  * weekly window's last 3 hours; nothing aims at the released limit before the frame (owner
  * 2026-12-21). §A4–§A6 of the burst-pacing design stay.
- * See docs/superpowers/specs/2026-12-21-capacity-scaling-design.md.
  *
  * With `offHours` (src/offhours.ts) every span below is active time: the weekly line rises only
  * while the machine is on and lands at the last usable instant before the reset, and the 5-hour
  * room is spread over the usable hours. Without it active time is the wall clock.
- * See docs/superpowers/specs/2026-12-24-off-hours-design.md.
  */
 import { activeMs, lastUsable } from "./offhours.ts"
 import { choose, fiveHourBuffer, fiveHourCapFor, formatReset } from "./policy.ts"
@@ -34,7 +32,7 @@ const TARGET_PCT = 80
 const RAMP_DAYS = 6
 
 // Per-provider cloud slots (owner 2026-12-21): clamp(min(C5, A_W), 1, MAX_SLOTS) —
-// docs/superpowers/specs/2026-12-21-capacity-scaling-design.md §2. Every constant is an initial
+// capacity-scaling design §2. Every constant is an initial
 // value to tune live; Q and Q5 are calibrated from the consumption DB (st.burn), with the manual
 // override maps winning over both (they also flow into calibrate via the wiring — same values).
 const MAX_SLOTS = 15 // hard ceiling: "more than 15 probably makes no sense" (owner)

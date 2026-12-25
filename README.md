@@ -100,7 +100,6 @@ Usage history stays in a local SQLite file. It contains no message content or cr
 ## More
 
 - [Reference](docs/reference.md): routing policy, slots, pacing, visibility and compatibility
-- [Design documents](docs/superpowers/specs)
 - [Live test records](test/live/README.md)
 
 ## Development
