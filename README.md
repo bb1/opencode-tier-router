@@ -61,11 +61,7 @@ Add the plugin to `~/.config/opencode/opencode.jsonc` and put your agents on tie
 }]
 ```
 
-Then check the configuration:
-
-```sh
-bun scripts/check-tiers.ts
-```
+Then run `/router` in OpenCode. It shows the model each tier would use and any configuration warnings.
 
 To read ChatGPT limits, the plugin needs [its own Codex login](docs/reference.md#chatgpt-usage). Claude limits use your existing Claude Code login, read-only.
 
@@ -90,12 +86,15 @@ Models can also have usage ceilings and weights. See [all options](docs/referenc
 
 ## Everyday use
 
-| Command | What it does |
+The plugin brings its own skills, so you can just ask your agent:
+
+| Ask | Skill used |
 |---|---|
-| `/router` | Show limits, pacing and the model each tier would use now |
-| `/router cloud off` | Switch to local only; `cloud on` switches back |
-| `bun scripts/consumption.ts` | Show how long each subscription and tier will last |
-| `bun scripts/consumption-history.ts` | Show recorded usage over time |
+| "What's running, and what has room?" | `capacity` |
+| "How long will my subscriptions last?" | `provider-consumption` |
+| "Re-pick the models for my tiers" | `update-agent-models` |
+
+`/router` shows the raw status, and `/router cloud off` switches to local only (`cloud on` switches back).
 
 Usage history stays in a local SQLite file. It contains no message content or credentials.
 
