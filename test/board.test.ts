@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { describeError, LimitBoard, type LimitSource, type LocalProbe, type SourceReading } from "../src/board.ts"
-import type { HostStatusSource } from "../src/hoststatus.ts"
+import type { HostReading, HostStatusSource } from "../src/hoststatus.ts"
 import type { HistoryHooks } from "../src/history.ts"
 import type { Calibration } from "../src/burn.ts"
 import type { Placements, SessionRecord, SessionRow, SessionSource } from "../src/sessions.ts"
@@ -38,15 +38,15 @@ class FakeProbe implements LocalProbe {
   }
 }
 
-/** A host busy source whose answer is settable; counts busy() calls. */
+/** A host busy source whose answer is settable; counts read() calls. */
 class FakeHostStatus implements HostStatusSource {
   calls = 0
   throws = false
   constructor(readonly providerID: string, public answer: number | undefined = undefined) {}
-  async busy(): Promise<number | undefined> {
+  async read(): Promise<HostReading | undefined> {
     this.calls++
     if (this.throws) throw new Error("host status endpoint failed")
-    return this.answer
+    return this.answer === undefined ? undefined : { busy: this.answer }
   }
 }
 
@@ -698,14 +698,14 @@ test("host status: recount() re-applies the host merge instead of overwriting wi
   expect(again.providers["basalt"]!.source).toBe("host")
 })
 
-test("host status: inside quiet hours busy() is never called", async () => {
+test("host status: inside quiet hours read() is never called", async () => {
   const host = new FakeHostStatus("basalt", 2)
   const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host], quiet: () => true })
   await b.snapshot(false)
   expect(host.calls).toBe(0)
 })
 
-test("host status: a throwing busy() falls back to the internal count and reports sessions", async () => {
+test("host status: a throwing read() falls back to the internal count and reports sessions", async () => {
   const host = new FakeHostStatus("basalt", undefined)
   host.throws = true
   const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host] })

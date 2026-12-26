@@ -39,7 +39,7 @@ const queueSource = (fetchImpl: typeof fetch, extra: Partial<Parameters<typeof h
 
 test("slots: counts entries whose is_processing is exactly true", async () => {
   const f = fakeFetch(async () => json([{ is_processing: true }, { is_processing: false }, { is_processing: true }]))
-  expect(await slotsSource(f.fetch).busy()).toBe(2)
+  expect(await slotsSource(f.fetch).read()).toEqual({ busy: 2, kvSlots: 3 })
   expect(f.calls.map((c) => c.url)).toEqual([SLOTS_URL])
   expect(f.calls[0]!.init?.method ?? "GET").toBe("GET")
   expect(f.calls[0]!.init?.signal).toBeInstanceOf(AbortSignal)
@@ -55,76 +55,135 @@ test("slots: entries whose is_processing is not boolean true are ignored, never 
     "not-an-object",                // non-object entry: ignored
     null,                           // ignored
   ]))
-  expect(await slotsSource(f.fetch).busy()).toBe(1)
+  expect(await slotsSource(f.fetch).read()).toEqual({ busy: 1, kvSlots: 7 })
 })
 
 test("slots: an empty array is a valid reading of 0", async () => {
   const f = fakeFetch(async () => json([]))
-  expect(await slotsSource(f.fetch).busy()).toBe(0)
+  const r = await slotsSource(f.fetch).read()
+  expect(r).toEqual({ busy: 0, kvSlots: 0 })
+  expect(r?.kvUsed).toBeUndefined()
+  expect(r?.kvBudget).toBeUndefined()
+})
+
+test("slots: KV totals sum ctx_used across every entry", async () => {
+  const f = fakeFetch(async () => json([
+    { is_processing: true, ctx_used: 100, n_ctx: 1000 },
+    { is_processing: false, ctx_used: 250, n_ctx: 1000 },
+  ]))
+  expect(await slotsSource(f.fetch).read()).toEqual({ busy: 1, kvUsed: 350, kvBudget: 1000, kvSlots: 2 })
+})
+
+test("slots: kvBudget is the smallest n_ctx across entries", async () => {
+  const f = fakeFetch(async () => json([
+    { is_processing: false, ctx_used: 100, n_ctx: 1000 },
+    { is_processing: true, ctx_used: 20, n_ctx: 800 },
+  ]))
+  expect(await slotsSource(f.fetch).read()).toEqual({ busy: 1, kvUsed: 120, kvBudget: 800, kvSlots: 2 })
+})
+
+test("slots: an entry missing ctx_used omits kvUsed/kvBudget but keeps busy/kvSlots", async () => {
+  const f = fakeFetch(async () => json([
+    { is_processing: true, ctx_used: 100, n_ctx: 1000 },
+    { is_processing: false, n_ctx: 1000 },
+  ]))
+  const r = await slotsSource(f.fetch).read()
+  expect(r).toEqual({ busy: 1, kvSlots: 2 })
+  expect(r?.kvUsed).toBeUndefined()
+  expect(r?.kvBudget).toBeUndefined()
+})
+
+test("slots: a negative ctx_used omits kvUsed/kvBudget", async () => {
+  const f = fakeFetch(async () => json([
+    { is_processing: true, ctx_used: 100, n_ctx: 1000 },
+    { is_processing: false, ctx_used: -1, n_ctx: 1000 },
+  ]))
+  const r = await slotsSource(f.fetch).read()
+  expect(r).toEqual({ busy: 1, kvSlots: 2 })
+  expect(r?.kvUsed).toBeUndefined()
+  expect(r?.kvBudget).toBeUndefined()
+})
+
+test("slots: malformed ctx_used/n_ctx omit the KV fields", async () => {
+  const bodies = [
+    { is_processing: true, ctx_used: "100", n_ctx: 1000 },  // string ctx_used
+    { is_processing: true, ctx_used: 100 },                 // missing n_ctx
+    { is_processing: true, ctx_used: 100, n_ctx: 0 },    // zero n_ctx
+    { is_processing: true, ctx_used: 100, n_ctx: -1000 },  // negative n_ctx
+    { is_processing: true, ctx_used: null, n_ctx: 1000 },  // null ctx_used (JSON's NaN/Infinity)
+    { is_processing: true, ctx_used: 100, n_ctx: "1000" }, // string n_ctx
+  ]
+  for (const body of bodies) {
+    const f = fakeFetch(async () => json([body]))
+    const r = await slotsSource(f.fetch).read()
+    expect(r).toEqual({ busy: 1, kvSlots: 1 })
+    expect(r?.kvUsed).toBeUndefined()
+    expect(r?.kvBudget).toBeUndefined()
+  }
 })
 
 test("slots: an object where an array is expected is undefined", async () => {
   const f = fakeFetch(async () => json({ slots: [{ is_processing: true }] }))
-  expect(await slotsSource(f.fetch).busy()).toBeUndefined()
+  expect(await slotsSource(f.fetch).read()).toBeUndefined()
 })
 
 test("slots: a non-2xx status is undefined", async () => {
   const f = fakeFetch(async () => json([{ is_processing: true }], 500))
-  expect(await slotsSource(f.fetch).busy()).toBeUndefined()
+  expect(await slotsSource(f.fetch).read()).toBeUndefined()
 })
 
 test("slots: unparseable body is undefined", async () => {
   const f = fakeFetch(async () => new Response("<html>not json</html>", { status: 200 }))
-  expect(await slotsSource(f.fetch).busy()).toBeUndefined()
+  expect(await slotsSource(f.fetch).read()).toBeUndefined()
 })
 
 test("slots: a network error is undefined, never throws", async () => {
   const f = fakeFetch(async () => { throw new TypeError("Unable to connect") })
-  expect(await slotsSource(f.fetch).busy()).toBeUndefined()
+  expect(await slotsSource(f.fetch).read()).toBeUndefined()
 })
 
 // ---- queue kind -------------------------------------------------------------
 
 test("queue: running false + waiting 2 counts as 2", async () => {
   const f = fakeFetch(async () => json({ status: "ok", running: false, waiting: 2, max_queue: 4 }))
-  expect(await queueSource(f.fetch).busy()).toBe(2)
+  expect(await queueSource(f.fetch).read()).toEqual({ busy: 2 })
 })
 
 test("queue: running true + waiting 0 counts as 1", async () => {
   const f = fakeFetch(async () => json({ status: "ok", running: true, waiting: 0, max_queue: 4 }))
-  expect(await queueSource(f.fetch).busy()).toBe(1)
+  expect(await queueSource(f.fetch).read()).toEqual({ busy: 1 })
 })
 
 test("queue: running true + waiting 2 counts as 3 (1 running + 2 queued)", async () => {
   const f = fakeFetch(async () => json({ running: true, waiting: 2 }))
-  expect(await queueSource(f.fetch).busy()).toBe(3)
+  expect(await queueSource(f.fetch).read()).toEqual({ busy: 3 })
 })
 
 test("queue: a string waiting is ignored (contributes nothing)", async () => {
   const fFalse = fakeFetch(async () => json({ running: false, waiting: "2" }))
-  expect(await queueSource(fFalse.fetch).busy()).toBe(0)
+  expect(await queueSource(fFalse.fetch).read()).toEqual({ busy: 0 })
   const fTrue = fakeFetch(async () => json({ running: true, waiting: "2" }))
-  expect(await queueSource(fTrue.fetch).busy()).toBe(1)
+  expect(await queueSource(fTrue.fetch).read()).toEqual({ busy: 1 })
 })
 
 test("queue: a negative waiting is a wrong shape and falls back to undefined", async () => {
   const f = fakeFetch(async () => json({ running: false, waiting: -1 }))
-  expect(await queueSource(f.fetch).busy()).toBeUndefined()
+  expect(await queueSource(f.fetch).read()).toBeUndefined()
 })
 
 test("queue: an array where an object is expected is undefined", async () => {
   const f = fakeFetch(async () => json([{ running: false, waiting: 2 }]))
-  expect(await queueSource(f.fetch).busy()).toBeUndefined()
+  expect(await queueSource(f.fetch).read()).toBeUndefined()
 })
 
 test("queue: a non-2xx status is undefined", async () => {
   const f = fakeFetch(async () => json({ running: true }, 503))
-  expect(await queueSource(f.fetch).busy()).toBeUndefined()
+  expect(await queueSource(f.fetch).read()).toBeUndefined()
 })
 
 test("queue: unparseable body is undefined", async () => {
   const f = fakeFetch(async () => new Response("gateway timeout", { status: 200 }))
-  expect(await queueSource(f.fetch).busy()).toBeUndefined()
+  expect(await queueSource(f.fetch).read()).toBeUndefined()
 })
 
 // ---- timeout / abort --------------------------------------------------------
@@ -132,7 +191,7 @@ test("queue: unparseable body is undefined", async () => {
 test("a request that never answers times out to undefined", async () => {
   const f = hangingFetch()
   const started = performance.now()
-  expect(await slotsSource(f.fetch, { timeoutMs: 20 }).busy()).toBeUndefined()
+  expect(await slotsSource(f.fetch, { timeoutMs: 20 }).read()).toBeUndefined()
   expect(performance.now() - started).toBeLessThan(1_000)
   expect(f.state.aborted).toBe(true)
 })
@@ -142,7 +201,7 @@ test("a request that never answers times out to undefined", async () => {
 test("quiet at call time: no request is made and the result is undefined", async () => {
   const f = fakeFetch(async () => json([{ is_processing: true }]))
   const src = slotsSource(f.fetch, { quiet: () => true })
-  expect(await src.busy()).toBeUndefined()
+  expect(await src.read()).toBeUndefined()
   expect(f.calls).toHaveLength(0)
 })
 
@@ -151,7 +210,7 @@ test("a fetch that crosses into a quiet window discards its result", async () =>
   let release: (r: Response) => void = () => {}
   const f = fakeFetch(() => new Promise<Response>((res) => { release = res }))
   const src = slotsSource(f.fetch, { quiet: () => quiet })
-  const pending = src.busy() // starts while not quiet
+  const pending = src.read() // starts while not quiet
   quiet = true               // the window opens while the request is in flight
   release(json([{ is_processing: true }]))
   expect(await pending).toBeUndefined() // the reading is thrown away
@@ -162,8 +221,8 @@ test("a reading that resolves before the window opens is returned as-is", async 
   let release: (r: Response) => void = () => {}
   const f = fakeFetch(() => new Promise<Response>((res) => { release = res }))
   const src = slotsSource(f.fetch, { quiet: () => quiet })
-  const pending = src.busy()
+  const pending = src.read()
   release(json([{ is_processing: true }, { is_processing: false }]))
-  expect(await pending).toBe(1) // completes while not quiet
+  expect(await pending).toEqual({ busy: 1, kvSlots: 2 }) // completes while not quiet
   quiet = true               // the window opens only after the reading resolved
 })

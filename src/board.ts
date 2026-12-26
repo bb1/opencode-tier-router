@@ -421,7 +421,7 @@ export class LimitBoard {
     const src = this.hostStatus.find((h) => h.providerID === providerID)
     if (src === undefined) return undefined
     try {
-      return await src.busy()
+      return (await src.read())?.busy
     } catch {
       return undefined
     }
