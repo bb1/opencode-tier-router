@@ -123,6 +123,41 @@ test("host status: the running count names its source — (host) when the host r
   expect(out).toMatch(/^corridor-inference\s+ok\s+running 1\/1 \(sessions\)$/m)
 })
 
+// ---- slots: "auto" (live KV) ----
+
+test("auto: with the host's KV reading the line shows the live slot count and the KV occupancy", () => {
+  const { options: o } = parseOptions({ slots: { basalt: "auto" }, tiers: {} })
+  const s: Snapshot = {
+    at: AT,
+    cloud: false,
+    providers: { basalt: p("local", "ok", { running: 1, kvUsed: 506347, kvBudget: 1048576, kvSlots: 6 }) },
+  }
+  expect(formatStatus(s, o, [], 0)).toMatch(/^basalt\s+ok\s+running 1\/6 \(host, KV 506k\/1M\)$/m)
+})
+
+test("auto: without a KV reading the line says KV unknown and shows no denominator", () => {
+  const { options: o } = parseOptions({ slots: { basalt: "auto" }, tiers: {} })
+  const s: Snapshot = { at: AT, cloud: false, providers: { basalt: p("local", "ok", { running: 1 }) } }
+  const out = formatStatus(s, o, [], 0)
+  expect(out).toContain("running 1 (KV unknown)")
+  expect(out).not.toContain("/6")
+})
+
+test("numeric slots render unchanged next to an auto provider", () => {
+  const { options: o } = parseOptions({ slots: { basalt: "auto", "corridor-inference": 3 }, tiers: {} })
+  const s: Snapshot = {
+    at: AT,
+    cloud: false,
+    providers: {
+      basalt: p("local", "ok", { running: 1, kvUsed: 506347, kvBudget: 1048576, kvSlots: 6 }),
+      "corridor-inference": p("local", "ok", { running: 2 }),
+    },
+  }
+  const out = formatStatus(s, o, [], 0)
+  expect(out).toMatch(/^corridor-inference\s+ok\s+running 2\/3$/m)
+  expect(out).toMatch(/^basalt\s+ok\s+running 1\/6 \(host, KV 506k\/1M\)$/m)
+})
+
 // ---- the PACE block ----
 
 test("withPacing appends the PACE block when cloud is on and a provider is paced", () => {

@@ -1,6 +1,6 @@
 import { windDownLine } from "./offhours.ts"
 import { pacingReport, pacingText } from "./pacing.ts"
-import { choose, formatReset } from "./policy.ts"
+import { choose, formatReset, formatTokens } from "./policy.ts"
 import { formatModel, slotsOf, type Options, type ProviderState, type Snapshot } from "./types.ts"
 
 /**
@@ -44,7 +44,17 @@ function providerParts(name: string, st: ProviderState, at: number, opts: Option
   if (st.usedPct !== undefined) parts.push(Number.isFinite(st.usedPct) ? `${Math.round(st.usedPct)}%` : "?%")
   if (st.resetsAt !== undefined) parts.push(`resets ${formatReset(st.resetsAt, at)}`)
   const slots = slotsOf(opts, name)
-  if (st.used !== undefined) {
+  if (slots === "auto") {
+    // Live-KV admission: the count (sessions and in-flight requests, whichever is higher) against
+    // the server's live slot count, the host's live KV occupancy in parens; with no KV reading the
+    // denominator is unknown, never guessed.
+    const count = st.used ?? st.running
+    if (st.kvUsed === undefined || st.kvBudget === undefined || st.kvSlots === undefined) {
+      parts.push(`running ${count} (KV unknown)`)
+    } else {
+      parts.push(`running ${count}/${st.kvSlots} (host, KV ${formatTokens(st.kvUsed)}/${formatTokens(st.kvBudget)})`)
+    }
+  } else if (st.used !== undefined) {
     // Attribution: the cap's count — the sessions running there and the in-flight OpenCode
     // requests, whichever is higher — against the slots, the host's total in parens.
     const total = st.hostBusy ?? st.used
