@@ -287,6 +287,19 @@ test("claude source on 401 with a failing refresh reports HTTP 401 once", async 
   expect(f.calls).toHaveLength(1)
 })
 
+test("claude source refreshes at most once per read when expiry is followed by a 401", async () => {
+  const store = mutableCreds(creds(NOW - 1), refreshedCreds(NOW + 3_600_000))
+  let refreshCalls = 0
+  const f = fakeFetch(async () => new Response("unauthorized", { status: 401 }))
+  const src = claudeSource({
+    fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: store.readFile,
+    refresh: async () => { refreshCalls++; store.swap() },
+  })
+  expect(await src.read(NOW)).toEqual({ state: "unknown", detail: "claude usage: HTTP 401" })
+  expect(refreshCalls).toBe(1) // the expiry refresh counts; the 401 must not run doctor again
+  expect(f.calls).toHaveLength(1)
+})
+
 test("claude source on a network error is unknown without leaking the token", async () => {
   const f = fakeFetch(async () => { throw new TypeError(`fetch failed Bearer ${TOKEN}`) })
   const src = claudeSource({ fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: readFileOf({ [CREDS_PATH]: creds(NOW + 3_600_000) }) })

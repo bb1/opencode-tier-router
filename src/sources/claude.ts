@@ -120,10 +120,18 @@ export function claudeSource(deps: { fetch: Fetch; credentialsPath: string; read
     providerID: "claude-agent",
     ttlMs: TTL_MS,
     async read(now: number): Promise<SourceReading> {
+      // At most one refresh per read: an expiry refresh that then meets a 401
+      // must not run doctor again (worst case two 30 s timeouts per read).
+      let refreshedOnce = false
+      const refreshOnce = async () => {
+        if (refreshedOnce) return
+        refreshedOnce = true
+        try { await deps.refresh?.() } catch { /* a failed refresh is still just an expired token */ }
+      }
       let creds = await readCredentials(deps.readFile, deps.credentialsPath)
       if (creds === undefined) return unknown("claude credentials unreadable")
       if (creds.expiresAt !== undefined && creds.expiresAt <= now) {
-        try { await deps.refresh?.() } catch { /* a failed refresh is still just an expired token */ }
+        await refreshOnce()
         creds = await readCredentials(deps.readFile, deps.credentialsPath)
         if (creds === undefined) return unknown("claude credentials unreadable")
         if (creds.expiresAt !== undefined && creds.expiresAt <= now) return unknown("claude token expired")
@@ -165,7 +173,7 @@ export function claudeSource(deps: { fetch: Fetch; credentialsPath: string; read
       if (attempt.kind === "http" && attempt.status === 401) {
         // The token looked valid but was rejected (e.g. the CLI refreshed it
         // underneath us): refresh once and retry once, never a loop.
-        try { await deps.refresh?.() } catch { /* fall through to the 401 reading */ }
+        await refreshOnce()
         const refreshed = await readCredentials(deps.readFile, deps.credentialsPath)
         // Retry only with a different, still-valid token: an unchanged file means
         // the refresh did nothing, and the same token would 401 again.
