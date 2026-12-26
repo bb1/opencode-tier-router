@@ -66,12 +66,20 @@ test("slots: an empty array is a valid reading of 0", async () => {
   expect(r?.kvBudget).toBeUndefined()
 })
 
-test("slots: KV totals sum ctx_used across every entry", async () => {
+test("slots: kvUsed sums ctx_used of processing entries only — idle-held KV is not counted", async () => {
   const f = fakeFetch(async () => json([
     { is_processing: true, ctx_used: 100, n_ctx: 1000 },
     { is_processing: false, ctx_used: 250, n_ctx: 1000 },
   ]))
-  expect(await slotsSource(f.fetch).read()).toEqual({ busy: 1, kvUsed: 350, kvBudget: 1000, kvSlots: 2 })
+  expect(await slotsSource(f.fetch).read()).toEqual({ busy: 1, kvUsed: 100, kvBudget: 1000, kvSlots: 2 })
+})
+
+test("slots: zero processing entries read kvUsed 0 however much idle slots hold", async () => {
+  const f = fakeFetch(async () => json([
+    { is_processing: false, ctx_used: 900000, n_ctx: 1048576 },
+    { is_processing: false, ctx_used: 700000, n_ctx: 1048576 },
+  ]))
+  expect(await slotsSource(f.fetch).read()).toEqual({ busy: 0, kvUsed: 0, kvBudget: 1048576, kvSlots: 2 })
 })
 
 test("slots: kvBudget is the smallest n_ctx across entries", async () => {
@@ -79,45 +87,63 @@ test("slots: kvBudget is the smallest n_ctx across entries", async () => {
     { is_processing: false, ctx_used: 100, n_ctx: 1000 },
     { is_processing: true, ctx_used: 20, n_ctx: 800 },
   ]))
-  expect(await slotsSource(f.fetch).read()).toEqual({ busy: 1, kvUsed: 120, kvBudget: 800, kvSlots: 2 })
+  expect(await slotsSource(f.fetch).read()).toEqual({ busy: 1, kvUsed: 20, kvBudget: 800, kvSlots: 2 })
 })
 
-test("slots: an entry missing ctx_used omits kvUsed/kvBudget but keeps busy/kvSlots", async () => {
+test("slots: an idle entry missing ctx_used does not affect kvUsed or kvBudget", async () => {
   const f = fakeFetch(async () => json([
     { is_processing: true, ctx_used: 100, n_ctx: 1000 },
     { is_processing: false, n_ctx: 1000 },
   ]))
-  const r = await slotsSource(f.fetch).read()
-  expect(r).toEqual({ busy: 1, kvSlots: 2 })
-  expect(r?.kvUsed).toBeUndefined()
-  expect(r?.kvBudget).toBeUndefined()
+  expect(await slotsSource(f.fetch).read()).toEqual({ busy: 1, kvUsed: 100, kvBudget: 1000, kvSlots: 2 })
 })
 
-test("slots: a negative ctx_used omits kvUsed/kvBudget", async () => {
+test("slots: a processing entry missing ctx_used omits kvUsed but keeps kvBudget", async () => {
   const f = fakeFetch(async () => json([
+    { is_processing: true, n_ctx: 1000 },
+    { is_processing: false, ctx_used: 250, n_ctx: 1000 },
+  ]))
+  const r = await slotsSource(f.fetch).read()
+  expect(r).toEqual({ busy: 1, kvBudget: 1000, kvSlots: 2 })
+  expect(r?.kvUsed).toBeUndefined()
+})
+
+test("slots: a negative ctx_used on an idle entry is ignored; on a processing entry omits kvUsed", async () => {
+  const idle = fakeFetch(async () => json([
     { is_processing: true, ctx_used: 100, n_ctx: 1000 },
     { is_processing: false, ctx_used: -1, n_ctx: 1000 },
   ]))
-  const r = await slotsSource(f.fetch).read()
-  expect(r).toEqual({ busy: 1, kvSlots: 2 })
+  expect(await slotsSource(idle.fetch).read()).toEqual({ busy: 1, kvUsed: 100, kvBudget: 1000, kvSlots: 2 })
+
+  const active = fakeFetch(async () => json([
+    { is_processing: true, ctx_used: -1, n_ctx: 1000 },
+  ]))
+  const r = await slotsSource(active.fetch).read()
+  expect(r).toEqual({ busy: 1, kvBudget: 1000, kvSlots: 1 })
   expect(r?.kvUsed).toBeUndefined()
-  expect(r?.kvBudget).toBeUndefined()
 })
 
-test("slots: malformed ctx_used/n_ctx omit the KV fields", async () => {
-  const bodies = [
+test("slots: malformed ctx_used omits kvUsed; malformed n_ctx omits kvBudget", async () => {
+  const badCtx = [
     { is_processing: true, ctx_used: "100", n_ctx: 1000 },  // string ctx_used
+    { is_processing: true, ctx_used: null, n_ctx: 1000 },  // null ctx_used (JSON's NaN/Infinity)
+  ]
+  for (const body of badCtx) {
+    const f = fakeFetch(async () => json([body]))
+    const r = await slotsSource(f.fetch).read()
+    expect(r).toEqual({ busy: 1, kvBudget: 1000, kvSlots: 1 })
+    expect(r?.kvUsed).toBeUndefined()
+  }
+  const badBudget = [
     { is_processing: true, ctx_used: 100 },                 // missing n_ctx
     { is_processing: true, ctx_used: 100, n_ctx: 0 },    // zero n_ctx
     { is_processing: true, ctx_used: 100, n_ctx: -1000 },  // negative n_ctx
-    { is_processing: true, ctx_used: null, n_ctx: 1000 },  // null ctx_used (JSON's NaN/Infinity)
     { is_processing: true, ctx_used: 100, n_ctx: "1000" }, // string n_ctx
   ]
-  for (const body of bodies) {
+  for (const body of badBudget) {
     const f = fakeFetch(async () => json([body]))
     const r = await slotsSource(f.fetch).read()
-    expect(r).toEqual({ busy: 1, kvSlots: 1 })
-    expect(r?.kvUsed).toBeUndefined()
+    expect(r).toEqual({ busy: 1, kvUsed: 100, kvSlots: 1 })
     expect(r?.kvBudget).toBeUndefined()
   }
 })

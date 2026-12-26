@@ -5,8 +5,9 @@ export type HostStatusKind = "slots" | "queue"
 
 /**
  * One host poll's reading: the busy count, plus KV totals for `slots` hosts when the body reported
- * complete per-slot data. `kvUsed` is the sum of `ctx_used`, `kvBudget` the smallest `n_ctx`, and
- * `kvSlots` the live slot count; `queue` hosts report `busy` only.
+ * complete per-slot data. `kvUsed` is the sum of `ctx_used` over **processing** entries only —
+ * an idle slot's held KV is parked to RAM/disk cache and must not block new sessions; `kvBudget`
+ * is the smallest `n_ctx`, and `kvSlots` the live slot count; `queue` hosts report `busy` only.
  */
 export type HostReading = { busy: number; kvUsed?: number; kvBudget?: number; kvSlots?: number }
 
@@ -22,11 +23,12 @@ const DEFAULT_TIMEOUT_MS = 2_000
 /**
  * Reads one local host's own busy count so sessions the router never routed (hermes, manual
  * clients, other OpenCode instances) are seen. `kind: "slots"` expects a JSON **array**: it counts
- * entries whose `is_processing` is exactly `true`, reports the array length as `kvSlots`, and sums
- * `ctx_used`/`n_ctx` into `kvUsed`/`kvBudget` only when every entry carries complete, finite data
- * (see `parseSlots`); `kind: "queue"` expects a JSON **object** and maps `running`/`waiting` to a
- * count. Anything else — non-2xx, timeout, unparseable or wrong-shaped body — yields `undefined` and
- * the board falls back to its internal session counts; this never throws and never marks the host down.
+ * entries whose `is_processing` is exactly `true`, reports the array length as `kvSlots`, and
+ * reports in-flight `ctx_used`/`n_ctx` into `kvUsed`/`kvBudget` only when the relevant entries
+ * carry complete, finite data (see `parseSlots`); `kind: "queue"` expects a JSON **object** and
+ * maps `running`/`waiting` to a count. Anything else — non-2xx, timeout, unparseable or
+ * wrong-shaped body — yields `undefined` and the board falls back to its internal session counts;
+ * this never throws and never marks the host down.
  *
  * When a `quiet` predicate is given it is checked before the request is sent **and** again right after
  * it resolves. If the provider is quiet at either point the result is discarded and `undefined` is
@@ -66,8 +68,7 @@ export function hostStatusSource(deps: {
 /**
  * Parses a slots array body: `busy` counts entries whose `is_processing` is exactly `true` (the
  * original semantics — non-object entries are ignored, never thrown on), `kvSlots` is the array
- * length, and `kvUsed`/`kvBudget` come from `kvTotals`, which omits them unless every entry is an
- * object with finite `ctx_used >= 0` and finite `n_ctx > 0`. A non-array body is a wrong shape →
+ * length, and `kvUsed`/`kvBudget` come from `kvTotals`. A non-array body is a wrong shape →
  * `undefined`.
  */
 function parseSlots(body: unknown): HostReading | undefined {
@@ -81,24 +82,30 @@ function parseSlots(body: unknown): HostReading | undefined {
 }
 
 /**
- * Sums `ctx_used` and takes the smallest `n_ctx` across every entry — but only when **every** entry
- * is an object with a finite `ctx_used >= 0` and a finite `n_ctx > 0`, and the array is non-empty.
- * A partial, corrupt, or empty report yields `undefined` so the reading carries no KV fields and
- * the consumer fails closed on them instead of guessing 0.
+ * In-flight KV: `kvUsed` sums `ctx_used` over entries whose `is_processing` is exactly `true` —
+ * an idle slot's held KV is parked to RAM/disk cache, so it must not count against new sessions;
+ * `kvBudget` is the smallest `n_ctx` across every entry. The two are independent: a processing
+ * entry with a bad `ctx_used` omits only `kvUsed`, an entry with a bad `n_ctx` omits only
+ * `kvBudget`. An empty array yields `undefined` (no budget to report), and a missing KV field
+ * makes the consumer fail closed on it instead of guessing 0.
  */
-function kvTotals(body: unknown[]): { kvUsed: number; kvBudget: number } | undefined {
+function kvTotals(body: unknown[]): { kvUsed?: number; kvBudget?: number } | undefined {
   if (body.length === 0) return undefined
   let kvUsed = 0
   let kvBudget = Infinity
+  let kvUsedOk = true
+  let kvBudgetOk = true
   for (const entry of body) {
-    if (typeof entry !== "object" || entry === null) return undefined
-    const o = entry as { ctx_used?: unknown; n_ctx?: unknown }
-    if (typeof o.ctx_used !== "number" || !Number.isFinite(o.ctx_used) || o.ctx_used < 0) return undefined
-    if (typeof o.n_ctx !== "number" || !Number.isFinite(o.n_ctx) || o.n_ctx <= 0) return undefined
-    kvUsed += o.ctx_used
-    if (o.n_ctx < kvBudget) kvBudget = o.n_ctx
+    if (typeof entry !== "object" || entry === null) { kvBudgetOk = false; continue }
+    const o = entry as { is_processing?: unknown; ctx_used?: unknown; n_ctx?: unknown }
+    if (typeof o.n_ctx !== "number" || !Number.isFinite(o.n_ctx) || o.n_ctx <= 0) kvBudgetOk = false
+    else if (o.n_ctx < kvBudget) kvBudget = o.n_ctx
+    if (o.is_processing === true) {
+      if (typeof o.ctx_used !== "number" || !Number.isFinite(o.ctx_used) || o.ctx_used < 0) kvUsedOk = false
+      else kvUsed += o.ctx_used
+    }
   }
-  return { kvUsed, kvBudget }
+  return { ...(kvUsedOk ? { kvUsed } : {}), ...(kvBudgetOk ? { kvBudget } : {}) }
 }
 
 /**
