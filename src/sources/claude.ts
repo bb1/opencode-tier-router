@@ -105,16 +105,26 @@ function parse(body: unknown): SourceReading {
   return reading
 }
 
-/** Usage for claude.ai with the Claude Code OAuth token, read-only. Never refreshes or writes the credentials. */
-export function claudeSource(deps: { fetch: Fetch; credentialsPath: string; readFile: (p: string) => Promise<string>; timeoutMs?: number }): LimitSource {
+/**
+ * Usage for claude.ai with the Claude Code OAuth token. The credentials file is
+ * only read, never written: an expired token first goes through `deps.refresh`
+ * (production: `claude doctor`, which lets the CLI refresh the login), then the
+ * file is re-read. A failed refresh is still just an expired token.
+ */
+export function claudeSource(deps: { fetch: Fetch; credentialsPath: string; readFile: (p: string) => Promise<string>; timeoutMs?: number; refresh?: () => Promise<void> }): LimitSource {
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
   return {
     providerID: "claude-agent",
     ttlMs: TTL_MS,
     async read(now: number): Promise<SourceReading> {
-      const creds = await readCredentials(deps.readFile, deps.credentialsPath)
+      let creds = await readCredentials(deps.readFile, deps.credentialsPath)
       if (creds === undefined) return unknown("claude credentials unreadable")
-      if (creds.expiresAt !== undefined && creds.expiresAt <= now) return unknown("claude token expired")
+      if (creds.expiresAt !== undefined && creds.expiresAt <= now) {
+        try { await deps.refresh?.() } catch { /* a failed refresh is still just an expired token */ }
+        creds = await readCredentials(deps.readFile, deps.credentialsPath)
+        if (creds === undefined) return unknown("claude credentials unreadable")
+        if (creds.expiresAt !== undefined && creds.expiresAt <= now) return unknown("claude token expired")
+      }
 
       let result: { status: number } | { text: string } | typeof TIMEOUT
       try {
