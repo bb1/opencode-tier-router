@@ -339,7 +339,7 @@ test("auto end to end: a slots host with KV headroom is admitted through snapsho
   const snap = board.recount(await board.snapshot(false))
   const st = snap.providers["basalt"]!
   expect(st.hostBusy).toBe(1) // the is_processing entry
-  expect(st.kvUsed).toBe(3_000)
+  expect(st.kvUsed).toBe(2_000) // processing entries only; the idle slot's held KV is parked, not counted
   expect(st.kvBudget).toBe(1_048_576)
   expect(st.kvSlots).toBe(2)
   const d = choose(AUTO_OPTS.tiers.mid!, snap, AUTO_OPTS)
@@ -348,8 +348,8 @@ test("auto end to end: a slots host with KV headroom is admitted through snapsho
   expect(d.model).toEqual(model("basalt/q#xhigh"))
 })
 
-test("auto end to end: an over-budget slots host is refused through snapshot + recount into choose", async () => {
-  const board = autoBoard([{ is_processing: false, ctx_used: 950_000, n_ctx: 1_048_576 }])
+test("auto end to end: an over-budget in-flight slots host is refused through snapshot + recount into choose", async () => {
+  const board = autoBoard([{ is_processing: true, ctx_used: 950_000, n_ctx: 1_048_576 }])
   const snap = board.recount(await board.snapshot(false))
   const d = choose(AUTO_OPTS.tiers.mid!, snap, AUTO_OPTS)
   expect(d.kind).toBe("refuse")
