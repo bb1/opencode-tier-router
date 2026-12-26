@@ -480,9 +480,15 @@ test("auto: the over-budget cause names used, reserve and budget", () => {
   )
 })
 
-test("auto: the live slot count is a hard ceiling — 6 running refuses even with KV to spare", () => {
-  const s = snap(false, { basalt: kvBasalt({ kvUsed: 1_000, running: 6 }) })
+test("auto: the live slot count is a hard ceiling — 6 in-flight requests refuse even with KV to spare", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 1_000, hostBusy: 6 }) })
   expect(expectRefuse(choose(autoTier, s, AUTO))).toBe("autoTier unavailable: all local slots busy: basalt 6/6")
+})
+
+test("auto: reserved sessions at the slot count do not block — the ceiling counts in-flight requests", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 500_000, running: 6, hostBusy: 0 }) })
+  const d = expectRoute(choose(autoTier, s, AUTO), "basalt/q#xhigh")
+  expect(routed(d).reason).toBe("basalt 6/6 running, KV 500k/1M")
 })
 
 test("auto: refuses KV unknown when the host reports no KV — fail closed, and not as busy slots", () => {
@@ -496,6 +502,14 @@ test("auto: a held session routes despite over-budget KV — auto gates new sess
   expect(routed(d).reason).toBe("basalt 0/6 running, KV 1M/1M")
   const sticky = expectRoute(choose(autoTier, s, AUTO, m("basalt/q#xhigh"), "basalt"), "basalt/q#xhigh")
   expect(routed(sticky).sticky).toBe(true)
+})
+
+test("auto: a held session on a provider with no KV data routes with the plain note — never NaN", () => {
+  const s = snap(false, { basalt: p("local", "ok", { running: 2 }) })
+  const d = expectRoute(choose(autoTier, s, AUTO, undefined, "basalt"), "basalt/q#xhigh")
+  expect(routed(d).reason).toBe("basalt 2 running")
+  expect(routed(d).reason).not.toContain("NaN")
+  expect(routed(d).reason).not.toContain("undefined")
 })
 
 test("auto: an over-budget auto provider and a full numeric provider refuse naming both", () => {

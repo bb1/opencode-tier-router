@@ -53,8 +53,9 @@ export const slotsUsed = (st: ProviderState): number => st.used ?? st.running
  * A session never needs a second slot where it already runs: the check passes for the provider it
  * holds, however full the host is. Otherwise the cap counts `slotsUsed` — other clients' load
  * never consumes the budget. An `auto` provider admits by the live KV instead: a new session fits
- * while `kvUsed + kvReserve(kvBudget) ≤ kvBudget` and the server's live slot count is not reached;
- * with the KV data unknown it fails closed for new sessions.
+ * while `kvUsed + kvReserve(kvBudget) ≤ kvBudget`; the server's slot count caps concurrent
+ * requests (`hostBusy ≥ kvSlots` blocks), reserved sessions alone never do — the KV gate already
+ * protects held context. With the KV data unknown it fails closed for new sessions.
  */
 function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
   if (view.held) return undefined // a session never needs a second slot where it already runs
@@ -65,28 +66,31 @@ function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
       const busy = `${formatTokens(kvUsed)}/${formatTokens(kvBudget)} KV`
       return { ok: false, cause: `KV ${formatTokens(kvUsed)} + ${formatTokens(kvReserve(kvBudget))} reserve over ${formatTokens(kvBudget)}`, busy }
     }
-    if (kvSlots !== undefined && slotsUsed(st) >= kvSlots) return countBusy(st, kvSlots)
+    const { hostBusy } = st
+    if (kvSlots !== undefined && hostBusy !== undefined && hostBusy >= kvSlots) return countBusy(st, hostBusy, kvSlots)
     return undefined
   }
   if (view.slots === undefined) return undefined
   if (slotsUsed(st) < view.slots) return undefined
-  return countBusy(st, view.slots)
+  return countBusy(st, slotsUsed(st), view.slots)
 }
 
-/** The count-busy verdict at or over `cap`: "3/3 slots busy", naming the host source when it reported. */
-function countBusy(st: ProviderState, cap: number): Verdict {
-  const busy = `${slotsUsed(st)}/${cap}`
+/** The count-busy verdict at or over `cap`: "<count>/<cap> slots busy", naming the host source when it reported. */
+function countBusy(st: ProviderState, count: number, cap: number): Verdict {
+  const busy = `${count}/${cap}`
   const src = st.source === undefined ? "" : ` (${st.source})`
   return { ok: false, cause: `${busy} slots busy${src}`, busy }
 }
 
 /**
- * The routing note for an `auto` provider that passed KV admission: the sessions against the
- * server's live slot count, then the live KV occupancy. `slotsBusy` lets an `auto` provider
- * through only with the KV fields present, so the non-null assertions hold.
+ * The routing note for an `auto` provider: the sessions against the server's live slot count, then
+ * the live KV occupancy. A held session skips the KV gate, so this can be reached without the KV
+ * fields; when any is missing the note falls back to the plain running note (never "NaN"/"undefined").
  */
 function autoNote(providerID: string, st: ProviderState): string {
-  return `${providerID} ${slotsUsed(st)}/${st.kvSlots} running, KV ${formatTokens(st.kvUsed!)}/${formatTokens(st.kvBudget!)}`
+  const { kvUsed, kvBudget, kvSlots } = st
+  if (kvUsed === undefined || kvBudget === undefined || kvSlots === undefined) return `${providerID} ${st.running} running`
+  return `${providerID} ${slotsUsed(st)}/${kvSlots} running, KV ${formatTokens(kvUsed)}/${formatTokens(kvBudget)}`
 }
 
 /**
@@ -277,8 +281,9 @@ function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
  * - local: state is "ok", and either `held` is the provider — the check passes for it, however
  *   full the host is — or `slotsUsed(st)`, the sessions running there and the in-flight OpenCode
  *   requests whichever is higher, is under `slots`. With `slots: "auto"` the cap is the live KV
- *   occupancy instead: eligible while `kvUsed + kvReserve(kvBudget) ≤ kvBudget` and the server's
- *   live `kvSlots` is not reached; unknown KV fails closed (`KV unknown`), and `held` bypasses it;
+ *   occupancy instead: eligible while `kvUsed + kvReserve(kvBudget) ≤ kvBudget`; the live
+ *   `kvSlots` count caps concurrent requests (`hostBusy`), reserved sessions alone never block;
+ *   unknown KV fails closed (`KV unknown`), and `held` bypasses it;
  * - cloud: `snap.cloud`, `hasLogin`, state not "exhausted", and either
  *   (a) state "unknown" and `ceiling >= 100`, or
  *   (b) state known and `effectivePct < 100` and `effectivePct <= ceiling`,
