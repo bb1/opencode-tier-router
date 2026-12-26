@@ -146,21 +146,21 @@ function parseOverflow(raw: unknown, options: Options, errors: string[]): void {
 }
 
 /**
- * `{ "<local provider>": <whole number >= 1> }`. A key on a cloud provider (or the tier placeholder)
- * or with any other value is an error, and that key is ignored. Keys are stored as own properties,
- * so `__proto__` or `constructor` are plain provider names.
+ * `{ "<local provider>": "auto" | <whole number >= 1> }`. A key on a cloud provider (or the tier
+ * placeholder) or with any other value is an error, and that key is ignored. Keys are stored as own
+ * properties, so `__proto__` or `constructor` are plain provider names.
  */
-function parseSlots(raw: unknown, errors: string[]): Record<string, number> {
+function parseSlots(raw: unknown, errors: string[]): Record<string, number | "auto"> {
   if (!isRecord(raw)) {
-    errors.push("\"slots\" must be an object of local provider to a whole number >= 1; ignored")
+    errors.push("\"slots\" must be an object of local provider to \"auto\" or a whole number >= 1; ignored")
     return {}
   }
-  const kept: [string, number][] = []
+  const kept: [string, number | "auto"][] = []
   for (const [providerID, value] of Object.entries(raw)) {
     if (isCloud(providerID) || providerID === TIER_PROVIDER) {
       errors.push(`"slots.${providerID}": only local providers have slots; ignored`)
-    } else if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
-      errors.push(`"slots.${providerID}" must be a whole number >= 1; ignored`)
+    } else if (value !== "auto" && (typeof value !== "number" || !Number.isInteger(value) || value < 1)) {
+      errors.push(`"slots.${providerID}" must be "auto" or a whole number >= 1; ignored`)
     } else {
       kept.push([providerID, value])
     }

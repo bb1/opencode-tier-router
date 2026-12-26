@@ -24,7 +24,7 @@ const pass = (note: string, overflow?: OverflowSpend): Verdict => (overflow ? { 
 const skip = (cause: string): Verdict => ({ ok: false, cause })
 
 /** A local provider's slot use as this session sees it: the cap, and whether this session holds it. */
-type SlotView = { slots?: number; held: boolean }
+type SlotView = { slots?: number | "auto"; held: boolean }
 
 function slotView(providerID: string, opts: Options, held: string | undefined): SlotView {
   return { slots: slotsOf(opts, providerID), held: held === providerID }
@@ -45,6 +45,7 @@ export const slotsUsed = (st: ProviderState): number => st.used ?? st.running
  */
 function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
   if (view.slots === undefined || view.held) return undefined
+  if (view.slots === "auto") return undefined // KV admission lands with the live KV fields; no slot cap until then
   const count = slotsUsed(st)
   if (count < view.slots) return undefined
   const busy = `${count}/${view.slots}`

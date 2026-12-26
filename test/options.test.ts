@@ -161,6 +161,12 @@ test("slots: whole numbers >= 1 on local providers are kept", () => {
   expect(options.slots).toEqual({ basalt: 3, "corridor-inference": 1 })
 })
 
+test('slots: "auto" on a local provider is kept', () => {
+  const { options, errors } = parseOptions({ slots: { basalt: "auto", "corridor-inference": 1 }, tiers: {} })
+  expect(errors).toEqual([])
+  expect(options.slots).toEqual({ basalt: "auto", "corridor-inference": 1 })
+})
+
 test("slots: a non-object is an error and the default stays", () => {
   for (const bad of [3, "basalt", [1], null]) {
     const { options, errors } = parseOptions({ slots: bad, tiers: {} })
@@ -189,6 +195,13 @@ test("slots: a value that is not a whole number >= 1 is an error and that key is
   expect(errors).toHaveLength(7)
   for (const e of errors) expect(e).toContain("whole number >= 1")
   expect(options.slots).toEqual({ basalt: 1 })
+  // beside a whole number only the exact string "auto" is accepted; anything else drops the key
+  for (const bad of ["AUTO", "3", true]) {
+    const { options: o, errors: errs } = parseOptions({ slots: { basalt: bad }, tiers: {} })
+    expect(errs).toHaveLength(1)
+    expect(errs[0]).toContain('"auto"')
+    expect(o.slots).toEqual({})
+  }
 })
 
 test("slots: a reserved key such as __proto__ or constructor is stored as an own key", () => {
