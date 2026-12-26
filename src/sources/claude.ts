@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import type { LimitSource, SourceReading } from "../board.ts"
 import type { UsageWindow } from "../types.ts"
 import { bounded, discard, errorName, TIMEOUT } from "./bounded.ts"
@@ -178,6 +181,41 @@ export function claudeSource(deps: { fetch: Fetch; credentialsPath: string; read
     },
   }
 }
+
+/** Runs the Claude CLI once. `run` is injectable so tests never spawn a process. */
+export type DoctorRun = (bin: string, args: readonly string[], opts: { timeout: number; cwd: string }) => Promise<void>
+
+const DOCTOR_TIMEOUT_MS = 30_000
+
+/**
+ * Lets the Claude CLI refresh the stored login by running `claude doctor` — a
+ * health check that sends no prompt and burns no tokens, but refreshes the
+ * credentials file as part of its sign-in check. Fixed arguments, no shell,
+ * output discarded. Never throws; a failed run simply leaves the file as it
+ * was, and the caller re-reads it. When `claude` is not on PATH, one retry
+ * at `~/.local/bin/claude` covers the usual install location.
+ */
+export async function refreshClaudeViaDoctor(deps: { bin?: string; timeoutMs?: number; cwd?: string; run?: DoctorRun }): Promise<void> {
+  const run = deps.run ?? defaultDoctorRun
+  const timeout = deps.timeoutMs ?? DOCTOR_TIMEOUT_MS
+  const cwd = deps.cwd ?? homedir()
+  const bin = deps.bin ?? "claude"
+  try {
+    await run(bin, ["doctor"], { timeout, cwd })
+  } catch (err) {
+    if (bin === "claude" && (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      try { await run(join(homedir(), ".local", "bin", "claude"), ["doctor"], { timeout, cwd }) } catch { /* the caller re-reads; a failed refresh is just an expired token */ }
+    }
+  }
+}
+
+const defaultDoctorRun: DoctorRun = (bin, args, opts) =>
+  new Promise<void>((resolve, reject) => {
+    execFile(bin, [...args], { timeout: opts.timeout, cwd: opts.cwd, killSignal: "SIGKILL" }, (err) => {
+      if (err) reject(err)
+      else resolve()
+    })
+  })
 
 /** True when the credentials file holds an access token, expired or not. Never throws. */
 export async function claudeHasLogin(readFile: (p: string) => Promise<string>, credentialsPath: string): Promise<boolean> {

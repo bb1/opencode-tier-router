@@ -7,7 +7,8 @@
  *   bun <plugin dir>/scripts/consumption.ts [--config <opencode.jsonc>] [--json]
  *
  * Read-only, apart from what the limit sources already do: the plugin's own Codex login may be
- * refreshed, exactly as in the plugin. With `cloud: false` no cloud host is contacted.
+ * refreshed, and an expired Claude login via `claude doctor`, exactly as in the plugin. With
+ * `cloud: false` no cloud host is contacted.
  * Outside OpenCode the OpenRouter key is taken from OPENROUTER_API_KEY, when set.
  * Exit 1 only when the config or the tier router entry cannot be read.
  */
@@ -19,7 +20,7 @@ import { findRouterEntry } from "../src/check.ts"
 import { buildReport, formatReport } from "../src/consumption.ts"
 import { parseOptions } from "../src/options.ts"
 import { quietWindow } from "../src/quiet.ts"
-import { claudeHasLogin, claudeSource } from "../src/sources/claude.ts"
+import { claudeHasLogin, claudeSource, refreshClaudeViaDoctor } from "../src/sources/claude.ts"
 import { loadCodexToken, nodeCodexFs, type CodexToken } from "../src/sources/codex-auth.ts"
 import { localProbe } from "../src/sources/local.ts"
 import { openaiSource } from "../src/sources/openai.ts"
@@ -68,7 +69,7 @@ const token = () => (codexToken ??= loadCodexToken({
 const openRouterKey = async () => process.env.OPENROUTER_API_KEY || undefined
 
 const sources: LimitSource[] = [
-  claudeSource({ fetch, credentialsPath, readFile: readText }),
+  claudeSource({ fetch, credentialsPath, readFile: readText, refresh: () => refreshClaudeViaDoctor({ bin: process.env.CLAUDE_CLI ?? "claude" }) }),
   openaiSource({ fetch, token }),
   openRouterSource({ fetch, key: openRouterKey }),
 ].filter((s) => used.has(s.providerID))

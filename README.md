@@ -63,7 +63,7 @@ Add the plugin to `~/.config/opencode/opencode.jsonc` and put your agents on tie
 
 Then run `/router` in OpenCode. It shows the model each tier would use and any configuration warnings.
 
-To read ChatGPT limits, the plugin needs [its own Codex login](docs/reference.md#chatgpt-usage). Claude limits use your existing Claude Code login, read-only.
+To read ChatGPT limits, the plugin needs [its own Codex login](docs/reference.md#chatgpt-usage). Claude limits use your existing Claude Code login; when its token expires, the router runs `claude doctor` to let the CLI refresh it.
 
 ## Options
 
