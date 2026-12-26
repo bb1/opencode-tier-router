@@ -7,7 +7,8 @@ import { formatModel, slotsOf, type Options, type ProviderState, type Snapshot }
  * The router's status as plain text, in this order: `cloud: on` or `cloud: off`;
  * one line per provider in snapshot order
  * (`name  state  used%  resets <time>  running N  spend $x of $cap today`, `running N/M` for a
- * provider with M slots,
+ * provider with M slots — for one with `slots: "auto"`, `running N/M (host, KV <used>/<budget>)`,
+ * or `running N (KV unknown)` when the host reports no KV reading,
  * each part only when known, plus the detail when the state is not ok); a blank
  * line; one line per tier with the model `choose` picks now (no current model)
  * and why, or why it is unavailable; a blank line and `managed sessions: N`; then
@@ -49,7 +50,7 @@ function providerParts(name: string, st: ProviderState, at: number, opts: Option
     // the server's live slot count, the host's live KV occupancy in parens; with no KV reading the
     // denominator is unknown, never guessed.
     const count = st.used ?? st.running
-    if (st.kvUsed === undefined || st.kvBudget === undefined || st.kvSlots === undefined) {
+    if (st.kvUsed === undefined || st.kvBudget === undefined || st.kvSlots === undefined || st.kvSlots <= 0) {
       parts.push(`running ${count} (KV unknown)`)
     } else {
       parts.push(`running ${count}/${st.kvSlots} (host, KV ${formatTokens(st.kvUsed)}/${formatTokens(st.kvBudget)})`)

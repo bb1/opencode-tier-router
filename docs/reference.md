@@ -173,7 +173,7 @@ Local hosts serve a limited number of sessions at once. `slots` sets that limit 
   The cloud entries' reasons, in `models` and in `fallback`, are left out of this message. An orchestrator should retry the dispatch later.
 - When other causes are mixed in, for example a host that is down, each full host is listed with the other reasons as `basalt 3/3 slots busy`, for example `mid unavailable: basalt down, corridor-inference 1/1 slots busy, claude-agent cloud off`.
 - `slots` on a cloud provider (`claude-agent`, `openai`, `openrouter`), or a value that is neither `"auto"` nor a whole number of at least 1, is a config error, and that key is ignored.
-- The status shows `running N/M` for a provider with slots, `running N` otherwise, and for an `auto` provider `running N/M (host, KV <used>/<budget>)` — or `running N (KV unknown)` when the host reports no KV; with an event stream, `running N/M (host total)`. The consumption script does not count running sessions.
+- The status shows `running N/M` for a provider with numeric slots — with an event stream, `running N/M (host total)` — and `running N` otherwise; for an `auto` provider `running N/M (host, KV <used>/<budget>)`, or `running N (KV unknown)` when the host reports no KV. The consumption script does not count running sessions.
 
 ### Live KV admission (`"auto"`)
 
@@ -183,9 +183,10 @@ Local hosts serve a limited number of sessions at once. `slots` sets that limit 
 "slots": { "basalt": "auto", "corridor-inference": 1 }
 ```
 
+- `auto` needs a `hostStatus` entry of `kind: "slots"` for the provider: the KV totals come only from a slots poll. Without one — or with a `queue`/`events` entry — every new session is refused `KV unknown`, and the plugin reports a config warning naming the provider at load.
 - The budget is the smallest live `n_ctx` across the host's slots; the reserve is one tenth of the budget, rounded up. A new session is admitted while `kvUsed + reserve ≤ budget`; over it the host is skipped with `KV <used> + <reserve> reserve over <budget>`, and in the status and the refusal it appears as `basalt 950k/1M KV`.
 - The server's live slot count is a hard ceiling on concurrent requests: a host reporting as many busy slots as it has is skipped with `N/M slots busy` (`6/6`). The router's own reserved sessions alone never trip it — the KV gate already protects the context they hold.
-- Unknown KV fails closed, for new sessions only: a report that is partial or malformed — an entry without a finite `ctx_used >= 0` or `n_ctx > 0` — carries no KV totals, and the host is skipped with `KV unknown`, never guessed as 0. Numeric slots and unlisted providers keep their fail-open behavior.
+- Unknown KV fails closed, for new sessions only: a report that is partial, malformed, or an empty array — an entry without a finite `ctx_used >= 0` or a finite `n_ctx > 0` — carries no KV totals, and the host is skipped with `KV unknown`, never guessed as 0. Numeric slots and unlisted providers keep their fail-open behavior.
 - `auto` gates new sessions only: a session already running on the host, and the idle re-route, bypass the gate exactly as they bypass numeric slots. A sticky session stays on an over-budget host.
 - The status shows `running N/M (host, KV <used>/<budget>)` — the count against the server's live slot count, the live KV occupancy in parens; with no KV reading, `running N (KV unknown)`, no denominator guessed. The routing line carries the same view: `basalt 0/6 running, KV 944k/1M`.
 - A refusal where every local entry is skipped only for its slots names each host in its own form, mixed: `mid unavailable: all local slots busy: basalt 950k/1M KV, corridor-inference 1/1`. A `KV unknown` host is not a "slots busy" host: it is named as it stands, `mid unavailable: basalt KV unknown`.

@@ -519,6 +519,28 @@ test("auto: an over-budget auto provider and a full numeric provider refuse nami
   )
 })
 
+test("auto: one request below the slot ceiling is admitted while the KV has headroom", () => {
+  // hostBusy 5 of 6 slots (kvSlots − 1): the ceiling only blocks at 6; the KV gate admits 1k used.
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 1_000, hostBusy: 5, running: 5 }) })
+  const d = expectRoute(choose(autoTier, s, AUTO), "basalt/q#xhigh")
+  expect(routed(d).reason).toBe("basalt 5/6 running, KV 1k/1M")
+})
+
+test("auto: one token over the reserve boundary is refused (kvUsed = budget − reserve + 1)", () => {
+  // budget 1048576, reserve ceil(104857.6) = 104858; 943718 is the last admitted token, 943719 is not.
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 943_719 }) })
+  expect(expectRefuse(choose(autoTier, s, AUTO))).toBe("autoTier unavailable: all local slots busy: basalt 944k/1M KV")
+})
+
+test("auto as a fallback entry: KV headroom routes through it, over budget refuses naming it", () => {
+  const t = tier("autoFb", ["openai/sol#low"], "basalt/q#xhigh")
+  const dry = { openai: p("cloud", "exhausted", { usedPct: 100 }) }
+  const ok = expectRoute(choose(t, snap(true, { ...dry, basalt: kvBasalt({ kvUsed: 1_000 }) }), AUTO), "basalt/q#xhigh", "fallback")
+  expect(routed(ok).reason).toBe("fallback: openai exhausted")
+  const msg = expectRefuse(choose(t, snap(true, { ...dry, basalt: kvBasalt({ kvUsed: 950_000 }) }), AUTO))
+  expect(msg).toBe("autoFb unavailable: all local slots busy: basalt 950k/1M KV")
+})
+
 // ---- tier semantics: `models` are equals ranked by headroom; `fallback` is an ordered list ----
 
 function tierOf(name: string, raw: Record<string, unknown>): Tier {
