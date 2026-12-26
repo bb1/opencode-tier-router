@@ -12,7 +12,7 @@ import { describeError, LimitBoard, type LimitSource, type LocalProbe, type Stre
 import { parseOptions } from "./options.ts"
 import { quietWindow } from "./quiet.ts"
 import { createRouter, RouterFault, RouterRefusal, type PromptOutcome, type RetryEvent, type RouterDeps } from "./router.ts"
-import { claudeHasLogin, claudeSource } from "./sources/claude.ts"
+import { claudeHasLogin, claudeSource, refreshClaudeViaDoctor } from "./sources/claude.ts"
 import { loadCodexToken, nodeCodexFs } from "./sources/codex-auth.ts"
 import { bounded, TIMEOUT } from "./sources/bounded.ts"
 import { localProbe } from "./sources/local.ts"
@@ -128,7 +128,7 @@ export default Plugin.define({
       return credential?.type === "key" ? credential.key : undefined
     }
     const all: LimitSource[] = [
-      claudeSource({ fetch, credentialsPath, readFile: readText }),
+      claudeSource({ fetch, credentialsPath, readFile: readText, refresh: () => refreshClaudeViaDoctor({ bin: process.env.CLAUDE_CLI ?? "claude" }) }),
       openaiSource({
         fetch,
         token: () =>

@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import type { LimitSource, SourceReading } from "../board.ts"
 import type { UsageWindow } from "../types.ts"
 import { bounded, discard, errorName, TIMEOUT } from "./bounded.ts"
@@ -105,49 +108,122 @@ function parse(body: unknown): SourceReading {
   return reading
 }
 
-/** Usage for claude.ai with the Claude Code OAuth token, read-only. Never refreshes or writes the credentials. */
-export function claudeSource(deps: { fetch: Fetch; credentialsPath: string; readFile: (p: string) => Promise<string>; timeoutMs?: number }): LimitSource {
+/**
+ * Usage for claude.ai with the Claude Code OAuth token. The credentials file is
+ * only read, never written: an expired token first goes through `deps.refresh`
+ * (production: `claude doctor`, which lets the CLI refresh the login), then the
+ * file is re-read. A failed refresh is still just an expired token.
+ */
+export function claudeSource(deps: { fetch: Fetch; credentialsPath: string; readFile: (p: string) => Promise<string>; timeoutMs?: number; refresh?: () => Promise<void> }): LimitSource {
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
   return {
     providerID: "claude-agent",
     ttlMs: TTL_MS,
     async read(now: number): Promise<SourceReading> {
-      const creds = await readCredentials(deps.readFile, deps.credentialsPath)
+      // At most one refresh per read: an expiry refresh that then meets a 401
+      // must not run doctor again (worst case two 30 s timeouts per read).
+      let refreshedOnce = false
+      const refreshOnce = async () => {
+        if (refreshedOnce) return
+        refreshedOnce = true
+        try { await deps.refresh?.() } catch { /* a failed refresh is still just an expired token */ }
+      }
+      let creds = await readCredentials(deps.readFile, deps.credentialsPath)
       if (creds === undefined) return unknown("claude credentials unreadable")
-      if (creds.expiresAt !== undefined && creds.expiresAt <= now) return unknown("claude token expired")
+      if (creds.expiresAt !== undefined && creds.expiresAt <= now) {
+        await refreshOnce()
+        creds = await readCredentials(deps.readFile, deps.credentialsPath)
+        if (creds === undefined) return unknown("claude credentials unreadable")
+        if (creds.expiresAt !== undefined && creds.expiresAt <= now) return unknown("claude token expired")
+      }
 
-      let result: { status: number } | { text: string } | typeof TIMEOUT
-      try {
-        result = await bounded(timeoutMs, async (signal) => {
-          const res = await deps.fetch(USAGE_URL, {
-            method: "GET",
-            headers: { Authorization: `Bearer ${creds.accessToken}`, "User-Agent": USER_AGENT, Accept: "application/json" },
-            redirect: "error", // the token must never follow a redirect to another host
-            signal,
+      const usage = async (token: Credentials): Promise<{ kind: "reading"; reading: SourceReading } | { kind: "http"; status: number } | { kind: "timeout" } | { kind: "not-json" } | { kind: "error"; name: string }> => {
+        let result: { status: number } | { text: string } | typeof TIMEOUT
+        try {
+          result = await bounded(timeoutMs, async (signal) => {
+            const res = await deps.fetch(USAGE_URL, {
+              method: "GET",
+              headers: { Authorization: `Bearer ${token.accessToken}`, "User-Agent": USER_AGENT, Accept: "application/json" },
+              redirect: "error", // the token must never follow a redirect to another host
+              signal,
+            })
+            if (!res.ok) {
+              discard(res)
+              return { status: res.status }
+            }
+            return { text: await res.text() }
           })
-          if (!res.ok) {
-            discard(res)
-            return { status: res.status }
-          }
-          return { text: await res.text() }
-        })
-      } catch (err) {
-        return unknown(`claude usage: request failed (${errorName(err)})`)
+        } catch (err) {
+          return { kind: "error", name: errorName(err) }
+        }
+        if (result === TIMEOUT) return { kind: "timeout" }
+        if ("status" in result) return { kind: "http", status: result.status }
+        let body: unknown
+        try {
+          body = JSON.parse(result.text)
+        } catch {
+          return { kind: "not-json" }
+        }
+        const reading = parseClaudeUsage(body)
+        if (token.planKey !== undefined) reading.planKey = token.planKey
+        return { kind: "reading", reading }
       }
-      if (result === TIMEOUT) return unknown("timeout")
-      if ("status" in result) return unknown(`claude usage: HTTP ${result.status}`)
-      let body: unknown
-      try {
-        body = JSON.parse(result.text)
-      } catch {
-        return unknown("claude usage: response is not JSON")
+
+      let attempt = await usage(creds)
+      if (attempt.kind === "http" && attempt.status === 401) {
+        // The token looked valid but was rejected (e.g. the CLI refreshed it
+        // underneath us): refresh once and retry once, never a loop.
+        await refreshOnce()
+        const refreshed = await readCredentials(deps.readFile, deps.credentialsPath)
+        // Retry only with a different, still-valid token: an unchanged file means
+        // the refresh did nothing, and the same token would 401 again.
+        if (refreshed !== undefined && refreshed.accessToken !== creds.accessToken && !(refreshed.expiresAt !== undefined && refreshed.expiresAt <= now)) {
+          attempt = await usage(refreshed)
+        }
       }
-      const reading = parseClaudeUsage(body)
-      if (creds.planKey !== undefined) reading.planKey = creds.planKey
-      return reading
+      if (attempt.kind === "reading") return attempt.reading
+      if (attempt.kind === "timeout") return unknown("timeout")
+      if (attempt.kind === "http") return unknown(`claude usage: HTTP ${attempt.status}`)
+      if (attempt.kind === "not-json") return unknown("claude usage: response is not JSON")
+      return unknown(`claude usage: request failed (${attempt.name})`)
     },
   }
 }
+
+/** Runs the Claude CLI once. `run` is injectable so tests never spawn a process. */
+export type DoctorRun = (bin: string, args: readonly string[], opts: { timeout: number; cwd: string }) => Promise<void>
+
+const DOCTOR_TIMEOUT_MS = 30_000
+
+/**
+ * Lets the Claude CLI refresh the stored login by running `claude doctor` — a
+ * health check that sends no prompt and burns no tokens, but refreshes the
+ * credentials file as part of its sign-in check. Fixed arguments, no shell,
+ * output discarded. Never throws; a failed run simply leaves the file as it
+ * was, and the caller re-reads it. When `claude` is not on PATH, one retry
+ * at `~/.local/bin/claude` covers the usual install location.
+ */
+export async function refreshClaudeViaDoctor(deps: { bin?: string; timeoutMs?: number; cwd?: string; run?: DoctorRun }): Promise<void> {
+  const run = deps.run ?? defaultDoctorRun
+  const timeout = deps.timeoutMs ?? DOCTOR_TIMEOUT_MS
+  const cwd = deps.cwd ?? homedir()
+  const bin = deps.bin ?? "claude"
+  try {
+    await run(bin, ["doctor"], { timeout, cwd })
+  } catch (err) {
+    if (bin === "claude" && (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      try { await run(join(homedir(), ".local", "bin", "claude"), ["doctor"], { timeout, cwd }) } catch { /* the caller re-reads; a failed refresh is just an expired token */ }
+    }
+  }
+}
+
+const defaultDoctorRun: DoctorRun = (bin, args, opts) =>
+  new Promise<void>((resolve, reject) => {
+    execFile(bin, [...args], { timeout: opts.timeout, cwd: opts.cwd, killSignal: "SIGKILL" }, (err) => {
+      if (err) reject(err)
+      else resolve()
+    })
+  })
 
 /** True when the credentials file holds an access token, expired or not. Never throws. */
 export async function claudeHasLogin(readFile: (p: string) => Promise<string>, credentialsPath: string): Promise<boolean> {

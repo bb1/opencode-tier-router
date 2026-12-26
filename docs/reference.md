@@ -245,7 +245,7 @@ CODEX_HOME=~/.local/share/opencode-tier-router/codex npx @openai/codex login
 - The usage read is the plan's: the 5-hour and weekly windows.
 - If OpenCode's share of the ChatGPT plan is set below 100%, this reading over-reports the headroom. The reactive layer still catches the 429.
 
-The Claude usage is read with the Claude Code login in `~/.claude/.credentials.json`. That file is only read, never written or refreshed.
+The Claude usage is read with the Claude Code login in `~/.claude/.credentials.json`. The router only reads that file, never writes it. When the stored token is expired, or the usage request returns 401, the router runs `claude doctor` — a health check that sends no prompt and burns no tokens — to let the CLI refresh the login, then re-reads the file. If that fails, `claude-agent` shows as `unknown`.
 
 Every request that carries a token or key (Claude usage, ChatGPT usage, Codex token refresh, OpenRouter key) refuses redirects, so a credential is never sent on to another host.
 

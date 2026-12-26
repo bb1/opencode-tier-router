@@ -36,6 +36,18 @@ function readFileOf(files: Record<string, string>) {
   }
 }
 
+/** A credentials file whose contents swap when `swap()` runs — the stand-in for `claude doctor` refreshing it. */
+function mutableCreds(initial: string, refreshed: string) {
+  let current = initial
+  return {
+    readFile: async (p: string) => {
+      if (p !== CREDS_PATH) throw new Error("ENOENT")
+      return current
+    },
+    swap: () => { current = refreshed },
+  }
+}
+
 const headersOf = (call: Call): Record<string, string> => Object.fromEntries(new Headers(call.init?.headers).entries())
 
 /** No reading may carry a secret anywhere in it. */
@@ -180,12 +192,112 @@ test("claude source compares expiry against the given now, not the wall clock", 
   expect(f.calls).toHaveLength(1)
 })
 
+const REFRESHED_TOKEN = "sk-ant-oat01-SECRET-refreshed-token"
+const refreshedCreds = (expiresAt: number) => JSON.stringify({ claudeAiOauth: { accessToken: REFRESHED_TOKEN, refreshToken: "sk-ant-ort01-SECRET-new-refresh", expiresAt, scopes: ["user:inference"] } })
+
+test("claude source refreshes an expired token, then reads usage with the new token", async () => {
+  const store = mutableCreds(creds(NOW - 1), refreshedCreds(NOW + 3_600_000))
+  let refreshCalls = 0
+  const f = fakeFetch(async () => json(fixture("claude-usage.json")))
+  const src = claudeSource({
+    fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: store.readFile,
+    refresh: async () => { refreshCalls++; store.swap() },
+  })
+  const r = await src.read(NOW)
+  expect(r).toMatchObject({ state: "ok", usedPct: 8.9 })
+  expect(refreshCalls).toBe(1)
+  expect(f.calls).toHaveLength(1)
+  expect(headersOf(f.calls[0]!).authorization).toBe(`Bearer ${REFRESHED_TOKEN}`)
+  expectNoSecret(r)
+})
+
+test("claude source with an expired token and a failing refresh is unknown and makes no usage request", async () => {
+  const store = mutableCreds(creds(NOW - 1), creds(NOW - 1)) // refresh runs, file still holds the expired token
+  let refreshCalls = 0
+  const f = fakeFetch(async () => json(fixture("claude-usage.json")))
+  const src = claudeSource({
+    fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: store.readFile,
+    refresh: async () => { refreshCalls++; store.swap() },
+  })
+  expect(await src.read(NOW)).toEqual({ state: "unknown", detail: "claude token expired" })
+  expect(refreshCalls).toBe(1)
+  expect(f.calls).toHaveLength(0)
+})
+
+test("claude source with an expired token and a throwing refresh is unknown and never throws", async () => {
+  const f = fakeFetch(async () => json(fixture("claude-usage.json")))
+  const src = claudeSource({
+    fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: readFileOf({ [CREDS_PATH]: creds(NOW - 1) }),
+    refresh: async () => { throw new Error("claude doctor blew up") },
+  })
+  expect(await src.read(NOW)).toEqual({ state: "unknown", detail: "claude token expired" })
+  expect(f.calls).toHaveLength(0)
+})
+
+test("claude source with a valid token never calls refresh", async () => {
+  let refreshCalls = 0
+  const f = fakeFetch(async () => json(fixture("claude-usage.json")))
+  const src = claudeSource({
+    fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: readFileOf({ [CREDS_PATH]: creds(NOW + 3_600_000) }),
+    refresh: async () => { refreshCalls++ },
+  })
+  expect((await src.read(NOW)).state).toBe("ok")
+  expect(refreshCalls).toBe(0)
+})
+
 test("claude source on 401 is unknown and reports only the status", async () => {
   const f = fakeFetch(async () => new Response(`{"error":"invalid token ${TOKEN}"}`, { status: 401 }))
   const src = claudeSource({ fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: readFileOf({ [CREDS_PATH]: creds(NOW + 3_600_000) }) })
   const r = await src.read(NOW)
   expect(r).toEqual({ state: "unknown", detail: "claude usage: HTTP 401" })
   expectNoSecret(r)
+})
+
+test("claude source on 401 refreshes and retries once with the new token", async () => {
+  const store = mutableCreds(creds(NOW + 3_600_000), refreshedCreds(NOW + 3_600_000))
+  let refreshCalls = 0
+  let usageCalls = 0
+  const f = fakeFetch(async () => {
+    usageCalls++
+    return usageCalls === 1 ? new Response("unauthorized", { status: 401 }) : json(fixture("claude-usage.json"))
+  })
+  const src = claudeSource({
+    fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: store.readFile,
+    refresh: async () => { refreshCalls++; store.swap() },
+  })
+  const r = await src.read(NOW)
+  expect(r).toMatchObject({ state: "ok", usedPct: 8.9 })
+  expect(refreshCalls).toBe(1)
+  expect(f.calls).toHaveLength(2)
+  expect(headersOf(f.calls[0]!).authorization).toBe(`Bearer ${TOKEN}`)
+  expect(headersOf(f.calls[1]!).authorization).toBe(`Bearer ${REFRESHED_TOKEN}`)
+  expectNoSecret(r)
+})
+
+test("claude source on 401 with a failing refresh reports HTTP 401 once", async () => {
+  const store = mutableCreds(creds(NOW + 3_600_000), creds(NOW + 3_600_000)) // refresh runs, file unchanged
+  let refreshCalls = 0
+  const f = fakeFetch(async () => new Response("unauthorized", { status: 401 }))
+  const src = claudeSource({
+    fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: store.readFile,
+    refresh: async () => { refreshCalls++; store.swap() },
+  })
+  expect(await src.read(NOW)).toEqual({ state: "unknown", detail: "claude usage: HTTP 401" })
+  expect(refreshCalls).toBe(1)
+  expect(f.calls).toHaveLength(1)
+})
+
+test("claude source refreshes at most once per read when expiry is followed by a 401", async () => {
+  const store = mutableCreds(creds(NOW - 1), refreshedCreds(NOW + 3_600_000))
+  let refreshCalls = 0
+  const f = fakeFetch(async () => new Response("unauthorized", { status: 401 }))
+  const src = claudeSource({
+    fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: store.readFile,
+    refresh: async () => { refreshCalls++; store.swap() },
+  })
+  expect(await src.read(NOW)).toEqual({ state: "unknown", detail: "claude usage: HTTP 401" })
+  expect(refreshCalls).toBe(1) // the expiry refresh counts; the 401 must not run doctor again
+  expect(f.calls).toHaveLength(1)
 })
 
 test("claude source on a network error is unknown without leaking the token", async () => {
