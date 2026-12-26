@@ -126,35 +126,55 @@ export function claudeSource(deps: { fetch: Fetch; credentialsPath: string; read
         if (creds.expiresAt !== undefined && creds.expiresAt <= now) return unknown("claude token expired")
       }
 
-      let result: { status: number } | { text: string } | typeof TIMEOUT
-      try {
-        result = await bounded(timeoutMs, async (signal) => {
-          const res = await deps.fetch(USAGE_URL, {
-            method: "GET",
-            headers: { Authorization: `Bearer ${creds.accessToken}`, "User-Agent": USER_AGENT, Accept: "application/json" },
-            redirect: "error", // the token must never follow a redirect to another host
-            signal,
+      const usage = async (token: Credentials): Promise<{ kind: "reading"; reading: SourceReading } | { kind: "http"; status: number } | { kind: "timeout" } | { kind: "not-json" } | { kind: "error"; name: string }> => {
+        let result: { status: number } | { text: string } | typeof TIMEOUT
+        try {
+          result = await bounded(timeoutMs, async (signal) => {
+            const res = await deps.fetch(USAGE_URL, {
+              method: "GET",
+              headers: { Authorization: `Bearer ${token.accessToken}`, "User-Agent": USER_AGENT, Accept: "application/json" },
+              redirect: "error", // the token must never follow a redirect to another host
+              signal,
+            })
+            if (!res.ok) {
+              discard(res)
+              return { status: res.status }
+            }
+            return { text: await res.text() }
           })
-          if (!res.ok) {
-            discard(res)
-            return { status: res.status }
-          }
-          return { text: await res.text() }
-        })
-      } catch (err) {
-        return unknown(`claude usage: request failed (${errorName(err)})`)
+        } catch (err) {
+          return { kind: "error", name: errorName(err) }
+        }
+        if (result === TIMEOUT) return { kind: "timeout" }
+        if ("status" in result) return { kind: "http", status: result.status }
+        let body: unknown
+        try {
+          body = JSON.parse(result.text)
+        } catch {
+          return { kind: "not-json" }
+        }
+        const reading = parseClaudeUsage(body)
+        if (token.planKey !== undefined) reading.planKey = token.planKey
+        return { kind: "reading", reading }
       }
-      if (result === TIMEOUT) return unknown("timeout")
-      if ("status" in result) return unknown(`claude usage: HTTP ${result.status}`)
-      let body: unknown
-      try {
-        body = JSON.parse(result.text)
-      } catch {
-        return unknown("claude usage: response is not JSON")
+
+      let attempt = await usage(creds)
+      if (attempt.kind === "http" && attempt.status === 401) {
+        // The token looked valid but was rejected (e.g. the CLI refreshed it
+        // underneath us): refresh once and retry once, never a loop.
+        try { await deps.refresh?.() } catch { /* fall through to the 401 reading */ }
+        const refreshed = await readCredentials(deps.readFile, deps.credentialsPath)
+        // Retry only with a different, still-valid token: an unchanged file means
+        // the refresh did nothing, and the same token would 401 again.
+        if (refreshed !== undefined && refreshed.accessToken !== creds.accessToken && !(refreshed.expiresAt !== undefined && refreshed.expiresAt <= now)) {
+          attempt = await usage(refreshed)
+        }
       }
-      const reading = parseClaudeUsage(body)
-      if (creds.planKey !== undefined) reading.planKey = creds.planKey
-      return reading
+      if (attempt.kind === "reading") return attempt.reading
+      if (attempt.kind === "timeout") return unknown("timeout")
+      if (attempt.kind === "http") return unknown(`claude usage: HTTP ${attempt.status}`)
+      if (attempt.kind === "not-json") return unknown("claude usage: response is not JSON")
+      return unknown(`claude usage: request failed (${attempt.name})`)
     },
   }
 }

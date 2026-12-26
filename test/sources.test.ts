@@ -253,6 +253,40 @@ test("claude source on 401 is unknown and reports only the status", async () => 
   expectNoSecret(r)
 })
 
+test("claude source on 401 refreshes and retries once with the new token", async () => {
+  const store = mutableCreds(creds(NOW + 3_600_000), refreshedCreds(NOW + 3_600_000))
+  let refreshCalls = 0
+  let usageCalls = 0
+  const f = fakeFetch(async () => {
+    usageCalls++
+    return usageCalls === 1 ? new Response("unauthorized", { status: 401 }) : json(fixture("claude-usage.json"))
+  })
+  const src = claudeSource({
+    fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: store.readFile,
+    refresh: async () => { refreshCalls++; store.swap() },
+  })
+  const r = await src.read(NOW)
+  expect(r).toMatchObject({ state: "ok", usedPct: 8.9 })
+  expect(refreshCalls).toBe(1)
+  expect(f.calls).toHaveLength(2)
+  expect(headersOf(f.calls[0]!).authorization).toBe(`Bearer ${TOKEN}`)
+  expect(headersOf(f.calls[1]!).authorization).toBe(`Bearer ${REFRESHED_TOKEN}`)
+  expectNoSecret(r)
+})
+
+test("claude source on 401 with a failing refresh reports HTTP 401 once", async () => {
+  const store = mutableCreds(creds(NOW + 3_600_000), creds(NOW + 3_600_000)) // refresh runs, file unchanged
+  let refreshCalls = 0
+  const f = fakeFetch(async () => new Response("unauthorized", { status: 401 }))
+  const src = claudeSource({
+    fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: store.readFile,
+    refresh: async () => { refreshCalls++; store.swap() },
+  })
+  expect(await src.read(NOW)).toEqual({ state: "unknown", detail: "claude usage: HTTP 401" })
+  expect(refreshCalls).toBe(1)
+  expect(f.calls).toHaveLength(1)
+})
+
 test("claude source on a network error is unknown without leaking the token", async () => {
   const f = fakeFetch(async () => { throw new TypeError(`fetch failed Bearer ${TOKEN}`) })
   const src = claudeSource({ fetch: f.fetch, credentialsPath: CREDS_PATH, readFile: readFileOf({ [CREDS_PATH]: creds(NOW + 3_600_000) }) })
