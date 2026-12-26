@@ -44,7 +44,7 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
   "options": {
     "cloud": true,
     "overflow": { "provider": "openrouter", "dailyCapUSD": 10 },
-    "slots": { "basalt": 3, "corridor-inference": 1 },
+    "slots": { "basalt": "auto", "corridor-inference": 1 },
     "tiers": {
       "junior": { "models": ["basalt/qwen4-35b-a3b#low", "corridor-inference/qwen4-35b-a3b#low"] },
       "mid": {
@@ -78,7 +78,7 @@ Load the plugin from a local checkout through `plugins` in `opencode.jsonc`, and
 | `overflow.provider` | `"openrouter"` | The paid provider. Every entry on it is an overflow entry. |
 | `overflow.dailyCapUSD` | `10` | Overflow entries are skipped once today's spend reaches this. |
 | `cooldownMinutes` | `15` | How long a provider stays marked exhausted after a quota error that states no wait. |
-| `slots` | `{}` | Concurrent-session limit per local provider, for example `{ "basalt": 3, "corridor-inference": 1 }`. A provider not listed is unlimited. See "Slots" below. |
+| `slots` | `{}` | Concurrent-session limit per local provider: a whole number, or `"auto"` to admit new sessions by the host's live KV occupancy, for example `{ "basalt": "auto", "corridor-inference": 1 }`. A provider not listed is unlimited. See "Slots" below. |
 | `quietHours` | `{}` | Per-provider local-time windows `"HH:MM-HH:MM"` (may cross midnight), for example `{ "corridor-inference": "22:50-01:00" }`. Inside a window the plugin does not touch the provider's host at all: no liveness probes, no assignments; a session on it moves away at its next prompt. A turn already in flight when the window opens still reaches the host until it ends. |
 | `offHours` | none | The local-time window `"HH:MM-HH:MM"` (may cross midnight) in which this machine is normally off, for example `"23:00-08:00"`. Advisory: pacing, slot counts and runway leave these hours out, and `router_status` advises winding down from an hour before. Routing never reads it, so late work is served as usual. Not to be confused with `quietHours`, which blocks a host. |
 | `maxRunningMinutes` | `120` | A session OpenCode calls running is ignored after this long without activity. See "Slots" below. |
@@ -153,7 +153,7 @@ Each move is logged, and a primary session's model is told through its context e
 
 ## Slots
 
-Local hosts serve a limited number of sessions at once. `slots` sets that limit per local provider:
+Local hosts serve a limited number of sessions at once. `slots` sets that limit per local provider — a fixed count, or `"auto"` for admission by the host's live KV cache:
 
 ```jsonc
 "slots": { "basalt": 3, "corridor-inference": 1 }
@@ -172,8 +172,23 @@ Local hosts serve a limited number of sessions at once. `slots` sets that limit 
 
   The cloud entries' reasons, in `models` and in `fallback`, are left out of this message. An orchestrator should retry the dispatch later.
 - When other causes are mixed in, for example a host that is down, each full host is listed with the other reasons as `basalt 3/3 slots busy`, for example `mid unavailable: basalt down, corridor-inference 1/1 slots busy, claude-agent cloud off`.
-- `slots` on a cloud provider (`claude-agent`, `openai`, `openrouter`), or a value that is not a whole number of at least 1, is a config error, and that key is ignored.
-- The status shows `running N/M` for a provider with slots, and `running N` otherwise; with an event stream, `running N/M (host total)`. The consumption script does not count running sessions.
+- `slots` on a cloud provider (`claude-agent`, `openai`, `openrouter`), or a value that is neither `"auto"` nor a whole number of at least 1, is a config error, and that key is ignored.
+- The status shows `running N/M` for a provider with slots, `running N` otherwise, and for an `auto` provider `running N/M (host, KV <used>/<budget>)` — or `running N (KV unknown)` when the host reports no KV; with an event stream, `running N/M (host total)`. The consumption script does not count running sessions.
+
+### Live KV admission (`"auto"`)
+
+`"auto"` drops the session count and admits a new session by the host's live KV occupancy instead — the KV totals the `hostStatus` poll reads (see below):
+
+```jsonc
+"slots": { "basalt": "auto", "corridor-inference": 1 }
+```
+
+- The budget is the smallest live `n_ctx` across the host's slots; the reserve is one tenth of the budget, rounded up. A new session is admitted while `kvUsed + reserve ≤ budget`; over it the host is skipped with `KV <used> + <reserve> reserve over <budget>`, and in the status and the refusal it appears as `basalt 950k/1M KV`.
+- The server's live slot count is a hard ceiling on concurrent requests: a host reporting as many busy slots as it has is skipped with `N/M slots busy` (`6/6`). The router's own reserved sessions alone never trip it — the KV gate already protects the context they hold.
+- Unknown KV fails closed, for new sessions only: a report that is partial or malformed — an entry without a finite `ctx_used >= 0` or `n_ctx > 0` — carries no KV totals, and the host is skipped with `KV unknown`, never guessed as 0. Numeric slots and unlisted providers keep their fail-open behavior.
+- `auto` gates new sessions only: a session already running on the host, and the idle re-route, bypass the gate exactly as they bypass numeric slots. A sticky session stays on an over-budget host.
+- The status shows `running N/M (host, KV <used>/<budget>)` — the count against the server's live slot count, the live KV occupancy in parens; with no KV reading, `running N (KV unknown)`, no denominator guessed. The routing line carries the same view: `basalt 0/6 running, KV 944k/1M`.
+- A refusal where every local entry is skipped only for its slots names each host in its own form, mixed: `mid unavailable: all local slots busy: basalt 950k/1M KV, corridor-inference 1/1`. A `KV unknown` host is not a "slots busy" host: it is named as it stands, `mid unavailable: basalt KV unknown`.
 
 **How sessions are counted.** At every routing decision the router reads OpenCode's own session list: a session whose `busy` is after its `idle` is running, on the provider of its model. Every session of this machine counts — subagents, primary sessions, resumed and woken ones, and those on a hand-picked model; the record decides, so a stale router memory does no harm. A fresh decision of the router covers the short gap until OpenCode records the session as running, and survives a reload. A session OpenCode calls running is ignored after `maxRunningMinutes` (default 120) without activity — each model step counts as activity; the limit catches a stale record, and also drops an agent whose single tool call runs that long. When the list cannot be read, the last good list carries the cap while it is under 60 s old — 60 s from the start of its read, the 60 s of a placement on purpose: a session started after that list was read still has its placement. After that, and right after a load whose first read fails, the router's own counts and placements carry it, fail-open; the own count is never mixed into a good list, because it still holds sessions that failed or were stopped. One log line per outage, `[tier-router] session list not readable: <reason>; slots use the last good list for up to 60 s, then the router's own count`, and the status names the fallback: `session list not readable; slots use the list read <N> s ago`, or `session list not readable; slots use the router's own count`.
 
@@ -193,11 +208,11 @@ The session record sees every OpenCode session of this machine. The load it cann
 }
 ```
 
-`kind: "slots"` counts entries with `is_processing: true` in a JSON array (a llama.cpp-style `/slots`); `kind: "queue"` reads `running`/`waiting` from an object. On each snapshot the router takes `max(host busy, its own session count)`, so the higher of the two governs and the host's number never raises a provider's `slots` cap — the cap stays policy. The status line and the skip reason show where the count came from: `running 1/1 (host)` vs `(sessions)`.
+`kind: "slots"` counts entries with `is_processing: true` in a JSON array (a llama.cpp-style `/slots`); `kind: "queue"` reads `running`/`waiting` from an object. A `slots` host also reports its KV totals: the sum of `ctx_used` over the entries, the smallest `n_ctx` among them, and the array length as the live slot count — but only when **every** entry carries a finite `ctx_used >= 0` and `n_ctx > 0`; a partial or malformed report carries the busy count and the slot count but no KV totals, and `slots: "auto"` fails closed on it (see "Slots"). On each snapshot the router takes `max(host busy, its own session count)`, so the higher of the two governs and the host's number never raises a provider's `slots` cap — the cap stays policy. The status line and the skip reason show where the count came from: `running 1/1 (host)` vs `(sessions)`.
 
 `kind: "events"` is for a llama-swap host and knows *who* each in-flight request belongs to: it consumes the in-flight event stream (`GET /api/events`, SSE) and classifies every request by its User-Agent. OpenCode hardcodes an `opencode/...` User-Agent on every model request, so its sessions — this router's and any other OpenCode instance's — are "ours"; hermes and manual clients are not. For such a provider the cap counts the sessions running on it **and** the in-flight requests of OpenCode, whichever is higher — so other clients never consume the budget (one hermes session no longer blocks dev sessions), while balance still ranks by total load. The session record sees the OpenCode instances of this machine; the in-flight half of the count is there for OpenCode on other machines. The status line reads `running 2/2 (host 3)` — the cap's count against the slots, the host's total in parens. The stream is quiet-gated like every request to the host: it closes when the provider's `quietHours` window starts (an idle socket sends nothing) and reconnects after it; while it is down — or the host does not serve the stream — the router falls back to its session counts, exactly like a failed `slots`/`queue` reading. A plugin reload stops the previous stream instead of leaking one.
 
-The reading is fail-open: an unreachable endpoint, a non-2xx, a timeout, or a wrong-shaped body falls back to the router's session count — it never marks the host down and never causes a refusal storm. It is quiet-gated like every other request to the host: nothing is sent during a provider's `quietHours` window, and a fetch that crosses into the window is discarded. One caveat is worth stating plainly: an aggregate count cannot say who owns each busy slot; treat the host reading as a strong signal, not ground truth.
+The reading is fail-open: an unreachable endpoint, a non-2xx, a timeout, or a wrong-shaped body falls back to the router's session count — it never marks the host down and never causes a refusal storm. One exception: `slots: "auto"` admits only on complete KV data, so a provider whose reading carries none refuses new sessions with `KV unknown` — fail-closed by design, and for new sessions only. It is quiet-gated like every other request to the host: nothing is sent during a provider's `quietHours` window, and a fetch that crosses into the window is discarded. One caveat is worth stating plainly: an aggregate count cannot say who owns each busy slot; treat the host reading as a strong signal, not ground truth.
 
 ## Local-only operation
 
