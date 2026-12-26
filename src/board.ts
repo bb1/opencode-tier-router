@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto"
 import type { ModelRef, ProviderState, Snapshot, UsageWindow } from "./types.ts"
-import type { HostStatusSource } from "./hoststatus.ts"
+import type { HostReading, HostStatusSource } from "./hoststatus.ts"
 import type { InflightCounts } from "./eventstream.ts"
 import type { BusyEndReason, HistoryHooks } from "./history.ts"
 import { PLACEMENT_MS, runningOn, type Placement, type Placements, type SessionRecord, type SessionSource } from "./sessions.ts"
@@ -381,7 +381,7 @@ export class LimitBoard {
 
   private async localState(probe: LocalProbe, at: number): Promise<Omit<ProviderState, "running">> {
     if (this.quiet(probe.providerID, at)) return { kind: "local", state: "down", hasLogin: true, detail: "quiet hours" }
-    const hostBusy = this.readHostBusy(probe.providerID) // the host's own busy count, read in parallel with the liveness probe
+    const hostReading = this.readHost(probe.providerID) // the host's own reading, read in parallel with the liveness probe
     const cell = this.cell(this.probed, probe.providerID)
     const fresh = cell.value !== undefined && at < cell.expiresAt
     const probed = fresh ? cell.value! : await this.refresh<Probed>(cell, at, async () => {
@@ -392,11 +392,16 @@ export class LimitBoard {
         return [{ alive: false, detail: describeError(err) }, PROBE_TTL_MS]
       }
     })
-    const busy = await hostBusy
+    const reading = await hostReading
     const st: Omit<ProviderState, "running"> = !probed.alive
       ? { kind: "local", state: "down", hasLogin: true, detail: probed.detail, readAtMs: cell.readAt }
       : this.withMark(probe.providerID, at, { kind: "local", state: "ok", hasLogin: true, detail: probed.detail, readAtMs: cell.readAt })
-    if (busy !== undefined) st.hostBusy = busy
+    if (reading !== undefined) {
+      st.hostBusy = reading.busy
+      if (reading.kvUsed !== undefined) st.kvUsed = reading.kvUsed
+      if (reading.kvBudget !== undefined) st.kvBudget = reading.kvBudget
+      if (reading.kvSlots !== undefined) st.kvSlots = reading.kvSlots
+    }
     const streamCounts = this.readStreamCounts(probe.providerID)
     if (streamCounts !== undefined) {
       st.hostBusy = streamCounts.total
@@ -416,12 +421,12 @@ export class LimitBoard {
     }
   }
 
-  /** The provider's host busy count, or undefined when it has no host source, the read fails, or it is quiet. */
-  private async readHostBusy(providerID: string): Promise<number | undefined> {
+  /** The provider's host reading, or undefined when it has no host source, the read fails, or it is quiet. */
+  private async readHost(providerID: string): Promise<HostReading | undefined> {
     const src = this.hostStatus.find((h) => h.providerID === providerID)
     if (src === undefined) return undefined
     try {
-      return (await src.read())?.busy
+      return await src.read()
     } catch {
       return undefined
     }

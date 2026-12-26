@@ -38,15 +38,15 @@ class FakeProbe implements LocalProbe {
   }
 }
 
-/** A host busy source whose answer is settable; counts read() calls. */
+/** A host source whose reading is settable; counts read() calls. */
 class FakeHostStatus implements HostStatusSource {
   calls = 0
   throws = false
-  constructor(readonly providerID: string, public answer: number | undefined = undefined) {}
+  constructor(readonly providerID: string, public answer: HostReading | undefined = undefined) {}
   async read(): Promise<HostReading | undefined> {
     this.calls++
     if (this.throws) throw new Error("host status endpoint failed")
-    return this.answer === undefined ? undefined : { busy: this.answer }
+    return this.answer
   }
 }
 
@@ -658,7 +658,7 @@ test("a second quota error keeps the first contradiction", async () => {
 // ---- slot truth: host-reported busy counts ----
 
 test("host status: a host reading of 2 with no internal sessions yields running 2, source host", async () => {
-  const host = new FakeHostStatus("basalt", 2)
+  const host = new FakeHostStatus("basalt", { busy: 2 })
   const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host] })
   const st = (await b.snapshot(false)).providers["basalt"]!
   expect(st.running).toBe(2)
@@ -668,7 +668,7 @@ test("host status: a host reading of 2 with no internal sessions yields running 
 })
 
 test("host status: the merged count is the max of host and internal (host 0, 2 internal → 2)", async () => {
-  const host = new FakeHostStatus("basalt", 0)
+  const host = new FakeHostStatus("basalt", { busy: 0 })
   const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host] })
   b.started("s1", "basalt")
   b.started("s2", "basalt")
@@ -685,10 +685,13 @@ test("host status: a host reading of undefined falls back to the internal count 
   expect(st.running).toBe(1)
   expect(st.source).toBe("sessions")
   expect(st.hostBusy).toBeUndefined()
+  expect(st.kvUsed).toBeUndefined()
+  expect(st.kvBudget).toBeUndefined()
+  expect(st.kvSlots).toBeUndefined()
 })
 
 test("host status: recount() re-applies the host merge instead of overwriting with the internal count", async () => {
-  const host = new FakeHostStatus("basalt", 3)
+  const host = new FakeHostStatus("basalt", { busy: 3 })
   const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host] })
   const snap = await b.snapshot(false)
   expect(snap.providers["basalt"]!.running).toBe(3)
@@ -699,7 +702,7 @@ test("host status: recount() re-applies the host merge instead of overwriting wi
 })
 
 test("host status: inside quiet hours read() is never called", async () => {
-  const host = new FakeHostStatus("basalt", 2)
+  const host = new FakeHostStatus("basalt", { busy: 2 })
   const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host], quiet: () => true })
   await b.snapshot(false)
   expect(host.calls).toBe(0)
@@ -720,6 +723,31 @@ test("host status: a provider without a host source carries no source attributio
   const st = (await b.snapshot(false)).providers["basalt"]!
   expect(st.source).toBeUndefined()
   expect(st.hostBusy).toBeUndefined()
+})
+
+test("host status: a slots reading's KV fields reach the provider state and survive recount", async () => {
+  const host = new FakeHostStatus("basalt", { busy: 1, kvUsed: 400, kvBudget: 1000, kvSlots: 6 })
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host] })
+  const snap = await b.snapshot(false)
+  const st = snap.providers["basalt"]!
+  expect(st.hostBusy).toBe(1)
+  expect(st.kvUsed).toBe(400)
+  expect(st.kvBudget).toBe(1000)
+  expect(st.kvSlots).toBe(6)
+  const again = b.recount(snap).providers["basalt"]! // recount preserves them via its spread
+  expect(again.kvUsed).toBe(400)
+  expect(again.kvBudget).toBe(1000)
+  expect(again.kvSlots).toBe(6)
+})
+
+test("host status: a queue reading carries busy only — no KV fields", async () => {
+  const host = new FakeHostStatus("basalt", { busy: 2 })
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host] })
+  const st = (await b.snapshot(false)).providers["basalt"]!
+  expect(st.hostBusy).toBe(2)
+  expect(st.kvUsed).toBeUndefined()
+  expect(st.kvBudget).toBeUndefined()
+  expect(st.kvSlots).toBeUndefined()
 })
 
 // ---- slot attribution: event-stream counts (used vs total) ----
