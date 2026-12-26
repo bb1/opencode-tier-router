@@ -1,13 +1,14 @@
 import { windDownLine } from "./offhours.ts"
 import { pacingReport, pacingText } from "./pacing.ts"
-import { choose, formatReset } from "./policy.ts"
+import { choose, formatReset, formatTokens } from "./policy.ts"
 import { formatModel, slotsOf, type Options, type ProviderState, type Snapshot } from "./types.ts"
 
 /**
  * The router's status as plain text, in this order: `cloud: on` or `cloud: off`;
  * one line per provider in snapshot order
  * (`name  state  used%  resets <time>  running N  spend $x of $cap today`, `running N/M` for a
- * provider with M slots,
+ * provider with M slots — for one with `slots: "auto"`, `running N/M (host, KV <used>/<budget>)`,
+ * or `running N (KV unknown)` when the host reports no KV reading,
  * each part only when known, plus the detail when the state is not ok); a blank
  * line; one line per tier with the model `choose` picks now (no current model)
  * and why, or why it is unavailable; a blank line and `managed sessions: N`; then
@@ -44,7 +45,17 @@ function providerParts(name: string, st: ProviderState, at: number, opts: Option
   if (st.usedPct !== undefined) parts.push(Number.isFinite(st.usedPct) ? `${Math.round(st.usedPct)}%` : "?%")
   if (st.resetsAt !== undefined) parts.push(`resets ${formatReset(st.resetsAt, at)}`)
   const slots = slotsOf(opts, name)
-  if (st.used !== undefined) {
+  if (slots === "auto") {
+    // Live-KV admission: the count (sessions and in-flight requests, whichever is higher) against
+    // the server's live slot count, the host's live KV occupancy in parens; with no KV reading the
+    // denominator is unknown, never guessed.
+    const count = st.used ?? st.running
+    if (st.kvUsed === undefined || st.kvBudget === undefined || st.kvSlots === undefined || st.kvSlots <= 0) {
+      parts.push(`running ${count} (KV unknown)`)
+    } else {
+      parts.push(`running ${count}/${st.kvSlots} (host, KV ${formatTokens(st.kvUsed)}/${formatTokens(st.kvBudget)})`)
+    }
+  } else if (st.used !== undefined) {
     // Attribution: the cap's count — the sessions running there and the in-flight OpenCode
     // requests, whichever is higher — against the slots, the host's total in parens.
     const total = st.hostBusy ?? st.used

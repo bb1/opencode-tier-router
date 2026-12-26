@@ -161,6 +161,58 @@ test("slots: whole numbers >= 1 on local providers are kept", () => {
   expect(options.slots).toEqual({ basalt: 3, "corridor-inference": 1 })
 })
 
+test('slots: "auto" on a local provider is kept', () => {
+  const { options, errors } = parseOptions({
+    slots: { basalt: "auto", "corridor-inference": 1 },
+    hostStatus: { basalt: { url: "http://h:18080/slots", kind: "slots" } },
+    tiers: {},
+  })
+  expect(errors).toEqual([])
+  expect(options.slots).toEqual({ basalt: "auto", "corridor-inference": 1 })
+})
+
+// ---- "auto" needs a slots-kind hostStatus poll: without it every new session is refused "KV unknown" ----
+
+test('auto: a slots-kind hostStatus entry needs no warning', () => {
+  const { options, errors } = parseOptions({
+    slots: { basalt: "auto" },
+    hostStatus: { basalt: { url: "http://192.168.1.10:18080/slots", kind: "slots" } },
+    tiers: {},
+  })
+  expect(errors).toEqual([])
+  expect(options.slots).toEqual({ basalt: "auto" })
+})
+
+test("auto: with no hostStatus entry the key is kept and a warning names the provider and the requirement", () => {
+  const { options, errors } = parseOptions({ slots: { basalt: "auto" }, tiers: {} })
+  expect(errors).toHaveLength(1)
+  expect(errors[0]).toContain("basalt")
+  expect(errors[0]).toContain('"slots"')
+  expect(errors[0]).toContain('kind "slots"')
+  expect(errors[0]).toContain("KV unknown")
+  expect(options.slots).toEqual({ basalt: "auto" }) // kept: dropping it would make the provider unlimited
+})
+
+test("auto: a queue or events hostStatus entry is not a slots poll — warning, key kept", () => {
+  for (const kind of ["queue", "events"] as const) {
+    const { options, errors } = parseOptions({
+      slots: { basalt: "auto" },
+      hostStatus: { basalt: { url: "http://h:5805/health", kind } },
+      tiers: {},
+    })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain("basalt")
+    expect(errors[0]).toContain('kind "slots"')
+    expect(options.slots).toEqual({ basalt: "auto" })
+  }
+})
+
+test("a numeric slot needs no hostStatus entry (unchanged behavior)", () => {
+  const { options, errors } = parseOptions({ slots: { basalt: 3, "corridor-inference": 1 }, tiers: {} })
+  expect(errors).toEqual([])
+  expect(options.slots).toEqual({ basalt: 3, "corridor-inference": 1 })
+})
+
 test("slots: a non-object is an error and the default stays", () => {
   for (const bad of [3, "basalt", [1], null]) {
     const { options, errors } = parseOptions({ slots: bad, tiers: {} })
@@ -189,6 +241,13 @@ test("slots: a value that is not a whole number >= 1 is an error and that key is
   expect(errors).toHaveLength(7)
   for (const e of errors) expect(e).toContain("whole number >= 1")
   expect(options.slots).toEqual({ basalt: 1 })
+  // beside a whole number only the exact string "auto" is accepted; anything else drops the key
+  for (const bad of ["AUTO", "3", true]) {
+    const { options: o, errors: errs } = parseOptions({ slots: { basalt: bad }, tiers: {} })
+    expect(errs).toHaveLength(1)
+    expect(errs[0]).toContain('"auto"')
+    expect(o.slots).toEqual({})
+  }
 })
 
 test("slots: a reserved key such as __proto__ or constructor is stored as an own key", () => {

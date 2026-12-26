@@ -452,6 +452,95 @@ test("slots: no slots anywhere → fewest running as before, and the plain runni
   expect(routed(d).reason).toBe("corridor-inference 1 running")
 })
 
+// ---- slots: "auto" — admission by the live KV occupancy, new sessions only ----
+
+const AUTO = parseOptions({ slots: { basalt: "auto" }, tiers: {} }).options
+const AUTO_MIXED = parseOptions({ slots: { basalt: "auto", "corridor-inference": 1 }, tiers: {} }).options
+const autoTier = tier("autoTier", ["basalt/q#xhigh"])
+/** A basalt host as the `/slots` poll sees it: a 1M-token KV budget and six server slots. */
+const kvBasalt = (extra: Partial<ProviderState> = {}): ProviderState =>
+  p("local", "ok", { kvUsed: 0, kvBudget: 1_048_576, kvSlots: 6, ...extra })
+
+test("auto: admits a new session at exactly budget − reserve KV (943718 = 1048576 − 104858)", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 943_718 }) })
+  const d = expectRoute(choose(autoTier, s, AUTO), "basalt/q#xhigh")
+  expect(routed(d).reason).toBe("basalt 0/6 running, KV 944k/1M")
+})
+
+test("auto: refuses over the KV budget, named 950k/1M KV", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 950_000 }) })
+  expect(expectRefuse(choose(autoTier, s, AUTO))).toBe("autoTier unavailable: all local slots busy: basalt 950k/1M KV")
+})
+
+test("auto: the over-budget cause names used, reserve and budget", () => {
+  const t = tier("autoMix", ["basalt/q#xhigh", "corridor-inference/q"])
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 950_000 }), "corridor-inference": p("local", "down") })
+  expect(expectRefuse(choose(t, s, AUTO))).toBe(
+    "autoMix unavailable: basalt KV 950k + 105k reserve over 1M, corridor-inference down",
+  )
+})
+
+test("auto: the live slot count is a hard ceiling — 6 in-flight requests refuse even with KV to spare", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 1_000, hostBusy: 6 }) })
+  expect(expectRefuse(choose(autoTier, s, AUTO))).toBe("autoTier unavailable: all local slots busy: basalt 6/6")
+})
+
+test("auto: reserved sessions at the slot count do not block — the ceiling counts in-flight requests", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 500_000, running: 6, hostBusy: 0 }) })
+  const d = expectRoute(choose(autoTier, s, AUTO), "basalt/q#xhigh")
+  expect(routed(d).reason).toBe("basalt 6/6 running, KV 500k/1M")
+})
+
+test("auto: refuses KV unknown when the host reports no KV — fail closed, and not as busy slots", () => {
+  const s = snap(false, { basalt: p("local", "ok", { kvBudget: 1_048_576, kvSlots: 6 }) })
+  expect(expectRefuse(choose(autoTier, s, AUTO))).toBe("autoTier unavailable: basalt KV unknown")
+})
+
+test("auto: a held session routes despite over-budget KV — auto gates new sessions only", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 1_000_000 }) })
+  const d = expectRoute(choose(autoTier, s, AUTO, undefined, "basalt"), "basalt/q#xhigh")
+  expect(routed(d).reason).toBe("basalt 0/6 running, KV 1M/1M")
+  const sticky = expectRoute(choose(autoTier, s, AUTO, m("basalt/q#xhigh"), "basalt"), "basalt/q#xhigh")
+  expect(routed(sticky).sticky).toBe(true)
+})
+
+test("auto: a held session on a provider with no KV data routes with the plain note — never NaN", () => {
+  const s = snap(false, { basalt: p("local", "ok", { running: 2 }) })
+  const d = expectRoute(choose(autoTier, s, AUTO, undefined, "basalt"), "basalt/q#xhigh")
+  expect(routed(d).reason).toBe("basalt 2 running")
+  expect(routed(d).reason).not.toContain("NaN")
+  expect(routed(d).reason).not.toContain("undefined")
+})
+
+test("auto: an over-budget auto provider and a full numeric provider refuse naming both", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 950_000 }), "corridor-inference": p("local", "ok", { running: 1 }) })
+  expect(expectRefuse(choose(mid, s, AUTO_MIXED))).toBe(
+    "mid unavailable: all local slots busy: basalt 950k/1M KV, corridor-inference 1/1",
+  )
+})
+
+test("auto: one request below the slot ceiling is admitted while the KV has headroom", () => {
+  // hostBusy 5 of 6 slots (kvSlots − 1): the ceiling only blocks at 6; the KV gate admits 1k used.
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 1_000, hostBusy: 5, running: 5 }) })
+  const d = expectRoute(choose(autoTier, s, AUTO), "basalt/q#xhigh")
+  expect(routed(d).reason).toBe("basalt 5/6 running, KV 1k/1M")
+})
+
+test("auto: one token over the reserve boundary is refused (kvUsed = budget − reserve + 1)", () => {
+  // budget 1048576, reserve ceil(104857.6) = 104858; 943718 is the last admitted token, 943719 is not.
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 943_719 }) })
+  expect(expectRefuse(choose(autoTier, s, AUTO))).toBe("autoTier unavailable: all local slots busy: basalt 944k/1M KV")
+})
+
+test("auto as a fallback entry: KV headroom routes through it, over budget refuses naming it", () => {
+  const t = tier("autoFb", ["openai/sol#low"], "basalt/q#xhigh")
+  const dry = { openai: p("cloud", "exhausted", { usedPct: 100 }) }
+  const ok = expectRoute(choose(t, snap(true, { ...dry, basalt: kvBasalt({ kvUsed: 1_000 }) }), AUTO), "basalt/q#xhigh", "fallback")
+  expect(routed(ok).reason).toBe("fallback: openai exhausted")
+  const msg = expectRefuse(choose(t, snap(true, { ...dry, basalt: kvBasalt({ kvUsed: 950_000 }) }), AUTO))
+  expect(msg).toBe("autoFb unavailable: all local slots busy: basalt 950k/1M KV")
+})
+
 // ---- tier semantics: `models` are equals ranked by headroom; `fallback` is an ordered list ----
 
 function tierOf(name: string, raw: Record<string, unknown>): Tier {

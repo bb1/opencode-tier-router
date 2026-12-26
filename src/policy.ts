@@ -17,17 +17,28 @@ import {
 } from "./types.ts"
 import { quietWindow } from "./quiet.ts"
 
-/** `busy` ("3/3") only when a local provider was skipped because every one of its slots is taken. */
+/** `busy` ("3/3", "950k/1M KV") only when a local provider was skipped because its slots are taken. */
 type Verdict = { ok: true; note: string; overflow?: OverflowSpend } | { ok: false; cause: string; busy?: string }
 
 const pass = (note: string, overflow?: OverflowSpend): Verdict => (overflow ? { ok: true, note, overflow } : { ok: true, note })
 const skip = (cause: string): Verdict => ({ ok: false, cause })
 
-/** A local provider's slot use as this session sees it: the cap, and whether this session holds it. */
-type SlotView = { slots?: number; held: boolean }
+/** A local provider's slot view as this session sees it: the numeric cap, `auto` for live-KV admission, and whether this session holds it. */
+type SlotView = { slots?: number; auto: boolean; held: boolean }
 
 function slotView(providerID: string, opts: Options, held: string | undefined): SlotView {
-  return { slots: slotsOf(opts, providerID), held: held === providerID }
+  const slots = slotsOf(opts, providerID)
+  return { slots: slots === "auto" ? undefined : slots, auto: slots === "auto", held: held === providerID }
+}
+
+/** The KV reserve a new `auto` session must leave free: one tenth of the live budget, rounded up. */
+export const kvReserve = (budget: number): number => Math.ceil(budget / 10)
+
+/** A token count in human form: `999 → "999"`, `506347 → "506k"`, `1048576 → "1M"`. */
+export const formatTokens = (n: number): string => {
+  if (n < 1000) return `${n}`
+  if (n < 1_000_000) return `${Math.round(n / 1000)}k`
+  return `${Math.round((n / 1_000_000) * 10) / 10}M`
 }
 
 /**
@@ -41,15 +52,45 @@ export const slotsUsed = (st: ProviderState): number => st.used ?? st.running
  * Why a live local provider is not eligible for its slots, or undefined when it has a free slot (or no limit).
  * A session never needs a second slot where it already runs: the check passes for the provider it
  * holds, however full the host is. Otherwise the cap counts `slotsUsed` — other clients' load
- * never consumes the budget.
+ * never consumes the budget. An `auto` provider admits by the live KV instead: a new session fits
+ * while `kvUsed + kvReserve(kvBudget) ≤ kvBudget`; the server's slot count caps concurrent
+ * requests (`hostBusy ≥ kvSlots` blocks), reserved sessions alone never do — the KV gate already
+ * protects held context. With the KV data unknown it fails closed for new sessions.
  */
 function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
-  if (view.slots === undefined || view.held) return undefined
-  const count = slotsUsed(st)
-  if (count < view.slots) return undefined
-  const busy = `${count}/${view.slots}`
+  if (view.held) return undefined // a session never needs a second slot where it already runs
+  if (view.auto) {
+    const { kvUsed, kvBudget, kvSlots } = st
+    if (kvUsed === undefined || kvBudget === undefined) return skip("KV unknown")
+    if (kvUsed + kvReserve(kvBudget) > kvBudget) {
+      const busy = `${formatTokens(kvUsed)}/${formatTokens(kvBudget)} KV`
+      return { ok: false, cause: `KV ${formatTokens(kvUsed)} + ${formatTokens(kvReserve(kvBudget))} reserve over ${formatTokens(kvBudget)}`, busy }
+    }
+    const { hostBusy } = st
+    if (kvSlots !== undefined && hostBusy !== undefined && hostBusy >= kvSlots) return countBusy(st, hostBusy, kvSlots)
+    return undefined
+  }
+  if (view.slots === undefined) return undefined
+  if (slotsUsed(st) < view.slots) return undefined
+  return countBusy(st, slotsUsed(st), view.slots)
+}
+
+/** The count-busy verdict at or over `cap`: "<count>/<cap> slots busy", naming the host source when it reported. */
+function countBusy(st: ProviderState, count: number, cap: number): Verdict {
+  const busy = `${count}/${cap}`
   const src = st.source === undefined ? "" : ` (${st.source})`
   return { ok: false, cause: `${busy} slots busy${src}`, busy }
+}
+
+/**
+ * The routing note for an `auto` provider: the sessions against the server's live slot count, then
+ * the live KV occupancy. A held session skips the KV gate, so this can be reached without the KV
+ * fields; when any is missing the note falls back to the plain running note (never "NaN"/"undefined").
+ */
+function autoNote(providerID: string, st: ProviderState): string {
+  const { kvUsed, kvBudget, kvSlots } = st
+  if (kvUsed === undefined || kvBudget === undefined || kvSlots === undefined) return `${providerID} ${st.running} running`
+  return `${providerID} ${slotsUsed(st)}/${kvSlots} running, KV ${formatTokens(kvUsed)}/${formatTokens(kvBudget)}`
 }
 
 /**
@@ -74,7 +115,8 @@ function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
  *      `<tier> unavailable: cloud off and the tier has no local model — switch cloud on with /router cloud on`;
  *    - when every local entry and local fallback entry was skipped only because their slots are
  *      taken: `<tier> unavailable: all local slots busy: basalt 3/3, corridor-inference 1/1`.
- * Slots: a local provider with `slots` is eligible only while fewer sessions than that run on it.
+ * Slots: a local provider with `slots` is eligible only while fewer sessions than that run on it;
+ * with `"auto"` a new session is admitted by the live KV occupancy instead (see `slotsBusy`).
  * `held` is the provider this session already runs on: its slot check passes there, however full
  * the host is — a session never needs a second slot where it already runs (a sticky session on a
  * full host stays, and a follow-up to a running agent is never refused or moved for slots).
@@ -238,7 +280,10 @@ function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
  * - absent from `snap.providers`: not eligible ("no data");
  * - local: state is "ok", and either `held` is the provider — the check passes for it, however
  *   full the host is — or `slotsUsed(st)`, the sessions running there and the in-flight OpenCode
- *   requests whichever is higher, is under `slots`;
+ *   requests whichever is higher, is under `slots`. With `slots: "auto"` the cap is the live KV
+ *   occupancy instead: eligible while `kvUsed + kvReserve(kvBudget) ≤ kvBudget`; the live
+ *   `kvSlots` count caps concurrent requests (`hostBusy`), reserved sessions alone never block;
+ *   unknown KV fails closed (`KV unknown`), and `held` bypasses it;
  * - cloud: `snap.cloud`, `hasLogin`, state not "exhausted", and either
  *   (a) state "unknown" and `ceiling >= 100`, or
  *   (b) state known and `effectivePct < 100` and `effectivePct <= ceiling`,
@@ -258,6 +303,7 @@ function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undef
     const view = slotView(providerID, opts, held)
     const busy = slotsBusy(st, view)
     if (busy) return busy
+    if (view.auto) return pass(autoNote(providerID, st))
     return pass(view.slots === undefined ? `${providerID} ${st.running} running` : `${providerID} ${slotsUsed(st)}/${view.slots} running`)
   }
 

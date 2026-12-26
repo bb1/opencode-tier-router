@@ -2,6 +2,8 @@ import { expect, test } from "bun:test"
 import { LimitBoard } from "../src/board.ts"
 import { createRouter, RouterRefusal, type RouterDeps } from "../src/router.ts"
 import { parseOptions } from "../src/options.ts"
+import { choose } from "../src/policy.ts"
+import { hostStatusSource } from "../src/hoststatus.ts"
 import type { HistoryHooks } from "../src/history.ts"
 import type { Placements, SessionRecord, SessionRow, SessionSource } from "../src/sessions.ts"
 import type { ModelRef, Options } from "../src/types.ts"
@@ -302,4 +304,55 @@ test("slots: a turn that ends while the follow-up is routed keeps its slot; a us
   // neither the fallback nor the idle route wrote the placement again: the slot is free
   expect(placements2.has("agent")).toBe(false)
   expect((await h2.router.onPrompt("b"))?.kind).toBe("routed") // the next launch is admitted
+})
+
+// ---- end to end: a slots-kind host reading reaches the policy through the board ----
+// The board → policy seam: snapshot() + recount() must carry the KV fields into the ProviderState
+// that choose() reads. A real hostStatusSource over a fake fetch feeds it a llama.cpp-shaped body.
+
+const { options: AUTO_OPTS, errors: AUTO_OPTS_ERRORS } = parseOptions({
+  slots: { basalt: "auto" },
+  hostStatus: { basalt: { url: "http://basalt.test:18080/slots", kind: "slots" } },
+  tiers: { mid: { models: ["basalt/q#xhigh"] } },
+})
+if (AUTO_OPTS_ERRORS.length > 0) throw new Error(AUTO_OPTS_ERRORS.join("; "))
+
+/** A fetch that always answers with the given `/slots` body. */
+const slotsFetch = (body: unknown): typeof fetch =>
+  (async () => Response.json(body)) as unknown as typeof fetch
+
+function autoBoard(body: unknown): LimitBoard {
+  return new LimitBoard({
+    sources: [],
+    probes: [{ providerID: "basalt", alive: async () => true }],
+    hasLogin: async () => false,
+    now: () => NOW,
+    hostStatus: [hostStatusSource({ fetch: slotsFetch(body), providerID: "basalt", url: "http://basalt.test:18080/slots", kind: "slots" })],
+  })
+}
+
+test("auto end to end: a slots host with KV headroom is admitted through snapshot + recount into choose", async () => {
+  const board = autoBoard([
+    { is_processing: true, ctx_used: 2_000, n_ctx: 1_048_576 },
+    { is_processing: false, ctx_used: 1_000, n_ctx: 1_048_576 },
+  ])
+  const snap = board.recount(await board.snapshot(false))
+  const st = snap.providers["basalt"]!
+  expect(st.hostBusy).toBe(1) // the is_processing entry
+  expect(st.kvUsed).toBe(3_000)
+  expect(st.kvBudget).toBe(1_048_576)
+  expect(st.kvSlots).toBe(2)
+  const d = choose(AUTO_OPTS.tiers.mid!, snap, AUTO_OPTS)
+  expect(d.kind).toBe("route")
+  if (d.kind !== "route") return
+  expect(d.model).toEqual(model("basalt/q#xhigh"))
+})
+
+test("auto end to end: an over-budget slots host is refused through snapshot + recount into choose", async () => {
+  const board = autoBoard([{ is_processing: false, ctx_used: 950_000, n_ctx: 1_048_576 }])
+  const snap = board.recount(await board.snapshot(false))
+  const d = choose(AUTO_OPTS.tiers.mid!, snap, AUTO_OPTS)
+  expect(d.kind).toBe("refuse")
+  if (d.kind !== "refuse") return
+  expect(d.message).toBe("mid unavailable: all local slots busy: basalt 950k/1M KV")
 })

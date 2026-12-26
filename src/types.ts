@@ -28,8 +28,11 @@ export type Options = {
   codexHome: string
   /** The consumption-history DB: where the calibration store lives (src/history.ts). Validated like `codexHome`. */
   historyPath: string
-  /** Concurrent-session limit per local provider; a provider not listed is unlimited. */
-  slots: Record<string, number>
+  /**
+   * Concurrent-session limit per local provider: a whole number, or "auto" for admission by the
+   * live KV occupancy the host reports; a provider not listed is unlimited.
+   */
+  slots: Record<string, number | "auto">
   /**
    * Per-provider host busy endpoints, so sessions the router never routed (hermes, manual clients,
    * other OpenCode instances) count against the slot caps. The host number never raises a cap.
@@ -78,6 +81,12 @@ export type ProviderState = {
   running: number
   /** The host-reported busy count for this snapshot, when the provider has a host status source; merged into `running` by max(). */
   hostBusy?: number
+  /** Live from the host: tokens resident in the KV cache. */
+  kvUsed?: number
+  /** Live from the host: the smallest live `n_ctx` — the KV budget. */
+  kvBudget?: number
+  /** Live from the host: the server's slot count. */
+  kvSlots?: number
   /**
    * The slots the cap counts for a provider with a live event stream: the sessions running there
    * and the in-flight requests from OpenCode (User-Agent `opencode/...`), whichever is higher.
@@ -130,6 +139,6 @@ export const sameModel = (a: ModelRef, b: ModelRef): boolean =>
 export const formatModel = (m: ModelRef): string =>
   m.variant === undefined ? `${m.providerID}/${m.id}` : `${m.providerID}/${m.id}#${m.variant}`
 
-/** The provider's concurrent-session limit, or undefined when it has none (unlimited). */
-export const slotsOf = (opts: Pick<Options, "slots">, providerID: string): number | undefined =>
+/** The provider's concurrent-session limit (a whole number, or "auto" for live-KV admission), or undefined when it has none (unlimited). */
+export const slotsOf = (opts: Pick<Options, "slots">, providerID: string): number | "auto" | undefined =>
   opts.slots !== undefined && Object.hasOwn(opts.slots, providerID) ? opts.slots[providerID] : undefined

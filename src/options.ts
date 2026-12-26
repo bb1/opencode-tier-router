@@ -113,6 +113,7 @@ export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { op
   if (raw.overflow !== undefined) parseOverflow(raw.overflow, options, errors)
   if (raw.slots !== undefined) options.slots = parseSlots(raw.slots, errors)
   if (raw.hostStatus !== undefined) options.hostStatus = parseHostStatus(raw.hostStatus, errors)
+  checkAutoSlots(options, errors)
   if (raw.quietHours !== undefined) options.quietHours = parseQuietHours(raw.quietHours, errors)
   if (raw.offHours !== undefined) {
     if (typeof raw.offHours === "string" && parseWindow(raw.offHours) !== undefined) options.offHours = raw.offHours
@@ -146,21 +147,21 @@ function parseOverflow(raw: unknown, options: Options, errors: string[]): void {
 }
 
 /**
- * `{ "<local provider>": <whole number >= 1> }`. A key on a cloud provider (or the tier placeholder)
- * or with any other value is an error, and that key is ignored. Keys are stored as own properties,
- * so `__proto__` or `constructor` are plain provider names.
+ * `{ "<local provider>": "auto" | <whole number >= 1> }`. A key on a cloud provider (or the tier
+ * placeholder) or with any other value is an error, and that key is ignored. Keys are stored as own
+ * properties, so `__proto__` or `constructor` are plain provider names.
  */
-function parseSlots(raw: unknown, errors: string[]): Record<string, number> {
+function parseSlots(raw: unknown, errors: string[]): Record<string, number | "auto"> {
   if (!isRecord(raw)) {
-    errors.push("\"slots\" must be an object of local provider to a whole number >= 1; ignored")
+    errors.push("\"slots\" must be an object of local provider to \"auto\" or a whole number >= 1; ignored")
     return {}
   }
-  const kept: [string, number][] = []
+  const kept: [string, number | "auto"][] = []
   for (const [providerID, value] of Object.entries(raw)) {
     if (isCloud(providerID) || providerID === TIER_PROVIDER) {
       errors.push(`"slots.${providerID}": only local providers have slots; ignored`)
-    } else if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
-      errors.push(`"slots.${providerID}" must be a whole number >= 1; ignored`)
+    } else if (value !== "auto" && (typeof value !== "number" || !Number.isInteger(value) || value < 1)) {
+      errors.push(`"slots.${providerID}" must be "auto" or a whole number >= 1; ignored`)
     } else {
       kept.push([providerID, value])
     }
@@ -200,6 +201,21 @@ function parseHostStatusEntry(providerID: string, value: unknown, errors: string
   if (kind === "slots" || kind === "queue" || kind === "events") return { url, kind }
   errors.push(`${where}: "kind" must be "slots", "queue" or "events"; ignored`)
   return undefined
+}
+
+/**
+ * An `auto` provider is admitted by the live KV totals, which only a `kind: "slots"` host poll
+ * reports. With no hostStatus entry — or a `queue`/`events` one — every new session is refused
+ * `KV unknown` forever, indistinguishable from a transient outage, so warn here. The `auto` key
+ * itself is kept: dropping it would make the provider unlimited, which is worse.
+ */
+function checkAutoSlots(options: Options, errors: string[]): void {
+  for (const [providerID, value] of Object.entries(options.slots)) {
+    if (value !== "auto") continue
+    const host = options.hostStatus[providerID]
+    if (host !== undefined && host.kind === "slots") continue
+    errors.push(`"slots.${providerID}": "auto" requires a hostStatus "${providerID}" entry of kind "slots"; without one every new session is refused "KV unknown"`)
+  }
 }
 
 function parseTier(name: string, raw: unknown, overflowProvider: string, errors: string[]): Tier | undefined {
