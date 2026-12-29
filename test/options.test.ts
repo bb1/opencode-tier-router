@@ -469,6 +469,26 @@ test("maxRunningMinutes: anything else is an error and the default stays", () =>
   }
 })
 
+// ---- kvHoldSeconds ----
+
+test("kvHoldSeconds: defaults to 45; 0 and 30 are kept", () => {
+  expect(parseOptions({ tiers: {} }).options.kvHoldSeconds).toBe(45)
+  for (const ok of [0, 30]) {
+    const { options, errors } = parseOptions({ kvHoldSeconds: ok, tiers: {} })
+    expect(errors).toEqual([])
+    expect(options.kvHoldSeconds).toBe(ok)
+  }
+})
+
+test("kvHoldSeconds: a negative, fractional or string value is an error and the default stays", () => {
+  for (const bad of [-1, 1.5, "45"]) {
+    const { options, errors } = parseOptions({ kvHoldSeconds: bad, tiers: {} })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('"kvHoldSeconds" must be a whole number >= 0')
+    expect(options.kvHoldSeconds).toBe(45)
+  }
+})
+
 // ---- quietHours: per-provider local-time windows during which the provider is not touched ----
 
 test("quietHours: default is {}", () => {

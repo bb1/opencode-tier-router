@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto"
-import type { ModelRef, ProviderState, Snapshot, UsageWindow } from "./types.ts"
+import { TIER_PROVIDER, type ModelRef, type ProviderState, type Snapshot, type UsageWindow } from "./types.ts"
+import { committedByProvider, holdingSessions, pruneContexts, sharedContexts, type ContextSizes } from "./contexts.ts"
 import type { HostReading, HostStatusSource } from "./hoststatus.ts"
 import type { InflightCounts } from "./eventstream.ts"
 import type { BusyEndReason, HistoryHooks } from "./history.ts"
@@ -57,6 +58,8 @@ export class LimitBoard {
   private readonly quiet: (providerID: string, at: number) => boolean
   private readonly minMarkMs: number
   private readonly maxRunningMs: number
+  private readonly contexts: ContextSizes
+  private readonly kvHoldMs: number
   private readonly log: (line: string) => void
   private readonly readings = new Map<string, Cell<SourceReading>>()
   private readonly probed = new Map<string, Cell<Probed>>()
@@ -93,6 +96,10 @@ export class LimitBoard {
     sessions?: SessionSource
     /** sessionID → the router's own fresh placements; default a new map. Share one (globalThis) so two locations see each other's decisions. */
     placements?: Placements
+    /** sessionID → last known context size (src/contexts.ts); default the process-shared map. */
+    contexts?: ContextSizes
+    /** How long a primary session keeps holding its provider's KV after its turn ends; default 45 s, 0 turns that hold off. */
+    kvHoldSeconds?: number
     active?: (providerID: string) => boolean
     /** A provider it answers true for is inside its quiet window: not probed, reads down "quiet hours". */
     quiet?: (providerID: string, at: number) => boolean
@@ -114,6 +121,8 @@ export class LimitBoard {
     this.quiet = deps.quiet ?? (() => false)
     this.minMarkMs = deps.minMarkMs ?? DEFAULT_MIN_MARK_MS
     this.maxRunningMs = deps.maxRunningMs ?? DEFAULT_MAX_RUNNING_MS
+    this.contexts = deps.contexts ?? sharedContexts()
+    this.kvHoldMs = (deps.kvHoldSeconds ?? 45) * 1_000
     this.history = deps.history
     this.log = deps.log ?? (() => {})
   }
@@ -196,8 +205,13 @@ export class LimitBoard {
   recount(snap: Snapshot): Snapshot {
     this.expire()
     const at = this.now()
+    const running = this.runningBySession()
+    const record = this.usableRecord()
+    const holders = holdingSessions(record, running, at, this.kvHoldMs)
+    pruneContexts(this.contexts, holders, at, this.maxRunningMs)
+    const committed = committedByProvider(record, running, holders, this.contexts)
     const sessions = new Map<string, number>()
-    for (const providerID of this.runningBySession().values()) sessions.set(providerID, (sessions.get(providerID) ?? 0) + 1)
+    for (const providerID of running.values()) sessions.set(providerID, (sessions.get(providerID) ?? 0) + 1)
     const providers: Record<string, ProviderState> = {}
     for (const [id, st] of Object.entries(snap.providers)) {
       const count = sessions.get(id) ?? 0
@@ -218,11 +232,13 @@ export class LimitBoard {
         ...st,
         running: hostBusy !== undefined ? Math.max(hostBusy, count) : count,
         ...(hasHost ? { source: hostBusy !== undefined ? ("host" as const) : ("sessions" as const) } : {}),
+        ...(st.kvUsed !== undefined && st.kvBudget !== undefined ? { kvCommitted: committed.get(id) ?? 0 } : {}),
       }
       if (hostBusy === undefined) delete out.hostBusy
       else out.hostBusy = hostBusy
       if (used === undefined) delete out.used
       else out.used = used
+      if (st.kvUsed === undefined || st.kvBudget === undefined) delete out.kvCommitted
       providers[id] = out
     }
     return { ...snap, providers }
@@ -252,6 +268,25 @@ export class LimitBoard {
   /** The provider the session counts as running on now — its placement, else the record, else its counted turn — or undefined. */
   holds(sessionID: string): string | undefined {
     return this.runningBySession().get(sessionID)
+  }
+
+  /**
+   * The providers the session is currently charged on: the one it holds, resolved
+   * as in `committedByProvider` — its running provider, else its record row's
+   * provider when that is not the `tier` placeholder. Empty when it holds nothing
+   * or its provider is unknown.
+   */
+  charges(sessionID: string): ReadonlySet<string> {
+    const at = this.now()
+    const running = this.runningBySession()
+    const record = this.usableRecord()
+    if (!holdingSessions(record, running, at, this.kvHoldMs).has(sessionID)) return new Set()
+    let providerID = running.get(sessionID)
+    if (providerID === undefined) {
+      const row = record?.get(sessionID)
+      if (row !== undefined && row.providerID !== TIER_PROVIDER) providerID = row.providerID
+    }
+    return providerID === undefined ? new Set() : new Set([providerID])
   }
 
   /**

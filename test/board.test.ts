@@ -5,6 +5,8 @@ import type { HistoryHooks } from "../src/history.ts"
 import type { Calibration } from "../src/burn.ts"
 import type { Placements, SessionRecord, SessionRow, SessionSource } from "../src/sessions.ts"
 import type { ModelRef, ProviderState } from "../src/types.ts"
+import type { ContextSizes } from "../src/contexts.ts"
+import { TIER_PROVIDER } from "../src/types.ts"
 
 const T0 = Date.parse("2026-12-15T12:00:00Z")
 const SEC = 1_000
@@ -50,7 +52,7 @@ class FakeHostStatus implements HostStatusSource {
   }
 }
 
-function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number; quiet?: (providerID: string, at: number) => boolean; hostStatus?: HostStatusSource[]; streams?: { providerID: string; counts: () => { ours: number; total: number } | undefined }[]; history?: HistoryHooks; maxRunningMs?: number; sessions?: SessionSource; placements?: Placements } = {}) {
+function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (p: string) => boolean; clock?: Clock; minMarkMs?: number; quiet?: (providerID: string, at: number) => boolean; hostStatus?: HostStatusSource[]; streams?: { providerID: string; counts: () => { ours: number; total: number } | undefined }[]; history?: HistoryHooks; maxRunningMs?: number; sessions?: SessionSource; placements?: Placements; contexts?: ContextSizes; kvHoldSeconds?: number } = {}) {
   const clock = opts.clock ?? new Clock()
   const loginCalls: string[] = []
   const b = new LimitBoard({
@@ -66,6 +68,8 @@ function board(opts: { sources?: LimitSource[]; probes?: LocalProbe[]; login?: (
     ...(opts.maxRunningMs === undefined ? {} : { maxRunningMs: opts.maxRunningMs }),
     ...(opts.sessions === undefined ? {} : { sessions: opts.sessions }),
     ...(opts.placements === undefined ? {} : { placements: opts.placements }),
+    ...(opts.contexts === undefined ? {} : { contexts: opts.contexts }),
+    ...(opts.kvHoldSeconds === undefined ? {} : { kvHoldSeconds: opts.kvHoldSeconds }),
   })
   return { b, clock, loginCalls }
 }
@@ -1270,4 +1274,90 @@ test("a throwing history never breaks the board", async () => {
   expect(s.providers["openai"]).toBeDefined()
   b.started("s2", "openai")
   expect(b.counted("s2")).toBe("openai")
+})
+
+// ---- kvCommitted / charges: held context from holding sessions (Task 3) ----
+
+test("kvCommitted: an idle primary within kvHoldSeconds commits its context; past the hold it is 0", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("parent", { id: "parent", providerID: "basalt", idle: T0 - 1_000, updated: T0 - 1_000 })
+  const contexts: ContextSizes = new Map([["parent", { tokens: 450_000, at: T0 }]])
+  const host = new FakeHostStatus("basalt", { busy: 0, kvUsed: 100_000, kvBudget: 1_048_576 })
+  const { b, clock } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host], sessions, contexts })
+  const snap = await b.snapshot(false)
+  expect(b.recount(snap).providers["basalt"]!.kvCommitted).toBe(450_000)
+  expect([...b.charges("parent")]).toEqual(["basalt"])
+  clock.advance(46 * SEC) // past the default 45 s hold (still inside the 60 s usable-record window)
+  expect(b.recount(snap).providers["basalt"]!.kvCommitted).toBe(0)
+  expect([...b.charges("parent")]).toEqual([])
+})
+
+test("kvCommitted: a running child on another provider still charges the idle parent on its own provider", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("parent", { id: "parent", providerID: "basalt", idle: T0 - 1_000, updated: T0 - 1_000 })
+  sessions.rows.set("child", runningSession("child", "corridor-inference", T0))
+  sessions.rows.get("child")!.parentID = "parent"
+  const contexts: ContextSizes = new Map([
+    ["parent", { tokens: 450_000, at: T0 }],
+    ["child", { tokens: 100_000, at: T0 }],
+  ])
+  const host = new FakeHostStatus("basalt", { busy: 0, kvUsed: 100_000, kvBudget: 1_048_576 })
+  const { b } = board({
+    probes: [new FakeProbe("basalt", true), new FakeProbe("corridor-inference", true)],
+    hostStatus: [host], sessions, contexts,
+  })
+  const snap = await b.snapshot(false)
+  expect(b.recount(snap).providers["basalt"]!.kvCommitted).toBe(450_000)
+  expect([...b.charges("parent")]).toEqual(["basalt"])
+  expect([...b.charges("child")]).toEqual(["corridor-inference"])
+})
+
+test("kvCommitted: a provider with no KV reading, or only part of one, gets no kvCommitted key", async () => {
+  for (const answer of [{ busy: 1 }, { busy: 0, kvUsed: 100 }, { busy: 0, kvBudget: 1_000 }] as HostReading[]) {
+    const sessions = new FakeSessions()
+    sessions.rows.set("parent", { id: "parent", providerID: "basalt", idle: T0 - 1_000, updated: T0 - 1_000 })
+    const contexts: ContextSizes = new Map([["parent", { tokens: 450_000, at: T0 }]])
+    const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [new FakeHostStatus("basalt", answer)], sessions, contexts })
+    const st = b.recount(await b.snapshot(false)).providers["basalt"]!
+    expect("kvCommitted" in st).toBe(false)
+    expect(st.kvCommitted).toBeUndefined()
+  }
+})
+
+test("kvCommitted: kvHoldSeconds 0 turns the idle-primary hold off", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("parent", { id: "parent", providerID: "basalt", idle: T0 - 1_000, updated: T0 - 1_000 })
+  const contexts: ContextSizes = new Map([["parent", { tokens: 450_000, at: T0 }]])
+  const host = new FakeHostStatus("basalt", { busy: 0, kvUsed: 100_000, kvBudget: 1_048_576 })
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host], sessions, contexts, kvHoldSeconds: 0 })
+  expect(b.recount(await b.snapshot(false)).providers["basalt"]!.kvCommitted).toBe(0)
+  expect([...b.charges("parent")]).toEqual([])
+})
+
+test("charges: with sessions absent, only in-turn sessions (started / placed) charge", async () => {
+  const contexts: ContextSizes = new Map([
+    ["in-turn", { tokens: 200_000, at: T0 }],
+    ["placed", { tokens: 50_000, at: T0 }],
+    ["idle-only", { tokens: 999_000, at: T0 }],
+  ])
+  const host = new FakeHostStatus("basalt", { busy: 0, kvUsed: 100_000, kvBudget: 1_048_576 })
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host], contexts })
+  b.started("in-turn", "basalt")
+  b.place("placed", "basalt")
+  const snap = await b.snapshot(false)
+  expect(b.recount(snap).providers["basalt"]!.kvCommitted).toBe(250_000)
+  expect([...b.charges("in-turn")]).toEqual(["basalt"])
+  expect([...b.charges("placed")]).toEqual(["basalt"])
+  expect([...b.charges("idle-only")]).toEqual([])
+  expect([...b.charges("unknown")]).toEqual([])
+})
+
+test("charges: a holding session whose provider is only the tier placeholder charges nothing", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("parent", { id: "parent", providerID: TIER_PROVIDER, idle: T0 - 1_000, updated: T0 - 1_000 })
+  const contexts: ContextSizes = new Map([["parent", { tokens: 450_000, at: T0 }]])
+  const host = new FakeHostStatus("basalt", { busy: 0, kvUsed: 100_000, kvBudget: 1_048_576 })
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host], sessions, contexts })
+  expect(b.recount(await b.snapshot(false)).providers["basalt"]!.kvCommitted).toBe(0)
+  expect([...b.charges("parent")]).toEqual([])
 })

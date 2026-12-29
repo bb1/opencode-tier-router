@@ -25,6 +25,11 @@ export type Options = {
    * turn with no idle event is dropped from the history count.
    */
   maxRunningMinutes: number
+  /**
+   * How long a primary session keeps holding its provider's KV after its turn
+   * ends (`idle`). A whole number >= 0; 0 turns that hold off. See src/contexts.ts.
+   */
+  kvHoldSeconds: number
   codexHome: string
   /** The consumption-history DB: where the calibration store lives (src/history.ts). Validated like `codexHome`. */
   historyPath: string
@@ -85,6 +90,11 @@ export type ProviderState = {
   kvUsed?: number
   /** Live from the host: the smallest live `n_ctx` — the KV budget. */
   kvBudget?: number
+  /**
+   * The last known context sizes of the sessions holding this provider, summed.
+   * Set by `LimitBoard.recount` only when both `kvUsed` and `kvBudget` are present.
+   */
+  kvCommitted?: number
   /** Live from the host: the server's slot count. */
   kvSlots?: number
   /**

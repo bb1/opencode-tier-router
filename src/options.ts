@@ -24,6 +24,7 @@ const DEFAULTS = {
   overflow: { provider: "openrouter", dailyCapUSD: 10 },
   cooldownMinutes: 15,
   maxRunningMinutes: 120,
+  kvHoldSeconds: 45,
 } as const
 
 const defaultCodexHome = (home: string): string => join(home, ".local/share/opencode-tier-router/codex")
@@ -73,6 +74,7 @@ export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { op
     overflow: { ...DEFAULTS.overflow },
     cooldownMinutes: DEFAULTS.cooldownMinutes,
     maxRunningMinutes: DEFAULTS.maxRunningMinutes,
+    kvHoldSeconds: DEFAULTS.kvHoldSeconds,
     codexHome: defaultCodexHome(env.home),
     historyPath: defaultHistoryPath(env.home),
     slots: {},
@@ -97,6 +99,11 @@ export function parseOptions(raw: unknown, env: OptionsEnv = defaultEnv()): { op
     const v = raw.maxRunningMinutes
     if (typeof v === "number" && Number.isInteger(v) && v >= 1) options.maxRunningMinutes = v
     else errors.push("\"maxRunningMinutes\" must be a whole number >= 1")
+  }
+  if (raw.kvHoldSeconds !== undefined) {
+    const v = raw.kvHoldSeconds
+    if (typeof v === "number" && Number.isInteger(v) && v >= 0) options.kvHoldSeconds = v
+    else errors.push("\"kvHoldSeconds\" must be a whole number >= 0")
   }
   if (raw.codexHome !== undefined) {
     if (typeof raw.codexHome !== "string" || raw.codexHome === "") errors.push("\"codexHome\" must be a non-empty path")
