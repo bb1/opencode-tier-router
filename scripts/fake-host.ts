@@ -21,7 +21,8 @@
  *   GET  /health               { ok, pid, port }
  *
  * Control endpoints (loopback only, for the check drivers):
- *   POST /control/slots  {busy: n}                set the /slots busy count
+ *   POST /control/slots  {busy: n, ctxUsed?: n}   set the /slots busy count, and
+ *                                                 optionally the ctx_used of processing entries
  *   POST /control/events {operation, id, user_agent?, ttl_ms?}   inject/remove an in-flight entry
  *   POST /control/child  {sessionID}              the child a follow-up (orch3) should target
  *   GET  /control/state                           dump the current state
@@ -68,6 +69,8 @@ function log(line: string) {
 let controlChild: string | undefined
 /** The /slots busy count, set by POST /control/slots. */
 let slotsBusy = 0
+/** ctx_used reported for processing /slots entries; POST /control/slots may override it. */
+let slotsCtxUsed = 2_000
 
 type Inflight = { id: string; userAgent: string }
 const inflight = new Map<string, Inflight>()
@@ -199,6 +202,33 @@ function decide(model: string | undefined, msgs: unknown[]): Behavior {
   return { kind, sleepSec, chunks, delayMs, toolName, children, childPrompt }
 }
 
+/**
+ * Non-zero usage for a completion, so OpenCode records real step tokens
+ * (without it every `session.step.ended` has all-zero tokens and held KV
+ * stays 0). Prompt tokens are estimated from the request body's text
+ * (~4 chars/token); a `[[usage=N]]` directive in the messages pins the
+ * prompt token count to N, for a check that needs a large held context.
+ * Completion is a small fixed estimate; the step size the plugin records
+ * is prompt + completion (plus reasoning, 0 here).
+ */
+function usageFor(msgs: unknown[]) {
+  const all = textOf(msgs)
+  const directed = all.match(/\[\[usage=(\d+)\]\]/)?.[1]
+  const prompt = directed !== undefined ? Math.max(0, Number(directed)) : Math.max(1, Math.ceil(all.length / 4))
+  const completion = 10
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
+    prompt_tokens_details: { cached_tokens: 0 },
+    completion_tokens_details: { reasoning_tokens: 0 },
+  }
+}
+
+/** A usage-only SSE chunk, sent just before `[DONE]`. */
+const usageChunk = (id: string, model: string, msgs: unknown[]) =>
+  sseChunk({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [], usage: usageFor(msgs) })
+
 const sseChunk = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`
 
 function baseChunk(id: string, model: string, delta: unknown, finish: string | null) {
@@ -208,13 +238,14 @@ function baseChunk(id: string, model: string, delta: unknown, finish: string | n
 type ToolCall = { index: number; id: string; type: "function"; function: { name: string; arguments: string } }
 
 /** The tool-call chunks for one or two parallel `subagent` calls, then finish_reason=tool_calls. */
-function* toolCallChunks(id: string, model: string, calls: Array<{ name: string; args: Record<string, unknown> }>): Generator<string> {
+function* toolCallChunks(id: string, model: string, calls: Array<{ name: string; args: Record<string, unknown> }>, msgs: unknown[] = []): Generator<string> {
   const heads: ToolCall[] = calls.map((c, i) => ({ index: i, id: `call_fake_${seq}_${i}`, type: "function", function: { name: c.name, arguments: "" } }))
   yield sseChunk(baseChunk(id, model, { role: "assistant", tool_calls: heads }, null))
   for (let i = 0; i < calls.length; i++) {
     yield sseChunk(baseChunk(id, model, { tool_calls: [{ index: i, function: { arguments: JSON.stringify(calls[i].args) } }] }, null))
   }
   yield sseChunk(baseChunk(id, model, {}, "tool_calls"))
+  yield usageChunk(id, model, msgs)
   yield "data: [DONE]\n\n"
 }
 
@@ -226,16 +257,16 @@ async function* sseStream(model: string, behavior: Behavior, msgs: unknown[]): A
   const toolResultSeen = hasToolResult(msgs)
   const all = textOf(msgs)
   if (behavior.kind === "subagent" && !toolResultSeen) {
-    yield* toolCallChunks(id, model, [{ name: "subagent", args: subagentArgs(behavior.children[0] ?? "plain", "fake child", behavior.childPrompt) }])
+    yield* toolCallChunks(id, model, [{ name: "subagent", args: subagentArgs(behavior.children[0] ?? "plain", "fake child", behavior.childPrompt) }], msgs)
     return
   }
   if (behavior.kind === "launch" && !toolResultSeen) {
-    yield* toolCallChunks(id, model, [{ name: "subagent", args: subagentArgs(behavior.children[0] ?? "plain", "fake child", behavior.childPrompt) }])
+    yield* toolCallChunks(id, model, [{ name: "subagent", args: subagentArgs(behavior.children[0] ?? "plain", "fake child", behavior.childPrompt) }], msgs)
     return
   }
   if (behavior.kind === "orch2" && !toolResultSeen) {
     const calls = behavior.children.map((agent) => ({ name: "subagent", args: subagentArgs(agent, `fake child ${agent}`, behavior.childPrompt) }))
-    yield* toolCallChunks(id, model, calls)
+    yield* toolCallChunks(id, model, calls, msgs)
     return
   }
   if (behavior.kind === "orch3") {
@@ -245,6 +276,7 @@ async function* sseStream(model: string, behavior: Behavior, msgs: unknown[]): A
       yield sseChunk(baseChunk(id, model, { role: "assistant", content: "" }, null))
       yield sseChunk(baseChunk(id, model, { content: text }, null))
       yield sseChunk(baseChunk(id, model, {}, "stop"))
+      yield usageChunk(id, model, msgs)
       yield "data: [DONE]\n\n"
       return
     }
@@ -257,19 +289,20 @@ async function* sseStream(model: string, behavior: Behavior, msgs: unknown[]): A
         const text = "orch3 follow-up failed: no child sessionID seen"
         yield sseChunk(baseChunk(id, model, { role: "assistant", content: text }, null))
         yield sseChunk(baseChunk(id, model, {}, "stop"))
+        yield usageChunk(id, model, msgs)
         yield "data: [DONE]\n\n"
         return
       }
       yield* toolCallChunks(id, model, [
         { name: "subagent", args: subagentArgs(behavior.children[0] ?? "plain", "fake child follow-up", "[[text]] follow-up reply", child) },
-      ])
+      ], msgs)
       return
     }
-    yield* toolCallChunks(id, model, [{ name: "subagent", args: subagentArgs(behavior.children[0] ?? "plain", "fake child", behavior.childPrompt) }])
+    yield* toolCallChunks(id, model, [{ name: "subagent", args: subagentArgs(behavior.children[0] ?? "plain", "fake child", behavior.childPrompt) }], msgs)
     return
   }
   if (behavior.kind === "tool" && !toolResultSeen) {
-    yield* toolCallChunks(id, model, [{ name: behavior.toolName, args: { command: `sleep ${behavior.sleepSec}` } }])
+    yield* toolCallChunks(id, model, [{ name: behavior.toolName, args: { command: `sleep ${behavior.sleepSec}` } }], msgs)
     return
   }
   if (behavior.kind === "slow") {
@@ -280,6 +313,7 @@ async function* sseStream(model: string, behavior: Behavior, msgs: unknown[]): A
     }
     yield sseChunk(baseChunk(id, model, { content: "slow stream done" }, null))
     yield sseChunk(baseChunk(id, model, {}, "stop"))
+    yield usageChunk(id, model, msgs)
     yield "data: [DONE]\n\n"
     return
   }
@@ -291,6 +325,7 @@ async function* sseStream(model: string, behavior: Behavior, msgs: unknown[]): A
     await new Promise((r) => setTimeout(r, 2))
   }
   yield sseChunk(baseChunk(id, model, {}, "stop"))
+  yield usageChunk(id, model, msgs)
   yield "data: [DONE]\n\n"
 }
 
@@ -302,16 +337,17 @@ function completionJson(model: string, behavior: Behavior, msgs: unknown[]) {
       behavior.kind === "orch2"
         ? behavior.children.map((agent) => ({ id: `call_fake_${seq}`, type: "function" as const, function: { name: "subagent", arguments: JSON.stringify(subagentArgs(agent, "fake child", behavior.childPrompt)) } }))
         : [{ id: `call_fake_${seq}`, type: "function" as const, function: { name: "subagent", arguments: JSON.stringify(subagentArgs(behavior.children[0] ?? "plain", "fake child", behavior.childPrompt)) } }]
-    return { id, object: "chat.completion", created: nowSec(), model, choices: [{ index: 0, finish_reason: "tool_calls", message: { role: "assistant", tool_calls: calls } }] }
+    return { id, object: "chat.completion", created: nowSec(), model, choices: [{ index: 0, finish_reason: "tool_calls", message: { role: "assistant", tool_calls: calls } }], usage: usageFor(msgs) }
   }
   if (behavior.kind === "tool" && !toolResultSeen) {
     return {
       id, object: "chat.completion", created: nowSec(), model,
       choices: [{ index: 0, finish_reason: "tool_calls", message: { role: "assistant", tool_calls: [{ id: `call_fake_${seq}`, type: "function", function: { name: behavior.toolName, arguments: JSON.stringify({ command: `sleep ${behavior.sleepSec}` }) } }] } }],
+      usage: usageFor(msgs),
     }
   }
   const text = behavior.kind === "tool" ? "tool finished; done." : `fake text reply ${id}`
-  return { id, object: "chat.completion", created: nowSec(), model, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: text } }] }
+  return { id, object: "chat.completion", created: nowSec(), model, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: text } }], usage: usageFor(msgs) }
 }
 
 // --------------------------------------------------------------------------- control state
@@ -337,12 +373,13 @@ const server = Bun.serve({
       const d = delayOf("slots")
       if (d > 0) await new Promise((r) => setTimeout(r, d))
       // kind "slots": an array; the board counts entries whose is_processing is exactly true.
-      // Processing entries carry ctx_used 2_000, idle entries 1_000 (ignored: an idle slot's KV
-      // is a cache that gives way), every entry n_ctx 1_048_576 — so `slots: "auto"` reads KV.
+      // Processing entries carry ctx_used `slotsCtxUsed` (default 2_000; POST /control/slots
+      // may override it), idle entries 1_000 (ignored: an idle slot's KV is a cache that gives
+      // way), every entry n_ctx 1_048_576 — so `slots: "auto"` reads KV.
       const entries = Array.from({ length: 6 }, (_, i) => ({
         name: `gpu-${i}`,
         is_processing: i < slotsBusy,
-        ctx_used: i < slotsBusy ? 2_000 : 1_000,
+        ctx_used: i < slotsBusy ? slotsCtxUsed : 1_000,
         n_ctx: 1_048_576,
       }))
       return Response.json(entries)
@@ -358,12 +395,18 @@ const server = Bun.serve({
       return Response.json({ ok: true, path, ms: delayOf(path) })
     }
     if (req.method === "POST" && p === "/control/slots") {
-      const body = (await req.json().catch(() => ({}))) as { busy?: unknown }
+      const body = (await req.json().catch(() => ({}))) as { busy?: unknown; ctxUsed?: unknown }
       const n = typeof body.busy === "number" && Number.isFinite(body.busy) ? Math.max(0, Math.floor(body.busy)) : NaN
       if (Number.isNaN(n)) return Response.json({ error: "busy must be a number" }, { status: 400 })
+      let ctxUsed: number | undefined
+      if (body.ctxUsed !== undefined) {
+        ctxUsed = typeof body.ctxUsed === "number" && Number.isFinite(body.ctxUsed) ? Math.max(0, Math.floor(body.ctxUsed)) : NaN
+        if (Number.isNaN(ctxUsed)) return Response.json({ error: "ctxUsed must be a number >= 0" }, { status: 400 })
+      }
       slotsBusy = n
-      log(`control/slots busy=${n}`)
-      return Response.json({ ok: true, busy: slotsBusy })
+      if (ctxUsed !== undefined) slotsCtxUsed = ctxUsed
+      log(`control/slots busy=${n}${ctxUsed === undefined ? "" : ` ctxUsed=${ctxUsed}`}`)
+      return Response.json({ ok: true, busy: slotsBusy, ctxUsed: slotsCtxUsed })
     }
     if (req.method === "POST" && p === "/control/events") {
       const body = (await req.json().catch(() => ({}))) as { operation?: unknown; id?: unknown; user_agent?: unknown; ttl_ms?: unknown }
@@ -395,7 +438,7 @@ const server = Bun.serve({
       return Response.json({ ok: true, sessionID: controlChild })
     }
     if (req.method === "GET" && p === "/control/state") {
-      return Response.json({ pid: process.pid, port: PORT, log: LOG, slotsBusy, controlChild, inflight: [...inflight.values()] })
+      return Response.json({ pid: process.pid, port: PORT, log: LOG, slotsBusy, slotsCtxUsed, controlChild, inflight: [...inflight.values()] })
     }
     if (req.method === "GET" && p === "/api/events") {
       // kind "events": SSE in the wire format of src/eventstream.ts. A new subscriber gets the

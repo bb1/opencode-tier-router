@@ -602,9 +602,11 @@ Observed:
 - `GET /slots` returns `ctx_used: 2000` on processing entries, `1000` on idle entries,
   `n_ctx: 1048576` on every entry. `/router` status: `basalt ok running 0/6 (host, KV 0/1M)`
   and routing `basalt 0/6 running, KV 0/1M` — the `auto` path reads the fake host's KV.
+  With `busy: 0` every entry is idle, so this is also the idle-`ctx_used`-ignored evidence:
+  the six idle entries' 1000 each do not sum into `kvUsed` (`KV 0/1M`, not 6k).
 - `POST /control/slots {"busy": 6}`: status `basalt ok running 6/6 (host, KV 12k/1M)`
-  (6 × 2000; the idle entries' 1000 each ignored) and `senior: unavailable (all local slots
-  busy: basalt 6/6)` — the in-flight-only sum and the live slot ceiling, live.
+  (6 × 2000) and `senior: unavailable (all local slots busy: basalt 6/6)` — the
+  in-flight-only sum and the live slot ceiling, live.
 
 Not observed — the held form and the held refusal:
 
@@ -617,3 +619,68 @@ Not observed — the held form and the held refusal:
   The held forms are covered by the unit tests (`test/policy.test.ts`, `test/status.test.ts`,
   `test/board.test.ts`); showing them live needs a fake host that reports usage (or a
   controllable `ctx_used`), which Task 7 does not add.
+
+## Held KV admission (fix wave), 2026-12-29
+
+Working tree of `feat/kv-admission` (fix wave, after `a5bd5c1`), OpenCode **2.7.0**,
+isolated managed server (`opencode serve --service --hostname 127.0.0.1 --port 49542`) on
+its own XDG dirs under `/tmp/opencode/kv-fixwave/live`, fake host on `127.0.0.1:49541`.
+`scripts/isolated.sh … --fake-host http://127.0.0.1:49541 --slots basalt=auto,corridor-inference=1`
+(brief: `basalt=auto`; corridor capped too so a second launch cannot just spill over).
+The generated `/tmp` config only — not the repo — had `mid`/`senior`'s basalt model
+corrected from the script's hardcoded `qwen4-35b-a3b#low` to the source config's current
+`muse-glimmer-1.5-30b#low`. All traffic was loopback: no GPU host and no cloud model was
+contacted. The live service was untouched throughout.
+
+**Fake-host extensions (verification scaffolding in `scripts/fake-host.ts`).** Chat
+completions now report non-zero `usage`: prompt tokens estimated from the request body's
+text (~4 chars/token), completion 10, sent as a usage-only SSE chunk before `[DONE]` (and
+as `usage` in non-streaming JSON). A `[[usage=N]]` directive in the messages pins the
+prompt token count to `N`, for a check that needs a large held context. `POST
+/control/slots` takes an optional `ctxUsed` (default processing `ctx_used` stays 2_000,
+idle 1_000), applied to processing entries.
+
+Observed:
+
+- **Held status.** A `tier/mid` session prompted `[[usage=950000]] Reply with exactly:
+  PONG` routed to `basalt/muse-glimmer-1.5-30b#low`; its assistant step recorded
+  `tokens: {"input": 950000, "output": 10, …}`. A `/router` seconds later, well inside
+  `kvHoldSeconds` (45), posted:
+  ```
+  cloud: off
+  basalt              ok  running 0/6 (host, KV 0 + 958k held/1M)
+  corridor-inference  ok  running 0/1 (host 0)
+
+  mid → corridor-inference/qwen4-35b-a3b (corridor-inference 0/1 running)
+  plain → corridor-inference/qwen4-35b-a3b (corridor-inference 0/1 running)
+  senior: unavailable (all local slots busy: basalt 958k/1M KV)
+
+  managed sessions: 2
+  ```
+  The held form, live: `KV 0 + 958k held/1M` at `running 0/6`. The 958k is the sum of
+  the two idle primaries in the hold window (the 950k step above, plus the ~8k step of
+  the first session from the earlier `/router` drive — its routing line had already
+  shown `KV 0 + 8k held/1M`).
+- **Held refusal, physical slots free.** A `tier/senior` session (no `models`, basalt
+  fallback only) prompted immediately after: HTTP 500, ref `err_02c24f56`; the isolated
+  `opencode.log` holds `RouterRefusal: senior unavailable: all local slots busy:
+  basalt 958k/1M KV` — refused by held KV while `hostBusy` was 0 of 6.
+- **Active-KV refusal via `ctx_used`, hold expired.** After waiting out the 45 s hold,
+  `POST /control/slots {"busy": 1, "ctxUsed": 950000}` (`/slots`: one processing entry
+  at 950000, five idle at 1000). A `tier/senior` prompt was refused, HTTP 500, ref
+  `err_80a60787`: `RouterRefusal: senior unavailable: all local slots busy:
+  basalt 950k/1M KV` — with only 1 of 6 slots busy.
+
+Honest caveats:
+
+- The 950k step size is synthetic: it is the `[[usage=950000]]` directive, not a real
+  model's usage. What is real is the path from OpenCode's `session.step.ended` through
+  the plugin's contexts map to `kvCommitted`, the status line and the refusal.
+- The inflated usage tripped OpenCode's own auto-compaction for that session: after the
+  held status was posted, the compaction summary failed its template check and the
+  session's outcome was `failed`. The main step, the status and both refusals were
+  captured before that; the compaction loop did not affect the gate.
+- Not demonstrated live: a charged session prompting again on its own over-budget host
+  (self-exemption) and a `mid` launch while held (it spilled to corridor, as the status
+  above shows). Both are covered by unit tests (`test/board.test.ts`,
+  `test/policy.test.ts`, `test/router.test.ts`).

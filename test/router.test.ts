@@ -1108,6 +1108,23 @@ test("slots: with the real board, a second session on a 1-slot host is refused u
   expect((await router.onPrompt("b"))?.kind).toBe("routed")
 })
 
+test("auto: a non-empty board.charges stub reaches choose — an over-budget KV host routes for the charged session", async () => {
+  const { options: autoOptions, errors: autoErrors } = parseOptions({ slots: { basalt: "auto" }, hostStatus: { basalt: { url: "http://basalt.test/slots", kind: "slots" } }, tiers: { autoTier: { models: ["basalt/q#xhigh"] } } })
+  if (autoErrors.length > 0) throw new Error(autoErrors.join("; "))
+  const overBudget = { basalt: p("local", "ok", { kvUsed: 500_000, kvBudget: 1_048_576, kvSlots: 6, kvCommitted: 950_000 }) }
+  // Default stub: charges() returns an empty set, so the KV gate refuses.
+  const uncharged = setup("tier/autoTier", { options: autoOptions })
+  uncharged.env.providers = overBudget
+  await expect(uncharged.router.onPrompt(S)).rejects.toThrow("autoTier unavailable: all local slots busy: basalt 950k/1M KV")
+  // Non-empty stub: the same state routes, proving charges() is passed through.
+  const charged = setup("tier/autoTier", { options: autoOptions })
+  charged.env.providers = overBudget
+  charged.deps.board.charges = () => new Set(["basalt"])
+  const outcome = await charged.router.onPrompt(S)
+  expect(outcome?.kind).toBe("routed")
+  expect(charged.calls.switchModel).toEqual([m("basalt/q#xhigh")])
+})
+
 // ---- tier semantics: the fallback list ----
 
 test("TS: routing reads every provider of the tier's fallback list, not only the first", async () => {

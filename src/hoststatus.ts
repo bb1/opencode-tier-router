@@ -21,7 +21,8 @@ export type HostStatusKind = keyof typeof POLL_BACKENDS
 /**
  * One host poll's reading: the busy count, plus KV totals for `slots` hosts when the body reported
  * complete per-slot data. `kvUsed` is the sum of `ctx_used` over **processing** entries only —
- * an idle slot's held KV is parked to RAM/disk cache and must not block new sessions; `kvBudget`
+ * an idle slot's conversation is an evictable cache that gives way, not a claim, so it must not
+ * block new sessions; `kvBudget`
  * is the smallest `n_ctx`, and `kvSlots` the live slot count; `queue` hosts report `busy` only.
  */
 export type HostReading = { busy: number; kvUsed?: number; kvBudget?: number; kvSlots?: number }
@@ -98,7 +99,8 @@ function parseSlots(body: unknown): HostReading | undefined {
 
 /**
  * In-flight KV: `kvUsed` sums `ctx_used` over entries whose `is_processing` is exactly `true` —
- * an idle slot's held KV is parked to RAM/disk cache, so it must not count against new sessions;
+ * an idle slot's conversation is an evictable cache that gives way, not a claim, so it must not
+ * count against new sessions;
  * `kvBudget` is the smallest `n_ctx` across every entry. The two are independent: a processing
  * entry with a bad `ctx_used` omits only `kvUsed`, an entry with a bad `n_ctx` omits only
  * `kvBudget`. An empty array yields `undefined` (no budget to report), and a missing KV field

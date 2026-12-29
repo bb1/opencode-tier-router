@@ -254,11 +254,14 @@ export default Plugin.define({
     // outage, flagged for the status, and retried after STEP_RESUBSCRIBE_MS.
     let stepEventsDown = false
     let stopStepSubscription = false
+    // Aborted in cleanup so an active subscription ends at once, instead of
+    // waiting for the next retry slice; the stop flag still guards resubscribes.
+    const stepAbort = new AbortController()
     void (async () => {
       let outageLogged = false
       while (!stopStepSubscription) {
         try {
-          for await (const event of ctx.event.subscribe({ types: ["session.step.ended"] })) {
+          for await (const event of ctx.event.subscribe({ types: ["session.step.ended"], signal: stepAbort.signal })) {
             if (event?.type !== "session.step.ended") continue
             stepEventsDown = false
             outageLogged = false
@@ -535,6 +538,7 @@ export default Plugin.define({
     // generation: open intervals end as "unload", the queue drains, then the DB closes.
     return () => {
       stopStepSubscription = true
+      stepAbort.abort()
       for (const s of streams) s.stop()
       board.closeOpenIntervals("unload")
       history.flushSync()

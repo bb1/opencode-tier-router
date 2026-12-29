@@ -1165,6 +1165,20 @@ test("a throwing step-event subscription logs once and warns in the status text"
   expect(content).toContain("session.step.ended events not flowing; held KV may be understated")
 })
 
+test("cleanup aborts an active step-event subscription", async () => {
+  let captured: AbortSignal | undefined
+  const f = await load({}, {
+    eventSubscribe: (opts?: any) => {
+      captured = opts?.signal
+      return emptyAsyncIterable() // stays subscribed: an active subscription
+    },
+  })
+  expect(captured).toBeDefined()
+  expect(captured!.aborted).toBe(false)
+  ;(f as unknown as { cleanup: () => void }).cleanup()
+  expect(captured!.aborted).toBe(true)
+})
+
 test("cleanup stops the step-event resubscribe loop", async () => {
   let calls = 0
   const f = await load({}, {

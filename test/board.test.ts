@@ -1361,3 +1361,87 @@ test("charges: a holding session whose provider is only the tier placeholder cha
   expect(b.recount(await b.snapshot(false)).providers["basalt"]!.kvCommitted).toBe(0)
   expect([...b.charges("parent")]).toEqual([])
 })
+
+test("charges: a holder with no recorded size, or a zero recorded size, does not self-exempt", async () => {
+  const sessions = new FakeSessions()
+  sessions.rows.set("parent", { id: "parent", providerID: "basalt", idle: T0 - 1_000, updated: T0 - 1_000 })
+  const child = runningSession("child", "corridor-inference", T0)
+  child.parentID = "parent"
+  sessions.rows.set("child", child)
+  // No entry at all for the parent, and a zero entry for the running child.
+  const contexts: ContextSizes = new Map([["child", { tokens: 0, at: T0 }]])
+  const host = new FakeHostStatus("basalt", { busy: 0, kvUsed: 100_000, kvBudget: 1_048_576 })
+  const { b } = board({
+    probes: [new FakeProbe("basalt", true), new FakeProbe("corridor-inference", true)],
+    hostStatus: [host], sessions, contexts,
+  })
+  await b.snapshot(false)
+  // Both are holders (parent via the running child, child in a turn) but
+  // neither has a positive recorded contribution, so neither is charged.
+  expect([...b.charges("parent")]).toEqual([])
+  expect([...b.charges("child")]).toEqual([])
+  // A positive size for the child charges it again — the gate is the size, not holding.
+  contexts.set("child", { tokens: 10_000, at: T0 })
+  expect([...b.charges("child")]).toEqual(["corridor-inference"])
+  expect([...b.charges("parent")]).toEqual([]) // still no recorded size
+})
+
+test("kvCommitted: a cloud-only snapshot on a second board sharing the contexts map does not prune the first board's held context", async () => {
+  const shared: ContextSizes = new Map([
+    // Older than the default maxRunningMs (120 min): a recount against a holder
+    // set that does not know this session would prune it.
+    ["parent", { tokens: 950_000, at: T0 - 121 * 60_000 }],
+    ["child", { tokens: 100_000, at: T0 - 121 * 60_000 }],
+  ])
+  const clock = new Clock()
+  const sessions = new FakeSessions()
+  sessions.rows.set("parent", { id: "parent", providerID: "basalt", idle: T0 - 1_000, updated: T0 - 1_000 })
+  const child = runningSession("child", "corridor-inference", T0)
+  child.parentID = "parent"
+  sessions.rows.set("child", child)
+  const host = new FakeHostStatus("basalt", { busy: 0, kvUsed: 100_000, kvBudget: 1_048_576 })
+  const a = board({
+    clock, probes: [new FakeProbe("basalt", true), new FakeProbe("corridor-inference", true)],
+    hostStatus: [host], sessions, contexts: shared,
+  }).b
+  const snapA = await a.snapshot(false)
+  expect(a.recount(snapA).providers["basalt"]!.kvCommitted).toBe(950_000)
+  // Board B sees only cloud providers: its snapshot never reads the session
+  // list, so it has no usable record — and must not prune the shared map
+  // against holders it knows nothing about.
+  const cloudOnlySessions = new FakeSessions()
+  const b = board({
+    clock, sources: [new FakeSource("openai", 180 * SEC)], sessions: cloudOnlySessions, contexts: shared,
+  }).b
+  await b.snapshot(true)
+  expect(cloudOnlySessions.reads).toBe(0)
+  expect(shared.get("parent")?.tokens).toBe(950_000)
+  expect(a.recount(snapA).providers["basalt"]!.kvCommitted).toBe(950_000)
+})
+
+test("kvCommitted: an unavailable session list (record undefined) does not prune old contexts", async () => {
+  // Reload / first read failing: no record has ever been stored, so the
+  // board must compute holders from runningBySession() only and leave the
+  // shared contexts map alone.
+  const contexts: ContextSizes = new Map([["orphan", { tokens: 950_000, at: T0 - 121 * 60_000 }]])
+  const sessions = new FakeSessions()
+  sessions.failNext = true
+  const host = new FakeHostStatus("basalt", { busy: 0, kvUsed: 100_000, kvBudget: 1_048_576 })
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host], sessions, contexts })
+  await b.snapshot(false)
+  expect(contexts.get("orphan")?.tokens).toBe(950_000)
+  // And a board with no session source at all behaves the same.
+  const contexts2: ContextSizes = new Map([["orphan", { tokens: 950_000, at: T0 - 121 * 60_000 }]])
+  const { b: noSessions } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host], contexts: contexts2 })
+  await noSessions.snapshot(false)
+  expect(contexts2.get("orphan")?.tokens).toBe(950_000)
+})
+
+test("kvCommitted: with a usable record, old non-holder contexts are still pruned", async () => {
+  const contexts: ContextSizes = new Map([["orphan", { tokens: 950_000, at: T0 - 121 * 60_000 }]])
+  const sessions = new FakeSessions() // a good (empty) read: a record exists
+  const host = new FakeHostStatus("basalt", { busy: 0, kvUsed: 100_000, kvBudget: 1_048_576 })
+  const { b } = board({ probes: [new FakeProbe("basalt", true)], hostStatus: [host], sessions, contexts })
+  await b.snapshot(false)
+  expect(contexts.has("orphan")).toBe(false)
+})

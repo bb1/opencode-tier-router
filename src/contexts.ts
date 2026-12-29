@@ -52,6 +52,11 @@ export function contextTokensFromStep(data: unknown): number | undefined {
  * Records one `session.step.ended` event: on a well-formed event stores
  * `{ tokens, at }` under `data.sessionID` (last step wins) and returns true.
  * Anything else changes nothing and returns false. Never throws.
+ *
+ * A total of 0 (all five fields zero) is well-formed but carries no size:
+ * it preserves any previous entry (a host that stops reporting usage must
+ * not erase a known-good size) and returns false. Individual zero fields
+ * are fine, and a smaller positive total (compaction) still overwrites.
  */
 export function recordStepEvent(contexts: ContextSizes, event: unknown, at: number): boolean {
   if (typeof event !== "object" || event === null) return false
@@ -60,7 +65,7 @@ export function recordStepEvent(contexts: ContextSizes, event: unknown, at: numb
   const sessionID = (data as { sessionID?: unknown }).sessionID
   if (typeof sessionID !== "string" || sessionID === "") return false
   const tokens = contextTokensFromStep(data)
-  if (tokens === undefined) return false
+  if (tokens === undefined || tokens === 0) return false
   contexts.set(sessionID, { tokens, at })
   return true
 }

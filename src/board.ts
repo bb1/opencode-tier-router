@@ -208,7 +208,12 @@ export class LimitBoard {
     const running = this.runningBySession()
     const record = this.usableRecord()
     const holders = holdingSessions(record, running, at, this.kvHoldMs)
-    pruneContexts(this.contexts, holders, at, this.maxRunningMs)
+    // Prune only against a record this board actually read: without one the holder
+    // set is just the in-turn sessions, and pruning the shared map against it would
+    // erase another board's held contexts (e.g. a cloud-only snapshot, which never
+    // reads the session list). With no usable record, holders stay running-only
+    // (holdingSessions with an undefined record) and nothing is pruned.
+    if (record !== undefined) pruneContexts(this.contexts, holders, at, this.maxRunningMs)
     const committed = committedByProvider(record, running, holders, this.contexts)
     const sessions = new Map<string, number>()
     for (const providerID of running.values()) sessions.set(providerID, (sessions.get(providerID) ?? 0) + 1)
@@ -273,14 +278,18 @@ export class LimitBoard {
   /**
    * The providers the session is currently charged on: the one it holds, resolved
    * as in `committedByProvider` — its running provider, else its record row's
-   * provider when that is not the `tier` placeholder. Empty when it holds nothing
-   * or its provider is unknown.
+   * provider when that is not the `tier` placeholder. Empty when it holds nothing,
+   * its provider is unknown, or it has no positive recorded context size: only a
+   * session whose own context is actually charged on the provider is exempt from
+   * the KV gate (the running-session exemption via `held` in policy is separate).
    */
   charges(sessionID: string): ReadonlySet<string> {
     const at = this.now()
     const running = this.runningBySession()
     const record = this.usableRecord()
     if (!holdingSessions(record, running, at, this.kvHoldMs).has(sessionID)) return new Set()
+    const size = this.contexts.get(sessionID)
+    if (size === undefined || !(size.tokens > 0)) return new Set()
     let providerID = running.get(sessionID)
     if (providerID === undefined) {
       const row = record?.get(sessionID)

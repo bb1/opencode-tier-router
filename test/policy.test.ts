@@ -554,6 +554,35 @@ test("auto: a session charged on the provider passes the KV gate (self-exemption
   expect(routed(d).reason).toBe("basalt 0/6 running, KV 500k + 450k held/1M")
 })
 
+test("auto: a charged session still refuses when hostBusy reaches kvSlots — the KV exemption does not lift the slot ceiling", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 100_000, kvCommitted: 450_000, hostBusy: 6 }) })
+  expect(expectRefuse(choose(autoTier, s, AUTO, undefined, undefined, [], new Set(["basalt"])))).toBe(
+    "autoTier unavailable: all local slots busy: basalt 6/6",
+  )
+  // One below the ceiling, the same charged session routes.
+  const below = snap(false, { basalt: kvBasalt({ kvUsed: 100_000, kvCommitted: 450_000, hostBusy: 5 }) })
+  expectRoute(choose(autoTier, below, AUTO, undefined, undefined, [], new Set(["basalt"])), "basalt/q#xhigh")
+})
+
+test("auto: a charged session still fails closed on KV unknown when kvUsed or kvBudget is missing", () => {
+  for (const extra of [{ kvSlots: 6 }, { kvUsed: 100_000, kvSlots: 6 }] as Partial<ProviderState>[]) {
+    const s = snap(false, { basalt: p("local", "ok", extra) })
+    expect(expectRefuse(choose(autoTier, s, AUTO, undefined, undefined, [], new Set(["basalt"])))).toBe(
+      "autoTier unavailable: basalt KV unknown",
+    )
+  }
+})
+
+test("auto: a charged session passes the KV gate through a fallback entry", () => {
+  const t = tier("autoFb", ["openai/sol#low"], "basalt/q#xhigh")
+  const dry = { openai: p("cloud", "exhausted", { usedPct: 100 }) }
+  const s = snap(true, { ...dry, basalt: kvBasalt({ kvUsed: 500_000, kvCommitted: 950_000 }) })
+  const d = expectRoute(choose(t, s, AUTO, undefined, undefined, [], new Set(["basalt"])), "basalt/q#xhigh", "fallback")
+  expect(routed(d).reason).toBe("fallback: openai exhausted")
+  // Without the charge the same state refuses the fallback.
+  expect(expectRefuse(choose(t, s, AUTO))).toBe("autoFb unavailable: all local slots busy: basalt 950k/1M KV")
+})
+
 test("auto: kvCommitted at or below kvUsed behaves as held 0 — today's texts unchanged", () => {
   const admitted = expectRoute(choose(autoTier, snap(false, { basalt: kvBasalt({ kvUsed: 100_000, kvCommitted: 50_000 }) }), AUTO), "basalt/q#xhigh")
   expect(routed(admitted).reason).toBe("basalt 0/6 running, KV 100k/1M")

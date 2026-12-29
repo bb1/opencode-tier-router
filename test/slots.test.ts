@@ -339,7 +339,7 @@ test("auto end to end: a slots host with KV headroom is admitted through snapsho
   const snap = board.recount(await board.snapshot(false))
   const st = snap.providers["basalt"]!
   expect(st.hostBusy).toBe(1) // the is_processing entry
-  expect(st.kvUsed).toBe(2_000) // processing entries only; the idle slot's held KV is parked, not counted
+  expect(st.kvUsed).toBe(2_000) // processing entries only; an idle slot's KV is an evictable cache, not counted
   expect(st.kvBudget).toBe(1_048_576)
   expect(st.kvSlots).toBe(2)
   const d = choose(AUTO_OPTS.tiers.mid!, snap, AUTO_OPTS)

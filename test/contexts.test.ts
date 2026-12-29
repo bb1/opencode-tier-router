@@ -84,6 +84,30 @@ test("recordStepEvent: never throws on malformed events", () => {
   expect(contexts.size).toBe(0)
 })
 
+const ZERO_TOKENS = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+
+test("recordStepEvent: an all-zero event preserves a previous good size and returns false", () => {
+  const contexts: ContextSizes = new Map()
+  expect(recordStepEvent(contexts, stepEvent("s1"), NOW - 1_000)).toBe(true)
+  expect(recordStepEvent(contexts, stepEvent("s1", ZERO_TOKENS), NOW)).toBe(false)
+  expect(contexts.get("s1")).toEqual({ tokens: TOKENS_SUM, at: NOW - 1_000 })
+})
+
+test("recordStepEvent: an all-zero event with no previous entry stores nothing", () => {
+  const contexts: ContextSizes = new Map()
+  expect(recordStepEvent(contexts, stepEvent("s1", ZERO_TOKENS), NOW)).toBe(false)
+  expect(contexts.size).toBe(0)
+})
+
+test("recordStepEvent: a smaller positive step overwrites, and individual zero fields are fine", () => {
+  const contexts: ContextSizes = new Map()
+  expect(recordStepEvent(contexts, stepEvent("s1"), NOW - 1_000)).toBe(true)
+  // One field (output) zero, the rest positive: still a real size.
+  const smaller = { input: 10, output: 0, reasoning: 0, cache: { read: 20, write: 0 } }
+  expect(recordStepEvent(contexts, stepEvent("s1", smaller), NOW)).toBe(true)
+  expect(contexts.get("s1")).toEqual({ tokens: 30, at: NOW })
+})
+
 test("recordStepEvent: a later, smaller step overwrites the earlier one (compaction)", () => {
   const contexts: ContextSizes = new Map()
   expect(recordStepEvent(contexts, stepEvent("s1", { input: 900, output: 100, reasoning: 0, cache: { read: 10_000, write: 0 } }), NOW - 1_000)).toBe(true)
