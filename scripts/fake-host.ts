@@ -8,8 +8,9 @@
  *                              request is logged; request headers are never logged (a provider
  *                              block may carry an API key).
  *   GET  /v1/models            the liveness probe of a local provider only needs a 2xx.
- *   GET  /slots                kind "slots": a JSON array; `is_processing` counts as busy. The
- *                              busy count is set by POST /control/slots, default 0.
+ *   GET  /slots                kind "slots": a JSON array; `is_processing` counts as busy, and
+ *                              `ctx_used`/`n_ctx` carry the KV totals `slots: "auto"` reads.
+ *                              The busy count is set by POST /control/slots, default 0.
  *   GET  /api/events           kind "events": the SSE wire format of src/eventstream.ts —
  *                              `event:message` frames whose `data:` line is
  *                              {"type":"inflight","data":"<json string>"} with the payload
@@ -336,7 +337,14 @@ const server = Bun.serve({
       const d = delayOf("slots")
       if (d > 0) await new Promise((r) => setTimeout(r, d))
       // kind "slots": an array; the board counts entries whose is_processing is exactly true.
-      const entries = Array.from({ length: 6 }, (_, i) => ({ name: `gpu-${i}`, is_processing: i < slotsBusy }))
+      // Processing entries carry ctx_used 2_000, idle entries 1_000 (ignored: an idle slot's KV
+      // is a cache that gives way), every entry n_ctx 1_048_576 — so `slots: "auto"` reads KV.
+      const entries = Array.from({ length: 6 }, (_, i) => ({
+        name: `gpu-${i}`,
+        is_processing: i < slotsBusy,
+        ctx_used: i < slotsBusy ? 2_000 : 1_000,
+        n_ctx: 1_048_576,
+      }))
       return Response.json(entries)
     }
     if (req.method === "POST" && p === "/control/delay") {

@@ -584,3 +584,36 @@ text. A subagent launch gets the same text as a tool error (the wrapper).
   bumped as in the spikes). A `--standalone` server would not resume — not exercised here.
 - No `level=ERROR` line appeared in any run beyond the refusals above and the one model-error drain
   (check 4b); the server log was checked after every check.
+
+## Held KV admission (Task 7), 2026-12-29 — partial
+
+Working tree of `feat/kv-admission` (HEAD `73aad3b`, plus the Task 7 fake-host/docs changes),
+OpenCode **2.7.0**, isolated managed server (`opencode serve --service --hostname 127.0.0.1 --port 49530`)
+on its own XDG dirs under `/tmp/opencode/kv-task7`, fake host on `127.0.0.1:49521`.
+`scripts/isolated.sh … --fake-host http://127.0.0.1:49521 --slots basalt=auto,corridor-inference=1`
+(brief: `basalt=auto`; corridor capped too so a second launch cannot just spill over).
+The generated `/tmp` config only — not the repo — had `mid`/`senior`'s basalt model corrected
+from the script's hardcoded `qwen4-35b-a3b#low` to the source config's current
+`muse-glimmer-1.5-30b#low`; with the hardcoded id the registry check drops the basalt entry.
+All traffic was loopback: no GPU host and no cloud model was contacted.
+
+Observed:
+
+- `GET /slots` returns `ctx_used: 2000` on processing entries, `1000` on idle entries,
+  `n_ctx: 1048576` on every entry. `/router` status: `basalt ok running 0/6 (host, KV 0/1M)`
+  and routing `basalt 0/6 running, KV 0/1M` — the `auto` path reads the fake host's KV.
+- `POST /control/slots {"busy": 6}`: status `basalt ok running 6/6 (host, KV 12k/1M)`
+  (6 × 2000; the idle entries' 1000 each ignored) and `senior: unavailable (all local slots
+  busy: basalt 6/6)` — the in-flight-only sum and the live slot ceiling, live.
+
+Not observed — the held form and the held refusal:
+
+- After steps on basalt, the session's `tokens` were all 0: the fake host sends no usage,
+  so `session.step.ended` records a size of 0 and `held` stays 0. A second `/router`, seconds
+  later and well inside `kvHoldSeconds` (45), still showed plain `KV 0/1M`, never
+  `KV <used> + <held> held/1M`.
+- The refusal `active + held + reserve > budget` is unreachable with the Task 7 fake-host
+  values: `kvUsed` caps at 6 × 2000 = 12k, `held` at 0, reserve 105k, against a 1M budget.
+  The held forms are covered by the unit tests (`test/policy.test.ts`, `test/status.test.ts`,
+  `test/board.test.ts`); showing them live needs a fake host that reports usage (or a
+  controllable `ctx_used`), which Task 7 does not add.
