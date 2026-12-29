@@ -28,7 +28,8 @@ Design against these rules; do not infer them from the config.
 
 | Rule | Consequence for the design |
 |---|---|
-| `models` are equals: eligible local entries win first (balanced by free slots; a full host is not eligible), then the cloud entry with the most headroom (ceiling − used %, × `weight`, default 1), overflow last | Order in `models` is not preference. Only put interchangeable models there; a weaker one is picked whenever it has more room. |
+| `models` are equals: eligible local entries win first (fewest running sessions wins; `slots` only decides eligibility, never the ranking), then the cloud entry with the most headroom (ceiling − used %, × `weight`, default 1), overflow last | Order in `models` is not preference. Only put interchangeable models there; a weaker one is picked whenever it has more room. |
+| A local entry with `slots: "auto"` (basalt) is eligible by live KV, not by a session count: `active + held + 10% reserve ≤ budget`, where `held` is the last step context of live sessions (in a turn, with a descendant in a turn, or a primary within `kvHoldSeconds` of ending) | An `auto` host can be ineligible at `0` running when `held` is high. Re-picking its model or variant does not change KV admission; switching `auto` ↔ a number is a behaviour change, not a tier edit. |
 | `ceiling` N: usable while that provider is at or below N% used | Lower tiers get lower ceilings on a shared provider, so they stop spending it first. |
 | No ceiling (100): also usable when usage cannot be read | Only for tiers that should keep using the provider blind. |
 | Any ceiling under 100: skipped when usage cannot be read | The entry fails closed. |
@@ -78,9 +79,10 @@ bun ../../scripts/check-tiers.ts --config "$CONFIG"   # TIERS, AGENTS, ERRORS, W
 
 From these build:
 
-- **Tiers now** — the `TIERS` and `AGENTS` sections, verbatim.
-- **Dead** — every `ERRORS` line, and any fixed-model agent whose model is
-  absent from `opencode models` or whose provider auth is gone.
+- **Tiers now** — the `TIERS`, `AGENTS` and `FIXED AGENTS` sections, verbatim.
+- **Dead** — every `ERRORS` line, and any fixed-model agent (from `FIXED
+  AGENTS`) whose model is absent from `opencode models` or whose provider
+  auth is gone.
 - **Dying** — entries on subscriptions the user reports as downgraded,
   cancelled or expiring (filled in Step 2).
 - **Rot** — `WARNINGS`, provider blocks nothing uses or that share an
@@ -207,20 +209,20 @@ Table rows for one tier, and its block:
 |---|---|---|---|---|---|---|---|
 | senior | equal | `openai/gpt-6.2-sol#medium` | 70 | 52 | $0.64 (medium) | flat-rate | ceiling 90 → 70 |
 | senior | fallback 1 | `claude-agent/sonnet#medium` | 80 | 50 | $0.70 (medium) | flat-rate | new |
-| senior | fallback 2 | `basalt/qwen4-35b-a3b#xhigh` | | 25 | free | local | was the only fallback |
+| senior | fallback 2 | `basalt/muse-glimmer-1.5-30b#xhigh` | | 25 | free | local | was the only fallback |
 
 ```jsonc
 "senior": {
     "models": [{ "model": "openai/gpt-6.2-sol#medium", "ceiling": 70 }],
     "fallback": [
         { "model": "claude-agent/sonnet#medium", "ceiling": 80 },
-        "basalt/qwen4-35b-a3b#xhigh"
+        "basalt/muse-glimmer-1.5-30b#xhigh"
     ]
 }
 ```
 
 `principal` gets an equal on a second cloud provider and keeps
-`"fallback": [{ "model": "basalt/qwen4-35b-a3b#xhigh", "onlyWhenCloudOff": true }]`.
+`"fallback": [{ "model": "basalt/muse-glimmer-1.5-30b#xhigh", "onlyWhenCloudOff": true }]`. 
 Under "Decisions for you": "Let principal fall back to local when both
 subscriptions are dry — keeps it answering, at a drop from 58 to 25 that
 only the routing line announces."

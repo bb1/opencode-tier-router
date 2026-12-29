@@ -43,7 +43,7 @@ the transcript.
 
 ```
 Local
-  basalt               running 0/10 (host, KV 0k + 450k held/1M) · held by an idle orchestrator
+  basalt               running 0/10 (host, KV 0 + 450k held/1M) · held by an idle orchestrator
   corridor-inference   0/1 used   quiet hours 22:50-01:00 · not free
 Cloud
   claude-agent         82% used · 0 running · resets Tue 03:00 · conserve

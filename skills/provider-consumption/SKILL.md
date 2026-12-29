@@ -31,6 +31,7 @@ running sessions and the `/router cloud` switch; the script does not.
 | Text | Meaning |
 |---|---|
 | `N% used`, `resets …` | The provider's own figure for that window, all devices. |
+| `basalt up` / `basalt down …` | A local host's state only; the script reports no usage for local providers. Running sessions come from `router_status`. |
 | `last usable Mon 23:00` | The reset falls in the off-hours, when the machine is normally off. Name this time, not the reset, as the deadline. |
 | `window E% elapsed` | How far the window is in time; with `offHours` configured, in the hours the machine is on. |
 | `pace Px` | Used % ÷ elapsed %. Above 1 means the window fills before it resets. |
@@ -54,7 +55,8 @@ arithmetic, you do not.
 | Line | Meaning |
 |---|---|
 | `PACE: CONSERVE / NORMAL / BURST` | The strictest stance across providers. CONSERVE: essential cloud work first; local lanes keep running. BURST: the weekly window's final day — the remainder may be spent before the reset. The dispatch bound is the total on the `Cloud-bound work` line, not the stance. |
-| `provider: weekly X% used (resets …) — mode — N slots` | Per-window usage against its target, the mode, and that provider's cloud slot count: how many concurrent cloud subagents its windows can carry now — the 5-hour capacity limited by the weekly pace allowance, measured from the consumption DB, gated by the mode. `recovery unverified` means a quota failure contradicted a healthy reading and no successful work has confirmed recovery yet — do not accelerate. |
+| `PACE: BLOCKED / UNAVAILABLE / UNKNOWN` | No provider is pacing (all blocked, all unavailable, or no reading). No cloud dispatch bound is stated by the stance; every provider line below says why. |
+| `provider: <window> X% used (resets …) — mode — N slots` | One entry per usage window (joined with `, `; the mode suffix shows only on non-normal windows), then that provider's cloud slot count: how many concurrent cloud subagents its windows can carry now — the 5-hour capacity limited by the weekly pace allowance, measured from the consumption DB, gated by the mode. `recovery unverified` means a quota failure contradicted a healthy reading and no successful work has confirmed recovery yet — do not accelerate. |
 | `provider: blocked / unavailable / unknown — …` | Do not recommend that provider; never accelerate it. It gets 0 slots. |
 | `Cloud-bound work: dispatch up to N cloud subagents in total` | The advisory total across providers (`cloudSlotsTotal`, capped at 15) — the orchestrator's single cloud dispatch signal. The router places each subagent on the provider with the most headroom; you do not pick providers. |
 | `Defer optional cloud-bound work …` | Optional cloud-bound reviews can wait while local lanes keep running; required gates and expertise are never dropped for pacing. |
