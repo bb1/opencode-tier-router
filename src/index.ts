@@ -23,6 +23,7 @@ import { DEFAULT_FIVE_HOUR_PCT_PER_SLOT_H, DEFAULT_PCT_PER_SLOT_H, FIVE_HOUR_PCT
 import { openaiSource } from "./sources/openai.ts"
 import { openRouterSource } from "./sources/openrouter.ts"
 import { nodeSkillFs, scanSkills } from "./skills.ts"
+import { recordStepEvent, sharedContexts } from "./contexts.ts"
 import { sessionSource, sharedPlacements } from "./sessions.ts"
 import { formatStatus, withPacing } from "./status.ts"
 import { isCloud, TIER_PROVIDER, type ModelRef, type Options } from "./types.ts"
@@ -35,6 +36,8 @@ const REGISTRY_TIMEOUT_MS = 5_000
 const ENTRY_TIMEOUT_MS = 2_000
 /** Going idle waits at most this long for the re-check of the session's model. */
 const IDLE_ROUTE_TIMEOUT_MS = 5_000
+/** A lost `session.step.ended` subscription is retried after this long. */
+const STEP_RESUBSCRIBE_MS = 5_000
 const STATUS_ASK = "Show me this tier router status exactly as it is, in a code block, with no commentary and no tool calls:\n\n"
 
 const readText = (p: string) => readFile(p, "utf8")
@@ -242,9 +245,41 @@ export default Plugin.define({
       quiet: (providerID, at) => quietWindow(providerID, at, options.quietHours) !== undefined,
       minMarkMs: parsed.options.cooldownMinutes * 60_000,
       maxRunningMs: parsed.options.maxRunningMinutes * 60_000,
+      kvHoldSeconds: parsed.options.kvHoldSeconds,
       history,
       log: (line) => console.error(line),
     })
+    // Step sizes for held-KV admission: the only feed into the shared contexts map.
+    // A lost subscription would silently read held KV as 0, so it is logged once per
+    // outage, flagged for the status, and retried after STEP_RESUBSCRIBE_MS.
+    let stepEventsDown = false
+    let stopStepSubscription = false
+    void (async () => {
+      let outageLogged = false
+      while (!stopStepSubscription) {
+        try {
+          for await (const event of ctx.event.subscribe({ types: ["session.step.ended"] })) {
+            if (event?.type !== "session.step.ended") continue
+            stepEventsDown = false
+            outageLogged = false
+            recordStepEvent(sharedContexts(), event, Date.now())
+          }
+        } catch {
+          // A throw and a normal end are the same outage: fall through to the retry.
+        }
+        if (stopStepSubscription) break
+        if (!outageLogged) {
+          console.error(LOG, "session.step.ended subscription lost; held KV may read 0")
+          outageLogged = true
+        }
+        stepEventsDown = true
+        // Wait out the retry delay in slices, so cleanup stops the loop at once.
+        for (let waited = 0; waited < STEP_RESUBSCRIBE_MS && !stopStepSubscription; waited += 100) {
+          await new Promise((resolve) => setTimeout(resolve, 100))
+        }
+      }
+    })()
+
     const store: RouterDeps["store"] = {
       get: (key) => ctx.storage.get(key),
       set: (key, value) => ctx.storage.set(key, value as Parameters<typeof ctx.storage.set>[1]),
@@ -296,6 +331,7 @@ export default Plugin.define({
             : `session list not readable; slots use the list read ${Math.floor(age / 1000)} s ago`,
         )
       }
+      if (stepEventsDown) warnings.push("session.step.ended events not flowing; held KV may be understated")
       return withPacing(formatStatus(snap, options, warnings, router.managedCount()), snap, options)
     }
 
@@ -498,6 +534,7 @@ export default Plugin.define({
     // registry above is the backstop for the same reason. The consumption history closes with the
     // generation: open intervals end as "unload", the queue drains, then the DB closes.
     return () => {
+      stopStepSubscription = true
       for (const s of streams) s.stop()
       board.closeOpenIntervals("unload")
       history.flushSync()

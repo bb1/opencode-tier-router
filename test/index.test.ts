@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
 import plugin from "../src/index.ts"
+import { sharedContexts } from "../src/contexts.ts"
 import { sharedPlacements } from "../src/sessions.ts"
 
 // A fake plugin context with just what setup uses. No OpenCode, no network: `fetch` is stubbed.
@@ -21,9 +22,15 @@ afterAll(() => {
 })
 let tempHistorySeq = 0
 
+/** An event subscription that yields nothing and never returns (a live but quiet stream). */
+async function* emptyAsyncIterable(): AsyncIterable<unknown> {
+  await new Promise<never>(() => {})
+}
+
 function fakeContext(opts: {
   options: unknown; models: string[]; sessions: Record<string, Session>; baseURLs: Record<string, string | undefined>; loggedIn?: boolean
   subagent?: false | { execute?: (input: any, context: any) => any }
+  eventSubscribe?: () => AsyncIterable<unknown>
 }) {
   const options: Record<string, unknown> = { ...(opts.options as Record<string, unknown>) }
   if (options.historyPath === undefined) options.historyPath = join(TEMP_HISTORY, `db-${tempHistorySeq++}.sqlite`)
@@ -115,6 +122,7 @@ function fakeContext(opts: {
     },
     command: { transform: async (cb: (e: any) => void) => (cb({ add: (c: any) => (added.command = c) }), reg) },
     skill: { transform: async (cb: (e: any) => void) => (cb(skillEditor), reg) },
+    event: { subscribe: opts.eventSubscribe ?? (() => emptyAsyncIterable()) },
   }
   return { ctx, hooks, added, storage, calls, contexts, skills, skillEditor, tools }
 }
@@ -137,6 +145,7 @@ beforeEach(() => {
   alive = true
   logged = []
   sharedPlacements().clear() // the map is process-wide: a placement of one test must not leak into the next
+  sharedContexts().clear() // likewise: a step size of one test must not leak into the next
   globalThis.fetch = mock(async () => new Response("{}", { status: alive ? 200 : 503 })) as unknown as typeof fetch
   console.error = (...args: unknown[]) => void logged.push(args)
 })
@@ -147,7 +156,7 @@ afterEach(() => {
 
 async function load(
   sessions: Record<string, Session>,
-  extra: { options?: unknown; baseURLs?: Record<string, string | undefined>; loggedIn?: boolean; models?: string[]; subagent?: false | { execute?: (input: any, context: any) => any } } = {},
+  extra: { options?: unknown; baseURLs?: Record<string, string | undefined>; loggedIn?: boolean; models?: string[]; subagent?: false | { execute?: (input: any, context: any) => any }; eventSubscribe?: () => AsyncIterable<unknown> } = {},
 ) {
   const f = fakeContext({
     options: extra.options ?? OPTIONS,
@@ -156,6 +165,7 @@ async function load(
     baseURLs: extra.baseURLs ?? { basalt: "http://basalt.test/v1" },
     loggedIn: extra.loggedIn,
     subagent: extra.subagent,
+    eventSubscribe: extra.eventSubscribe,
   })
   const cleanup = await plugin.setup(f.ctx as any)
   if (typeof cleanup === "function") (f as unknown as { cleanup?: () => void }).cleanup = cleanup
@@ -1131,3 +1141,40 @@ test("retry hook: a subagent's move is logged too, and leaves no line behind for
   await hooks["tool.execute.after"]!(event)
   expect(event.result.content).toBe("x")
 })
+
+// ---- step-event subscription: held-KV sizes (KV admission, Task 5) ----
+
+test("a session.step.ended event is recorded in the shared contexts after setup", async () => {
+  const oneStep = async function* (): AsyncIterable<unknown> {
+    yield {
+      type: "session.step.ended",
+      data: { sessionID: "s1", tokens: { input: 100, output: 50, reasoning: 30, cache: { read: 1_000, write: 200 } } },
+    }
+    await new Promise<never>(() => {}) // stay subscribed after the one event
+  }
+  await load({}, { eventSubscribe: () => oneStep() })
+  const deadline = Date.now() + 2_000
+  while (!sharedContexts().has("s1") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5))
+  expect(sharedContexts().get("s1")?.tokens).toBe(1_380) // 100 + 1_000 + 200 + 50 + 30
+})
+
+test("a throwing step-event subscription logs once and warns in the status text", async () => {
+  const f = await load({}, { eventSubscribe: () => { throw new Error("event stream down") } })
+  expect(logged.filter((l) => String(l[1] ?? "").includes("session.step.ended subscription lost"))).toHaveLength(1)
+  const { content } = await f.added.tool.execute({}, {})
+  expect(content).toContain("session.step.ended events not flowing; held KV may be understated")
+})
+
+test("cleanup stops the step-event resubscribe loop", async () => {
+  let calls = 0
+  const f = await load({}, {
+    eventSubscribe: () => {
+      calls++
+      return (async function* (): AsyncIterable<unknown> {})() // ends at once: an outage, retried after 5 s
+    },
+  })
+  expect(calls).toBe(1)
+  ;(f as unknown as { cleanup: () => void }).cleanup()
+  await new Promise((r) => setTimeout(r, 5_200)) // past the 5 s retry delay
+  expect(calls).toBe(1)
+}, 10_000)
