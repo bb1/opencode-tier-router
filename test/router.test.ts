@@ -109,6 +109,7 @@ function setup(model: string, init: { record?: unknown; options?: Options; board
       recount: (snap) => snap, // running counts come from `providers` in these tests
       counted: (sessionID) => counted.get(sessionID),
       holds: (sessionID) => placed.get(sessionID)?.providerID ?? counted.get(sessionID), // a placement wins over the counted turn, as runningOn does
+      charges: () => new Set<string>(),
     },
     now: () => NOW,
     log: (line) => void calls.logs.push(line),

@@ -532,6 +532,40 @@ test("auto: one token over the reserve boundary is refused (kvUsed = budget − 
   expect(expectRefuse(choose(autoTier, s, AUTO))).toBe("autoTier unavailable: all local slots busy: basalt 944k/1M KV")
 })
 
+test("auto: held context admits while active + held + reserve fits the budget", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 100_000, kvCommitted: 450_000 }) })
+  const d = expectRoute(choose(autoTier, s, AUTO), "basalt/q#xhigh")
+  expect(routed(d).reason).toBe("basalt 0/6 running, KV 100k + 350k held/1M")
+})
+
+test("auto: held context over budget refuses naming active + held against the budget", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 500_000, kvCommitted: 950_000 }) })
+  expect(expectRefuse(choose(autoTier, s, AUTO))).toBe("autoTier unavailable: all local slots busy: basalt 950k/1M KV")
+  const t = tier("autoMix", ["basalt/q#xhigh", "corridor-inference/q"])
+  const mixed = snap(false, { basalt: kvBasalt({ kvUsed: 500_000, kvCommitted: 950_000 }), "corridor-inference": p("local", "down") })
+  expect(expectRefuse(choose(t, mixed, AUTO))).toBe(
+    "autoMix unavailable: basalt KV 500k + 450k held + 105k reserve over 1M, corridor-inference down",
+  )
+})
+
+test("auto: a session charged on the provider passes the KV gate (self-exemption)", () => {
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 500_000, kvCommitted: 950_000 }) })
+  const d = expectRoute(choose(autoTier, s, AUTO, undefined, undefined, [], new Set(["basalt"])), "basalt/q#xhigh")
+  expect(routed(d).reason).toBe("basalt 0/6 running, KV 500k + 450k held/1M")
+})
+
+test("auto: kvCommitted at or below kvUsed behaves as held 0 — today's texts unchanged", () => {
+  const admitted = expectRoute(choose(autoTier, snap(false, { basalt: kvBasalt({ kvUsed: 100_000, kvCommitted: 50_000 }) }), AUTO), "basalt/q#xhigh")
+  expect(routed(admitted).reason).toBe("basalt 0/6 running, KV 100k/1M")
+  const s = snap(false, { basalt: kvBasalt({ kvUsed: 950_000, kvCommitted: 50_000 }) })
+  expect(expectRefuse(choose(autoTier, s, AUTO))).toBe("autoTier unavailable: all local slots busy: basalt 950k/1M KV")
+  const t = tier("autoMix", ["basalt/q#xhigh", "corridor-inference/q"])
+  const mixed = snap(false, { basalt: kvBasalt({ kvUsed: 950_000, kvCommitted: 50_000 }), "corridor-inference": p("local", "down") })
+  expect(expectRefuse(choose(t, mixed, AUTO))).toBe(
+    "autoMix unavailable: basalt KV 950k + 105k reserve over 1M, corridor-inference down",
+  )
+})
+
 test("auto as a fallback entry: KV headroom routes through it, over budget refuses naming it", () => {
   const t = tier("autoFb", ["openai/sol#low"], "basalt/q#xhigh")
   const dry = { openai: p("cloud", "exhausted", { usedPct: 100 }) }

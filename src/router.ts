@@ -21,7 +21,7 @@ export type RouterDeps = {
    */
   registry: { refresh(): Promise<void>; missing(tier: string): boolean }
   store: { get(key: string): Promise<unknown>; set(key: string, v: unknown): Promise<void>; remove(key: string): Promise<void> }
-  board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "noteQuotaError" | "started" | "finished" | "counted" | "place" | "unplace" | "holds">
+  board: Pick<LimitBoard, "snapshot" | "recount" | "markExhausted" | "noteQuotaError" | "started" | "finished" | "counted" | "place" | "unplace" | "holds" | "charges">
   now: () => number
   /** One complete log line. Never given a secret. */
   log: (line: string) => void
@@ -254,7 +254,7 @@ export function createRouter(getOptions: () => Options, deps: RouterDeps) {
     // `count` decides whether a history interval is opened; a wake-up must still not open one, so
     // it reads the counted turns, not `held`. The two lookups must not be merged.
     const count = !midSession || (how.idle !== true && deps.board.counted(sessionID) !== undefined)
-    const decision = choose(tier, snap, { ...options, cloud: on, slots }, current, held, how.failed)
+    const decision = choose(tier, snap, { ...options, cloud: on, slots }, current, held, how.failed, deps.board.charges(sessionID))
     if (decision.kind === "refuse") throw new RouterRefusal(decision.message)
     // Every route except the idle one places the session, right after the decision and before any
     // await: OpenCode records the session as running only after this hook returns, and the

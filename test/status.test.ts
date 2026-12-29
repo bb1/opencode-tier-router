@@ -135,6 +135,25 @@ test("auto: with the host's KV reading the line shows the live slot count and th
   expect(formatStatus(s, o, [], 0)).toMatch(/^basalt\s+ok\s+running 1\/6 \(host, KV 506k\/1M\)$/m)
 })
 
+test("auto: held context shows as `KV <used> + <held> held/<budget>`; absent or <= used keeps today's form", () => {
+  const { options: o } = parseOptions({ slots: { basalt: "auto" }, tiers: {} })
+  const held = formatStatus(
+    { at: AT, cloud: false, providers: { basalt: p("local", "ok", { running: 1, kvUsed: 100_000, kvBudget: 1_048_576, kvSlots: 10, kvCommitted: 450_000 }) } },
+    o, [], 0,
+  )
+  expect(held).toMatch(/^basalt\s+ok\s+running 1\/10 \(host, KV 100k \+ 350k held\/1M\)$/m)
+  const absent = formatStatus(
+    { at: AT, cloud: false, providers: { basalt: p("local", "ok", { running: 1, kvUsed: 100_000, kvBudget: 1_048_576, kvSlots: 10 }) } },
+    o, [], 0,
+  )
+  expect(absent).toMatch(/^basalt\s+ok\s+running 1\/10 \(host, KV 100k\/1M\)$/m)
+  const atOrBelow = formatStatus(
+    { at: AT, cloud: false, providers: { basalt: p("local", "ok", { running: 1, kvUsed: 100_000, kvBudget: 1_048_576, kvSlots: 10, kvCommitted: 100_000 }) } },
+    o, [], 0,
+  )
+  expect(atOrBelow).toMatch(/^basalt\s+ok\s+running 1\/10 \(host, KV 100k\/1M\)$/m)
+})
+
 test("auto: without a KV reading the line says KV unknown and shows no denominator", () => {
   const { options: o } = parseOptions({ slots: { basalt: "auto" }, tiers: {} })
   const s: Snapshot = { at: AT, cloud: false, providers: { basalt: p("local", "ok", { running: 1 }) } }

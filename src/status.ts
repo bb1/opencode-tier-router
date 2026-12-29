@@ -53,7 +53,10 @@ function providerParts(name: string, st: ProviderState, at: number, opts: Option
     if (st.kvUsed === undefined || st.kvBudget === undefined || st.kvSlots === undefined || st.kvSlots <= 0) {
       parts.push(`running ${count} (KV unknown)`)
     } else {
-      parts.push(`running ${count}/${st.kvSlots} (host, KV ${formatTokens(st.kvUsed)}/${formatTokens(st.kvBudget)})`)
+      const held = Math.max(0, (st.kvCommitted ?? 0) - st.kvUsed)
+      parts.push(held > 0
+        ? `running ${count}/${st.kvSlots} (host, KV ${formatTokens(st.kvUsed)} + ${formatTokens(held)} held/${formatTokens(st.kvBudget)})`
+        : `running ${count}/${st.kvSlots} (host, KV ${formatTokens(st.kvUsed)}/${formatTokens(st.kvBudget)})`)
     }
   } else if (st.used !== undefined) {
     // Attribution: the cap's count — the sessions running there and the in-flight OpenCode

@@ -23,12 +23,12 @@ type Verdict = { ok: true; note: string; overflow?: OverflowSpend } | { ok: fals
 const pass = (note: string, overflow?: OverflowSpend): Verdict => (overflow ? { ok: true, note, overflow } : { ok: true, note })
 const skip = (cause: string): Verdict => ({ ok: false, cause })
 
-/** A local provider's slot view as this session sees it: the numeric cap, `auto` for live-KV admission, and whether this session holds it. */
-type SlotView = { slots?: number; auto: boolean; held: boolean }
+/** A local provider's slot view as this session sees it: the numeric cap, `auto` for live-KV admission, and whether this session holds it or is charged on it. */
+type SlotView = { slots?: number; auto: boolean; held: boolean; charged: boolean }
 
-function slotView(providerID: string, opts: Options, held: string | undefined): SlotView {
+function slotView(providerID: string, opts: Options, held: string | undefined, charged: ReadonlySet<string> | undefined): SlotView {
   const slots = slotsOf(opts, providerID)
-  return { slots: slots === "auto" ? undefined : slots, auto: slots === "auto", held: held === providerID }
+  return { slots: slots === "auto" ? undefined : slots, auto: slots === "auto", held: held === providerID, charged: charged?.has(providerID) ?? false }
 }
 
 /** The KV reserve a new `auto` session must leave free: one tenth of the live budget, rounded up. */
@@ -53,18 +53,24 @@ export const slotsUsed = (st: ProviderState): number => st.used ?? st.running
  * A session never needs a second slot where it already runs: the check passes for the provider it
  * holds, however full the host is. Otherwise the cap counts `slotsUsed` — other clients' load
  * never consumes the budget. An `auto` provider admits by the live KV instead: a new session fits
- * while `kvUsed + kvReserve(kvBudget) ≤ kvBudget`; the server's slot count caps concurrent
- * requests (`hostBusy ≥ kvSlots` blocks), reserved sessions alone never do — the KV gate already
- * protects held context. With the KV data unknown it fails closed for new sessions.
+ * while `kvUsed + held + kvReserve(kvBudget) ≤ kvBudget`, where `held` is the committed context of
+ * holding sessions beyond what is already in flight (`max(0, kvCommitted − kvUsed)`); the server's
+ * slot count caps concurrent requests (`hostBusy ≥ kvSlots` blocks), reserved sessions alone never
+ * do. A session charged on the provider passes the KV gate — it never competes with itself.
+ * With the KV data unknown it fails closed for new sessions.
  */
 function slotsBusy(st: ProviderState, view: SlotView): Verdict | undefined {
   if (view.held) return undefined // a session never needs a second slot where it already runs
   if (view.auto) {
     const { kvUsed, kvBudget, kvSlots } = st
     if (kvUsed === undefined || kvBudget === undefined) return skip("KV unknown")
-    if (kvUsed + kvReserve(kvBudget) > kvBudget) {
-      const busy = `${formatTokens(kvUsed)}/${formatTokens(kvBudget)} KV`
-      return { ok: false, cause: `KV ${formatTokens(kvUsed)} + ${formatTokens(kvReserve(kvBudget))} reserve over ${formatTokens(kvBudget)}`, busy }
+    const held = Math.max(0, (st.kvCommitted ?? 0) - kvUsed)
+    if (!view.charged && kvUsed + held + kvReserve(kvBudget) > kvBudget) {
+      const busy = `${formatTokens(kvUsed + held)}/${formatTokens(kvBudget)} KV`
+      const cause = held > 0
+        ? `KV ${formatTokens(kvUsed)} + ${formatTokens(held)} held + ${formatTokens(kvReserve(kvBudget))} reserve over ${formatTokens(kvBudget)}`
+        : `KV ${formatTokens(kvUsed)} + ${formatTokens(kvReserve(kvBudget))} reserve over ${formatTokens(kvBudget)}`
+      return { ok: false, cause, busy }
     }
     const { hostBusy } = st
     if (kvSlots !== undefined && hostBusy !== undefined && hostBusy >= kvSlots) return countBusy(st, hostBusy, kvSlots)
@@ -90,6 +96,8 @@ function countBusy(st: ProviderState, count: number, cap: number): Verdict {
 function autoNote(providerID: string, st: ProviderState): string {
   const { kvUsed, kvBudget, kvSlots } = st
   if (kvUsed === undefined || kvBudget === undefined || kvSlots === undefined) return `${providerID} ${st.running} running`
+  const held = Math.max(0, (st.kvCommitted ?? 0) - kvUsed)
+  if (held > 0) return `${providerID} ${slotsUsed(st)}/${kvSlots} running, KV ${formatTokens(kvUsed)} + ${formatTokens(held)} held/${formatTokens(kvBudget)}`
   return `${providerID} ${slotsUsed(st)}/${kvSlots} running, KV ${formatTokens(kvUsed)}/${formatTokens(kvBudget)}`
 }
 
@@ -122,12 +130,14 @@ function autoNote(providerID: string, st: ProviderState): string {
  * full host stays, and a follow-up to a running agent is never refused or moved for slots).
  * `failed` holds the models that hit their cap in this turn: each is skipped in every variant, whatever
  * its provider's reading says. They stay in the tier, so the tier still counts as cloud-configured.
+ * `charged` holds the providers this session's own context is charged on: an `auto` provider in
+ * `charged` passes the KV gate, so a session never competes with itself.
  * Entries the registry check dropped (`tier.dropped`) are named in the fallback reason and the
  * refusal as `<model> not in the model registry`; a dropped cloud entry still makes the tier
  * cloud-configured, so an `onlyWhenCloudOff` fallback entry is not used while cloud is on.
  */
-export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: ModelRef, held?: string, failed: readonly ModelRef[] = []): Decision {
-  const verdicts = tier.models.map((entry) => judge(entry, snap, opts, held, failed))
+export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: ModelRef, held?: string, failed: readonly ModelRef[] = [], charged?: ReadonlySet<string>): Decision {
+  const verdicts = tier.models.map((entry) => judge(entry, snap, opts, held, failed, charged))
   const route = (i: number, sticky = false): Decision => {
     const v = verdicts[i]
     const d: Decision = { kind: "route", model: tier.models[i].model, via: "models", reason: sticky ? "sticky" : v.ok ? v.note : "", sticky }
@@ -168,7 +178,7 @@ export function choose(tier: Tier, snap: Snapshot, opts: Options, current?: Mode
   ]
   const fallbackSkips: FallbackSkip[] = []
   for (const fb of tier.fallback) {
-    const v = judgeFallback(tier, fb, snap, opts, held, failed)
+    const v = judgeFallback(tier, fb, snap, opts, held, failed, charged)
     if (!v.ok) {
       fallbackSkips.push(v)
       continue
@@ -211,10 +221,10 @@ type FallbackSkip = { ok: false; model: ModelRef; cause: string; busy?: string }
  * list, has a login, or a cloud entry was dropped by the registry check). A provider that is down
  * or has no data is named for that first; full slots only when nothing else blocks the entry.
  */
-function judgeFallback(tier: Tier, fb: Fallback, snap: Snapshot, opts: Options, held: string | undefined, failed: readonly ModelRef[]): Extract<Verdict, { ok: true }> | FallbackSkip {
+function judgeFallback(tier: Tier, fb: Fallback, snap: Snapshot, opts: Options, held: string | undefined, failed: readonly ModelRef[], charged?: ReadonlySet<string>): Extract<Verdict, { ok: true }> | FallbackSkip {
   const name = `fallback ${formatModel(fb.model)}`
   const entry: Entry = { model: fb.model, ceiling: fb.ceiling, overflow: fb.model.providerID === opts.overflow.provider, weight: 1 }
-  const v = judge(entry, snap, opts, held, failed)
+  const v = judge(entry, snap, opts, held, failed, charged)
   if (!v.ok && v.busy === undefined) return { ok: false, model: fb.model, cause: `${name} ${v.cause}` }
   if (fb.onlyWhenCloudOff && snap.cloud && cloudConfigured(tier, snap)) return { ok: false, model: fb.model, cause: `${name} ${ONLY_WHEN_CLOUD_OFF}` }
   if (!v.ok) return { ok: false, model: fb.model, cause: `${name} ${v.cause}`, ...(v.busy === undefined ? {} : { busy: v.busy }) }
@@ -281,9 +291,10 @@ function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
  * - local: state is "ok", and either `held` is the provider — the check passes for it, however
  *   full the host is — or `slotsUsed(st)`, the sessions running there and the in-flight OpenCode
  *   requests whichever is higher, is under `slots`. With `slots: "auto"` the cap is the live KV
- *   occupancy instead: eligible while `kvUsed + kvReserve(kvBudget) ≤ kvBudget`; the live
+ *   occupancy instead: eligible while `kvUsed + held + kvReserve(kvBudget) ≤ kvBudget`
+ *   (`held = max(0, kvCommitted − kvUsed)`); the live
  *   `kvSlots` count caps concurrent requests (`hostBusy`), reserved sessions alone never block;
- *   unknown KV fails closed (`KV unknown`), and `held` bypasses it;
+ *   unknown KV fails closed (`KV unknown`), and `held` or a `charged` provider bypasses the KV gate;
  * - cloud: `snap.cloud`, `hasLogin`, state not "exhausted", and either
  *   (a) state "unknown" and `ceiling >= 100`, or
  *   (b) state known and `effectivePct < 100` and `effectivePct <= ceiling`,
@@ -291,7 +302,7 @@ function onlyDroppedCloud(tier: Tier, fallbackSkips: FallbackSkip[]): boolean {
  *   `scoped[key]` whose key is a substring of the lower-cased model id;
  * - overflow: additionally `spendTodayUSD < opts.overflow.dailyCapUSD` (unknown spend fails).
  */
-function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undefined, failed: readonly ModelRef[]): Verdict {
+function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undefined, failed: readonly ModelRef[], charged?: ReadonlySet<string>): Verdict {
   const providerID = entry.model.providerID
   if (failed.some((f) => f.providerID === providerID && f.id === entry.model.id)) return skip("hit its limit")
   const quiet = quietWindow(providerID, snap.at, opts.quietHours ?? {})
@@ -300,7 +311,7 @@ function judge(entry: Entry, snap: Snapshot, opts: Options, held: string | undef
   if (!isCloud(providerID)) {
     if (!st) return skip("no data")
     if (st.state !== "ok") return skip(st.state)
-    const view = slotView(providerID, opts, held)
+    const view = slotView(providerID, opts, held, charged)
     const busy = slotsBusy(st, view)
     if (busy) return busy
     if (view.auto) return pass(autoNote(providerID, st))
