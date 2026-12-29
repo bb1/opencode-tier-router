@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { hostStatusSource } from "../src/hoststatus.ts"
+import { hostStatusSource, POLL_BACKENDS, type HostReading } from "../src/hoststatus.ts"
 
 type Call = { url: string; init?: RequestInit }
 
@@ -251,4 +251,36 @@ test("a reading that resolves before the window opens is returned as-is", async 
   release(json([{ is_processing: true }, { is_processing: false }]))
   expect(await pending).toEqual({ busy: 1, kvSlots: 2 }) // completes while not quiet
   quiet = true               // the window opens only after the reading resolved
+})
+
+// ---- POLL_BACKENDS contract --------------------------------------------------
+
+test("POLL_BACKENDS: every polled kind rejects malformed bodies and parses its valid fixture", () => {
+  const fixtures: Record<string, { malformed: unknown[]; valid: unknown; expected: HostReading; reportsKv: boolean }> = {
+    slots: {
+      malformed: [null, 42, {}],
+      valid: [
+        { is_processing: true, ctx_used: 100, n_ctx: 1000 },
+        { is_processing: false, ctx_used: 250, n_ctx: 1000 },
+      ],
+      expected: { busy: 1, kvUsed: 100, kvBudget: 1000, kvSlots: 2 },
+      reportsKv: true,
+    },
+    queue: {
+      malformed: [null, 42, []],
+      valid: { running: true, waiting: 2 },
+      expected: { busy: 3 },
+      reportsKv: false,
+    },
+  }
+  expect(Object.keys(POLL_BACKENDS).sort()).toEqual(["queue", "slots"])
+  for (const [kind, backend] of Object.entries(POLL_BACKENDS)) {
+    const fixture = fixtures[kind]
+    expect(fixture).toBeDefined()
+    expect(backend.reportsKv).toBe(fixture!.reportsKv)
+    for (const body of fixture!.malformed) {
+      expect(backend.parse(body)).toBeUndefined()
+    }
+    expect(backend.parse(fixture!.valid)).toEqual(fixture!.expected)
+  }
 })

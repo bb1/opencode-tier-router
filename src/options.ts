@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve, sep } from "node:path"
+import { POLL_BACKENDS } from "./hoststatus.ts"
 import { parseQuietHours, parseWindow } from "./quiet.ts"
 import { formatModel, hasLocalModel, isCloud, TIER_PROVIDER, type Entry, type Fallback, type HostStatusConfig, type ModelRef, type Options, type Tier } from "./types.ts"
 
@@ -178,8 +179,8 @@ function parseSlots(raw: unknown, errors: string[]): Record<string, number | "au
 
 /**
  * `{ "<local provider>": { url, kind } }`. An entry whose `url` is not http(s), whose `kind` is not
- * "slots", "queue" or "events", or that is not an object at all, is one error naming the provider and
- * is skipped; the rest are kept. Keys are stored as own properties.
+ * one of the polled kinds in `POLL_BACKENDS` or "events", or that is not an object at all, is one
+ * error naming the provider and is skipped; the rest are kept. Keys are stored as own properties.
  */
 function parseHostStatus(raw: unknown, errors: string[]): Record<string, HostStatusConfig> {
   if (!isRecord(raw)) {
@@ -205,22 +206,28 @@ function parseHostStatusEntry(providerID: string, value: unknown, errors: string
     errors.push(`${where}: "url" must start with http:// or https://; ignored`)
     return undefined
   }
-  if (kind === "slots" || kind === "queue" || kind === "events") return { url, kind }
-  errors.push(`${where}: "kind" must be "slots", "queue" or "events"; ignored`)
+  const kinds = [...Object.keys(POLL_BACKENDS), "events"] as HostStatusConfig["kind"][]
+  if (typeof kind === "string" && (kinds as readonly string[]).includes(kind)) {
+    return { url, kind: kind as HostStatusConfig["kind"] }
+  }
+  const quoted = kinds.map((k) => `"${k}"`).join(", ").replace(/, ([^,]*)$/, " or $1")
+  errors.push(`${where}: "kind" must be ${quoted}; ignored`)
   return undefined
 }
 
 /**
- * An `auto` provider is admitted by the live KV totals, which only a `kind: "slots"` host poll
- * reports. With no hostStatus entry — or a `queue`/`events` one — every new session is refused
- * `KV unknown` forever, indistinguishable from a transient outage, so warn here. The `auto` key
- * itself is kept: dropping it would make the provider unlimited, which is worse.
+ * An `auto` provider is admitted by the live KV totals, which only a polled backend with
+ * `reportsKv` reports. With no hostStatus entry — or a non-KV one such as `queue`/`events` —
+ * every new session is refused `KV unknown` forever, indistinguishable from a transient
+ * outage, so warn here. The `auto` key itself is kept: dropping it would make the provider
+ * unlimited, which is worse.
  */
 function checkAutoSlots(options: Options, errors: string[]): void {
   for (const [providerID, value] of Object.entries(options.slots)) {
     if (value !== "auto") continue
     const host = options.hostStatus[providerID]
-    if (host !== undefined && host.kind === "slots") continue
+    const backend = host === undefined || host.kind === "events" ? undefined : POLL_BACKENDS[host.kind]
+    if (backend?.reportsKv) continue
     errors.push(`"slots.${providerID}": "auto" requires a hostStatus "${providerID}" entry of kind "slots"; without one every new session is refused "KV unknown"`)
   }
 }

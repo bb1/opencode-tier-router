@@ -1,7 +1,22 @@
 import { bounded, TIMEOUT } from "./sources/bounded.ts"
 
-/** How a host reports its busy count: `slots` counts `is_processing` in an array, `queue` reads `running`/`waiting` in an object. */
-export type HostStatusKind = "slots" | "queue"
+/**
+ * One polled host backend: how to turn an already-parsed response body into a reading, and
+ * whether that reading reports KV totals (which `slots: "auto"` admission needs). The parsers
+ * stay in this file; a new backend is one entry in `POLL_BACKENDS` below.
+ */
+export interface PollBackend {
+  reportsKv: boolean
+  parse(body: unknown): HostReading | undefined
+}
+
+/** The polled kinds, dispatched on in `hostStatusSource`. `slots` counts `is_processing` in an array, `queue` reads `running`/`waiting` in an object. */
+export const POLL_BACKENDS: Record<"slots" | "queue", PollBackend> = {
+  slots: { reportsKv: true, parse: parseSlots },
+  queue: { reportsKv: false, parse: queueBusy },
+}
+
+export type HostStatusKind = keyof typeof POLL_BACKENDS
 
 /**
  * One host poll's reading: the busy count, plus KV totals for `slots` hosts when the body reported
@@ -53,7 +68,7 @@ export function hostStatusSource(deps: {
           const res = await deps.fetch(deps.url, { method: "GET", signal })
           if (!res.ok) return undefined
           const body = await res.json()
-          return deps.kind === "slots" ? parseSlots(body) : queueBusy(body)
+          return POLL_BACKENDS[deps.kind].parse(body)
         })
         if (reading === TIMEOUT) return undefined
         if (quiet()) return undefined // crossed into the quiet window while in flight: discard

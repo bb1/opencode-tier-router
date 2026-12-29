@@ -1,4 +1,5 @@
 import type { BurnEstimate } from "./burn.ts"
+import type { HostStatusKind } from "./hoststatus.ts"
 
 export type ModelRef = { providerID: string; id: string; variant?: string }
 /** An equal in a tier's `models`. `weight` (> 0, default 1) scales a cloud entry's headroom. */
@@ -13,8 +14,8 @@ export type Fallback = { model: ModelRef; onlyWhenCloudOff: boolean; ceiling: nu
  * registry does not list them. Set only by that check, and only when there are any.
  */
 export type Tier = { name: string; models: Entry[]; fallback: Fallback[]; requireLocal: boolean; dropped?: ModelRef[] }
-/** A local provider's host busy endpoint: where to read it and how to read it. See src/hoststatus.ts. */
-export type HostStatusConfig = { url: string; kind: "slots" | "queue" | "events" }
+/** A local provider's host busy endpoint: where to read it and how to read it. See src/hoststatus.ts. Polled kinds come from `POLL_BACKENDS`; `events` is the streamed special case. */
+export type HostStatusConfig = { url: string; kind: HostStatusKind | "events" }
 export type Options = {
   cloud: boolean
   overflow: { provider: string; dailyCapUSD: number }

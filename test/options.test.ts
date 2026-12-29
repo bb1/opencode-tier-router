@@ -207,6 +207,33 @@ test("auto: a queue or events hostStatus entry is not a slots poll — warning, 
   }
 })
 
+test("polled-backend table: auto requires a reportsKv kind, and an unknown kind names the provider", () => {
+  // "queue" is polled but reportsKv is false: auto is kept, with a warning.
+  const queue = parseOptions({
+    slots: { basalt: "auto" },
+    hostStatus: { basalt: { url: "http://h:5805/health", kind: "queue" } },
+    tiers: {},
+  })
+  expect(queue.errors).toHaveLength(1)
+  expect(queue.errors[0]).toContain("basalt")
+  expect(queue.options.slots).toEqual({ basalt: "auto" })
+
+  // "slots" reports KV: no warning.
+  const slots = parseOptions({
+    slots: { basalt: "auto" },
+    hostStatus: { basalt: { url: "http://h:18080/slots", kind: "slots" } },
+    tiers: {},
+  })
+  expect(slots.errors).toEqual([])
+  expect(slots.options.slots).toEqual({ basalt: "auto" })
+
+  // An unknown kind is rejected, naming the provider, and the entry is skipped.
+  const unknown = parseOptions({ hostStatus: { basalt: { url: "http://h/s", kind: "nope" } }, tiers: {} })
+  expect(unknown.errors).toHaveLength(1)
+  expect(unknown.errors[0]).toContain('"hostStatus.basalt"')
+  expect(unknown.options.hostStatus).toEqual({})
+})
+
 test("a numeric slot needs no hostStatus entry (unchanged behavior)", () => {
   const { options, errors } = parseOptions({ slots: { basalt: 3, "corridor-inference": 1 }, tiers: {} })
   expect(errors).toEqual([])
