@@ -9,8 +9,8 @@ import { bounded, TIMEOUT } from "./sources/bounded.ts"
 import { describeError } from "./board.ts"
 import { TIER_PROVIDER } from "./types.ts"
 
-/** One session of the list, as far as the count is concerned. `providerID` is the model's provider: `tier` when the client re-sent the tier model. */
-export type SessionRow = { id: string; providerID: string; busy?: number; idle?: number; updated: number }
+/** One session of the list, as far as the count is concerned. `providerID` is the model's provider: `tier` when the client re-sent the tier model. `parentID` is set for a subagent, to its parent session. */
+export type SessionRow = { id: string; providerID: string; parentID?: string; busy?: number; idle?: number; updated: number }
 /** sessionID → row. `undefined` from `read` means the list could not be read at all. */
 export type SessionRecord = ReadonlyMap<string, SessionRow>
 /** One page of `ctx.session.list`: newest `updated` first. */
@@ -105,7 +105,7 @@ async function load(deps: {
 /** One row; a row without an id, a model or a usable `time.updated` is skipped, never fatal. */
 function parseRow(raw: unknown): SessionRow | undefined {
   if (typeof raw !== "object" || raw === null) return undefined
-  const r = raw as { id?: unknown; model?: unknown; time?: unknown }
+  const r = raw as { id?: unknown; parentID?: unknown; model?: unknown; time?: unknown }
   const model = (typeof r.model === "object" && r.model !== null ? r.model : undefined) as Record<string, unknown> | undefined
   const time = (typeof r.time === "object" && r.time !== null ? r.time : undefined) as Record<string, unknown> | undefined
   if (typeof r.id !== "string" || r.id === "") return undefined
@@ -114,6 +114,7 @@ function parseRow(raw: unknown): SessionRow | undefined {
   return {
     id: r.id,
     providerID: model.providerID,
+    ...(typeof r.parentID === "string" && r.parentID !== "" ? { parentID: r.parentID } : {}),
     ...(typeof time.busy === "number" ? { busy: time.busy } : {}),
     ...(typeof time.idle === "number" ? { idle: time.idle } : {}),
     updated: time.updated,

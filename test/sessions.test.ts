@@ -6,9 +6,10 @@ import { TIER_PROVIDER } from "../src/types.ts"
 
 const NOW = 1_000_000_000
 
-/** A row as OpenCode's session list reports it: the model, `time` and the id. */
-const row = (id: string, providerID: string, time: { busy?: number; idle?: number; updated: number }) => ({
+/** A row as OpenCode's session list reports it: the model, `time` and the id, plus `parentID` for a subagent. */
+const row = (id: string, providerID: string, time: { busy?: number; idle?: number; updated: number }, parentID?: string) => ({
   id,
+  ...(parentID === undefined ? {} : { parentID }),
   model: { providerID, id: "q" },
   time,
 })
@@ -92,6 +93,25 @@ test("session list: bad rows are skipped, the good ones kept", async () => {
   expect([...record!.keys()].sort()).toEqual(["good", "partial"])
   expect(record!.get("good")).toEqual({ id: "good", providerID: "basalt", busy: NOW - 5000, updated: NOW - 1000 })
   expect(record!.get("partial")).toEqual({ id: "partial", providerID: "corridor-inference", updated: NOW - 2000 })
+})
+
+test("session list: parentID is preserved when a non-empty string, omitted when absent, empty or not a string", async () => {
+  const s = src(async () => ({
+    data: [
+      row("child", "basalt", { updated: NOW - 1000 }, "parent"),
+      row("parent", "basalt", { updated: NOW - 1000 }),
+      row("empty-parent", "basalt", { updated: NOW - 1000 }, ""),
+      { id: "bad-parent", parentID: 42, model: { providerID: "basalt", id: "q" }, time: { updated: NOW - 1000 } },
+      { id: "null-parent", parentID: null, model: { providerID: "basalt", id: "q" }, time: { updated: NOW - 1000 } },
+    ],
+    cursor: { next: null },
+  }))
+  const record = await s.read()
+  expect(record!.get("child")).toEqual({ id: "child", providerID: "basalt", parentID: "parent", updated: NOW - 1000 })
+  expect(record!.get("parent")).toEqual({ id: "parent", providerID: "basalt", updated: NOW - 1000 })
+  expect(record!.get("empty-parent")).toEqual({ id: "empty-parent", providerID: "basalt", updated: NOW - 1000 })
+  expect(record!.get("bad-parent")).toEqual({ id: "bad-parent", providerID: "basalt", updated: NOW - 1000 })
+  expect(record!.get("null-parent")).toEqual({ id: "null-parent", providerID: "basalt", updated: NOW - 1000 })
 })
 
 test("session list: an envelope without a data array falls back", async () => {
