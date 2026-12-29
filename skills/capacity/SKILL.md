@@ -23,6 +23,14 @@ the transcript.
    - **Local** (`basalt`, `corridor-inference`): `N/M used` against its slot cap,
      the source (`host` or `sessions`), and the state. **A quiet or down host is
      not free even at `0/M`** — say so plainly.
+   - **`auto` local host** (`basalt`): the status shows `running N/M (host, KV
+     <active> + <held> held/<budget>)`. `M` is the server's slot count, not the
+     number of safe sessions: room is KV, not slots. Quote the `KV` line as
+     shown — `<active>` is in flight, `<held>` is context live sessions still
+     charge (in a turn, with a descendant in a turn, or a primary within
+     `kvHoldSeconds` of ending). A host at `0/M` with large `held` can be nearly
+     full; one with `running` but no `held` can still have room. Never call an
+     `auto` host free from `N/M` alone, and never recompute free KV by hand.
    - **Cloud** (`claude-agent`, `openai`, `openrouter`): `X% used`, `running R`,
      the reset time, and the pacing mode from the PACE block — plus the
      per-provider slot count and the `Cloud-bound work` total the PACE block
@@ -35,12 +43,12 @@ the transcript.
 
 ```
 Local
-  basalt               3/3 used   host · full
+  basalt               running 0/10 (host, KV 0k + 450k held/1M) · held by an idle orchestrator
   corridor-inference   0/1 used   quiet hours 22:50-01:00 · not free
 Cloud
   claude-agent         82% used · 0 running · resets Tue 03:00 · conserve
   openai               80% used · 0 running · resets 03:23 · normal
-Room now: no free local slots; openai has room, claude is conserved.
+Room now: basalt has KV room reduced by the 450k held; no free local slots on corridor; openai has room, claude is conserved.
 ```
 
 ## Rules
@@ -49,6 +57,12 @@ Room now: no free local slots; openai has room, claude is conserved.
   shows `running used/slots (host total)`; the cap counts **used** (OpenCode
   sessions running there, also between requests), so free is `slots − used`,
   never below 0. Show the count, but treat a quiet/down host as not free.
+- **An `auto` host has no free-slot count.** Its `running N/M` is in-flight
+  requests against the server's slot count; admission is by KV
+  (`active + held + 10% reserve ≤ budget`). Quote the `KV … held/…` line as
+  shown and put `held` in the verdict — it is already charged against the
+  pool. If the tier line shows the host unavailable for KV, the lane is full
+  even at `0/M`.
 - `recovery unverified` in the PACE block means a quota failure contradicted a
   healthy reading and no successful work has confirmed recovery yet — mention it,
   and do not present that provider as fully available.
@@ -66,5 +80,6 @@ Room now: no free local slots; openai has room, claude is conserved.
 | Probing a host or calling a provider usage endpoint by hand | `router_status` already reads them with the right logins and prints no identifiers. |
 | Inventing or recomputing a cloud slot count by hand | The PACE block reports each provider's slot count and the `Cloud-bound work` total; quote them as they are. |
 | Calling a quiet/down host "free" because it shows `0/M` | Nothing may touch it in that window; it is not free. |
+| Calling an `auto` host "free" because it shows `0/10` | `held` context from live sessions is already charged against its KV pool; quote the `KV … held/…` line. |
 | Forecasting runway or "runs dry" times here | That is `provider-consumption`; this skill reports the present only. |
 | Turning this into a dispatch decision | Report capacity; the orchestrator's pacing protocol decides dispatch. |
