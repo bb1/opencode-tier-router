@@ -21,10 +21,67 @@ bun ../../scripts/consumption.ts --json     # the same facts for further process
 bun ../../scripts/consumption.ts --config <opencode.jsonc>
 ```
 
-Show the user the `PROVIDERS`, `TIERS` and `NOTES` sections, then answer their
-question in a sentence or two from those lines. In an OpenCode session, add
+Render the output as Markdown per [Output format](#output-format) — never
+paste the script's aligned plain text in a code block — then answer their
+question in a sentence or two from the tables. In an OpenCode session, add
 `router_status` (or `/router`) when the question is about right now: it knows
 running sessions and the `/router cloud` switch; the script does not.
+
+## Output format
+
+Lead with `cloud: off (config)` when the script prints it. Then a **Providers**
+table, a **Tiers** table, and the `NOTES` lines as bullets, in that order, then
+the answer. Use `—` for a cell that does not apply, never a blank cell, and
+escape any `|` in detail text as `\|` so a row keeps its column count.
+
+Providers — one row per window, in script order; a local provider or a
+provider with no windows gets one row:
+
+| Provider | Window | Used | Resets | Pace / projection | Notes |
+|---|---|---|---|---|---|
+| `<id>` | `<window>` or `—` | `<N>% used` or `—` | `resets …` as shown, or `—` | remaining cells, joined with ` · ` | state, detail, or `—` |
+
+- **Used** — the window's `N% used`, quoted as shown. Local providers: `—`.
+  A provider with no readable usage: `unreadable` in Used and the detail in
+  Notes, never a guessed number.
+- **Resets** — `resets <time> (in …)` verbatim, including `, last usable …`
+  when present. Local providers and rows without a reset: `—`.
+- **Pace / projection** — the rest of the row, joined with ` · `:
+  `window E% elapsed · pace Px · projected N% at reset`,
+  `… · 100% in ~T, D before the reset`, or `… · just after reset, pace not
+  meaningful yet` (no projection). `exhausted until …`, `window length
+  unknown`, and spend rows (`$x of $cap cap` in Used) go here or in Notes as
+  shown.
+- **Notes** — local `up` / `down (detail)`, an unknown provider's
+  `unknown: <detail>`, spend credit (`key credit … left`), or `—`.
+
+Tiers — one row per tier, in script order:
+
+| Tier | Now | Leaves | Then |
+|---|---|---|---|
+| `<tier>` | model as shown | `leaves …` clause verbatim, or `—` | what follows the `; then` / `; back at`, or `—` |
+
+Split each tier line on `; `: the first part is Now (drop the trailing
+` now`), the `leaves …` part is Leaves, and the `then …` / `back at …` /
+`local, no limit` part is Then. A line of the form `claude-agent lasts to
+its reset at this pace` is Leaves with Then `—`; `on fallback …` is Now with
+Leaves `—`.
+
+## Example
+
+| Provider | Window | Used | Resets | Pace / projection | Notes |
+|---|---|---|---|---|---|
+| basalt | — | — | — | — | up |
+| claude-agent | 5-hour | 40% used | resets 18:40 (in 0h 34m) | window 88% elapsed · pace 0.45x · projected 45% at reset | — |
+| claude-agent | weekly | 52% used | resets Tue 03:00 (in 3d 8h, last usable Mon 22:30) | window 53% elapsed · pace 0.98x · projected 98% at reset | — |
+| openai | 5-hour | 100% used | resets 21:08 (in 3h 3m) | exhausted until 21:08 | — |
+
+| Tier | Now | Leaves | Then |
+|---|---|---|---|
+| senior | `claude-agent/sonnet#medium` | leaves claude-agent (weekly, ceiling 70) in ~1d 13h at this pace, 1d 18h before the reset | refuses |
+| architect | `claude-agent/opus#xhigh` | claude-agent lasts to its reset at this pace | — |
+
+- The pace is the window's average so far: a projection, not a promise.
 
 ## Reading the output
 
@@ -77,6 +134,7 @@ three applies. When two tiers lean on the same next provider, say so: the
 
 | Mistake | Reality |
 |---|---|
+| Pasting the script output in a code block or aligned plain text | Render it as the Providers and Tiers tables in Output format; the script's alignment is for the terminal, not the answer. |
 | Calling the Claude, ChatGPT or OpenRouter usage endpoint by hand | The script already reads them with the right logins and prints no identifiers. Hand calls put account data in the transcript. |
 | Working out when a tier crosses its ceiling by hand | The `TIERS` lines carry it, computed by the router's own policy. |
 | Presenting the projection as a promise | It is the window's average pace so far. One heavy day skews a weekly window; say "at this pace". |
